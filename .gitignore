@@ -82,3 +82,8 @@ archive/
 
 # YuE2 kit: official repo clone, dedicated venvs, and ~10GB of model weights
 /yue2/
+
+# Claude Code local session config (launch.json, settings.local.json) - per machine
+/.claude/
+# Ad-hoc file listings dumped at the repo root (_src.txt, _tree.txt, ...)
+/_*.txt
