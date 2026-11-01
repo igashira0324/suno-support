@@ -24,6 +24,9 @@ from pydub import AudioSegment
 from core.config import settings
 from core.state import tasks
 from core.utils import resolve_web_path, download_audio_from_url, parse_subtitle_to_lyrics, structure_whisper_output
+from lyrics_ja import normalize_lyrics
+from mix_utils import limit_true_peak
+from separation import SeparationResult, separate_vocals
 import acestep_service
 
 def to_web_path(path: Path) -> str:
@@ -180,6 +183,18 @@ class VocalOverlayRequest(BaseModel):
     # vocals aligned to it (official lego behavior). thinking=True: the 5Hz LM plans the
     # song blind and its codes steer generation (more creative, less aligned).
     thinking: bool = False
+    # Voice conversion (Seed-VC): replace the AI-drafted vocal's synthetic timbre with a
+    # user-supplied reference voice, while keeping the AI-composed melody/pitch intact
+    # (f0_condition=True on the conversion call preserves pitch - only timbre changes).
+    use_voice_conversion: bool = False
+    reference_audio_path: Optional[str] = None  # pre-uploaded via /acestep/upload-source
+    vc_diffusion_steps: int = 50
+    vc_pitch_shift: int = 0
+    # Japanese lyric preprocessing (server/lyrics_ja.py), applied only to what the model sees:
+    # particles は/へ/を sung as わ/え/お, digits read in kana. lyrics_script: auto (keep kanji),
+    # kana (all hiragana) or romaji (Hepburn; ACE-Step is reported to follow romaji better).
+    normalize_lyrics: bool = True
+    lyrics_script: str = "auto"
 
 # Directories
 UPLOAD_DIR = settings.upload_dir
@@ -347,26 +362,18 @@ def run_voice_conversion_task(
         tasks[task_id]["status"] = "processing"
         tasks[task_id]["progress"] = 5
         
-        seed_vc_dir = settings.project_dir / "seed-vc"
         output_dir = VC_DIR / task_id
-        output_dir.mkdir(parents=True, exist_ok=True)
-        
-        cmd = [
-            sys.executable, "inference.py",
-            "--source", str(vocals_path),
-            "--target", str(reference_path),
-            "--output", str(output_dir),
-            "--diffusion-steps", str(diffusion_steps),
-            "--f0-condition", str(f0_condition),
-            "--auto-f0-adjust", str(auto_f0_adjust),
-            "--semi-tone-shift", str(pitch_shift),
-            "--fp16", "True"
-        ]
-        
-        subprocess.run(cmd, cwd=str(seed_vc_dir), check=True, capture_output=True, text=True)
+        converted_vocal_path = run_seed_vc_conversion(
+            source_path=vocals_path,
+            reference_path=reference_path,
+            output_dir=output_dir,
+            diffusion_steps=diffusion_steps,
+            f0_condition=f0_condition,
+            auto_f0_adjust=auto_f0_adjust,
+            pitch_shift=pitch_shift,
+        )
         tasks[task_id]["progress"] = 85
-        
-        converted_vocal_path = next(output_dir.glob("vc_*.wav"), None)
+
         if not converted_vocal_path: raise Exception("Converted vocal file not found")
         
         # Pro Mixing
@@ -418,17 +425,63 @@ def run_voice_conversion_task(
         tasks[task_id]["status"] = "failed"
         tasks[task_id]["error"] = str(e)
 
-def separate_vocals_stem(input_path: Path, output_dir: Path) -> Optional[Path]:
-    """Run Demucs (htdemucs_ft) and return ONLY the isolated vocals stem path."""
-    from audio_separator.separator import Separator
+def run_seed_vc_conversion(
+    source_path: Path,
+    reference_path: Path,
+    output_dir: Path,
+    diffusion_steps: int = 50,
+    f0_condition: bool = True,
+    auto_f0_adjust: bool = False,
+    pitch_shift: int = 0,
+    timeout: Optional[int] = None,
+) -> Optional[Path]:
+    """Run Seed-VC (subprocess CLI) to convert source_path's timbre to reference_path's voice.
+
+    f0_condition=True selects Seed-VC's singing-conversion checkpoint + an RMVPE F0
+    extractor, which preserves the source's pitch/melody contour and converts only
+    timbre - exactly what's needed here (and by the existing voice-change feature),
+    since the melody must stay intact and only the voice color should change.
+
+    timeout=None (default) matches the original run_voice_conversion_task behavior:
+    unbounded, since conversion time scales with song length/diffusion_steps and an
+    arbitrary cap could turn a legitimately slow-but-successful run into a failure.
+    """
+    seed_vc_dir = settings.project_dir / "seed-vc"
     output_dir.mkdir(parents=True, exist_ok=True)
-    separator = Separator(output_dir=str(output_dir), output_format="wav")
-    separator.load_model(model_filename="htdemucs_ft.yaml")
-    output_files = separator.separate(str(input_path))
-    for fname in output_files:
-        if "vocals" in fname.lower():
-            return output_dir / fname
-    return None
+    cmd = [
+        sys.executable, "inference.py",
+        "--source", str(source_path),
+        "--target", str(reference_path),
+        "--output", str(output_dir),
+        "--diffusion-steps", str(diffusion_steps),
+        "--f0-condition", str(f0_condition),
+        "--auto-f0-adjust", str(auto_f0_adjust),
+        "--semi-tone-shift", str(pitch_shift),
+        "--fp16", "True",
+    ]
+    try:
+        subprocess.run(cmd, cwd=str(seed_vc_dir), check=True, capture_output=True, text=True, timeout=timeout)
+    except subprocess.CalledProcessError as e:
+        logger.error(f"Seed-VC conversion failed (exit {e.returncode}): {e.stderr[-2000:] if e.stderr else '(no stderr)'}")
+        raise
+    except subprocess.TimeoutExpired as e:
+        stderr = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+        logger.error(f"Seed-VC conversion timed out after {e.timeout}s: {stderr[-2000:] if stderr else '(no stderr)'}")
+        raise
+    return next(output_dir.glob("vc_*.wav"), None)
+
+
+def separate_vocals_stem(input_path: Path, output_dir: Path) -> Optional[SeparationResult]:
+    """Isolate ONLY the vocal stem (default Mel-Band RoFormer, falling back to htdemucs_ft).
+
+    See server/separation.py; returns None when every model in the chain failed.
+    """
+    output_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        return separate_vocals(input_path, output_dir)
+    except Exception as exc:  # noqa: BLE001
+        logger.error(f"Vocal separation failed: {exc}")
+        return None
 
 
 def _extract_acestep_output_path(result_field) -> Optional[Path]:
@@ -541,6 +594,12 @@ def run_vocal_overlay_task(
     infer_method: str = "ode",
     seed: int = -1,
     thinking: bool = False,
+    use_voice_conversion: bool = False,
+    reference_audio_path: Optional[str] = None,
+    vc_diffusion_steps: int = 50,
+    vc_pitch_shift: int = 0,
+    normalize_lyrics_text: bool = True,
+    lyrics_script: str = "auto",
 ):
     """Generate AI singing for an instrumental, keeping the ORIGINAL instrumental
     as the exact mix base.
@@ -548,13 +607,30 @@ def run_vocal_overlay_task(
     Pipeline:
       1. ACE-Step 'lego' generation -> full vocals+instrumental mix (re-rendered).
       2. Demucs isolates ONLY the vocal stem from that generated mix.
-      3. Overlay that vocal onto the ORIGINAL uploaded instrumental (never re-encoded).
+      3. Optional: Seed-VC converts that vocal's timbre to a user-supplied reference
+         voice, keeping the AI-composed melody/pitch intact (f0_condition=True).
+      4. Overlay that vocal onto the ORIGINAL uploaded instrumental (never re-encoded).
     """
     try:
         start_t = time.time()
         tasks[task_id]["status"] = "processing"
         tasks[task_id]["progress"] = 2
         tasks[task_id]["stage"] = "Analyzing instrumental (BPM/key)"
+
+        # Japanese lyric preprocessing: only the text sent to ACE-Step changes; the result
+        # keeps both versions so the UI can show what was sung.
+        lyrics_original = lyrics
+        lyric_changes: List[str] = []
+        if normalize_lyrics_text and (language or "").lower().startswith("ja") and lyrics.strip():
+            try:
+                normalized = normalize_lyrics(
+                    lyrics, particles=True, numbers=True,
+                    kana=(lyrics_script == "kana"), romaji=(lyrics_script == "romaji"))
+                lyrics = normalized.text
+                lyric_changes = normalized.changes
+                logger.info(f"[{task_id}] Lyrics normalized (script={lyrics_script}, changes={len(lyric_changes)})")
+            except Exception as norm_err:  # noqa: BLE001 - never block generation on preprocessing
+                logger.warning(f"[{task_id}] Lyrics normalization skipped: {norm_err}")
 
         # 0) Analyze the instrumental so the LM plans vocals that actually fit it.
         #    The 5Hz LM cannot hear the source; without these locks it invents its own
@@ -632,9 +708,52 @@ def run_vocal_overlay_task(
 
         # 3) Isolate ONLY the vocal from the generated mix.
         sep_dir = OVERLAY_DIR / task_id / "separation"
-        vocals_stem = separate_vocals_stem(ace_output, sep_dir)
-        if not vocals_stem or not vocals_stem.exists():
+        separation = separate_vocals_stem(ace_output, sep_dir)
+        if separation is None or not separation.vocal_path.exists():
             raise Exception("Failed to isolate vocal stem from generated audio")
+        vocals_stem = separation.vocal_path
+
+        # 3.5) Optional voice conversion: swap the AI draft's synthetic timbre for a
+        # user-supplied reference voice. Best-effort - if it fails, keep singing with
+        # the AI draft's own timbre rather than failing the whole task, but tell the
+        # user via result["warnings"] (a silent fallback looks like a successful conversion).
+        vocal_for_mix = vocals_stem
+        warnings: List[str] = list(separation.warnings)
+        vc_applied = False
+        if use_voice_conversion and reference_audio_path:
+            ref_path = Path(reference_audio_path)
+            if ref_path.exists():
+                tasks[task_id]["progress"] = 60
+                tasks[task_id]["stage"] = "Converting vocal to reference voice"
+                try:
+                    converted = run_seed_vc_conversion(
+                        source_path=vocals_stem,
+                        reference_path=ref_path,
+                        output_dir=OVERLAY_DIR / task_id / "voice_conversion",
+                        diffusion_steps=vc_diffusion_steps,
+                        f0_condition=True,
+                        auto_f0_adjust=False,
+                        pitch_shift=vc_pitch_shift,
+                        # Conversion time scales with track length, like generation above;
+                        # a flat cap would turn slow-but-successful runs into fallbacks.
+                        timeout=gen_timeout,
+                    )
+                    if converted and converted.exists():
+                        vocal_for_mix = converted
+                        vc_applied = True
+                    else:
+                        logger.warning(f"[{task_id}] Voice conversion produced no output; using AI draft vocal timbre.")
+                        warnings.append("声質変換の出力が得られなかったため、AI の歌声のまま仕上げました。")
+                except Exception as vc_err:
+                    logger.warning(f"[{task_id}] Voice conversion failed, falling back to AI draft vocal: {vc_err}")
+                    # str(CalledProcessError) is the whole command line; show the last stderr line instead.
+                    detail = getattr(vc_err, "stderr", None)
+                    reason = detail.strip().splitlines()[-1] if isinstance(detail, str) and detail.strip() \
+                        else type(vc_err).__name__
+                    warnings.append(f"声質変換に失敗したため、AI の歌声のまま仕上げました（{reason}）。")
+            else:
+                logger.warning(f"[{task_id}] Reference audio not found: {reference_audio_path}; skipping voice conversion.")
+                warnings.append("参照音声が見つからなかったため、声質変換をせずに AI の歌声のまま仕上げました。")
 
         tasks[task_id]["progress"] = 75
         tasks[task_id]["stage"] = "Mixing onto original instrumental"
@@ -645,7 +764,7 @@ def run_vocal_overlay_task(
         output_dir = OVERLAY_DIR / task_id
         output_dir.mkdir(parents=True, exist_ok=True)
 
-        vox, sr = librosa.load(str(vocals_stem), sr=None, mono=False)
+        vox, sr = librosa.load(str(vocal_for_mix), sr=None, mono=False)
         if vox.ndim == 1:
             vox = vox[np.newaxis, :]
         inst_audio, _ = librosa.load(str(instrumental_path), sr=sr, mono=False)
@@ -669,10 +788,9 @@ def run_vocal_overlay_task(
         min_len = min(vox.shape[1], inst_audio.shape[1])
         mixed = vox[:, :min_len] * float(vocal_gain) + inst_audio[:, :min_len]
 
-        # Prevent clipping without altering the instrumental's balance.
-        max_val = np.max(np.abs(mixed))
-        if max_val > 1.0:
-            mixed = mixed / (max_val + 1e-6)
+        # Prevent clipping without altering the instrumental's balance: a uniform gain only,
+        # judged on the 4x-oversampled true peak (inter-sample peaks clip on MP3 decode / D/A).
+        mixed, _peak_gain, _peak_db = limit_true_peak(mixed, sr, settings.mix_true_peak_ceiling_db)
 
         pre_master = output_dir / "pre_master.wav"
         sf.write(str(pre_master), mixed.T, sr)
@@ -706,6 +824,12 @@ def run_vocal_overlay_task(
             "processing_time": round(time.time() - start_t, 2),
             "format": "mp3",
             "bitrate": "320k",
+            "voice_conversion_applied": vc_applied,
+            "separator": separation.label,
+            "lyrics_used": lyrics,
+            "lyrics_original": lyrics_original,
+            "lyrics_changes": lyric_changes,
+            "warnings": warnings,
         }
     except Exception as e:
         logger.error(f"Vocal overlay failed for {task_id}: {e}")
@@ -1166,6 +1290,9 @@ async def acestep_generate_vocals_overlay(request: VocalOverlayRequest, backgrou
         request.audio_cover_strength, request.vocal_gain, request.master,
         request.inference_steps, request.guidance_scale, request.shift,
         request.infer_method, request.seed, request.thinking,
+        request.use_voice_conversion, request.reference_audio_path,
+        request.vc_diffusion_steps, request.vc_pitch_shift,
+        request.normalize_lyrics, request.lyrics_script,
     )
     return {"task_id": task_id}
 

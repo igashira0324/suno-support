@@ -47,6 +47,12 @@ export const useAceStep = () => {
         legoTrackName: 'vocals',
         vocalGain: 0.95,
         masterOverlay: false,
+        useVoiceConversionOverlay: false,
+        voiceConversionReferenceFile: null,
+        voiceConversionDiffusionSteps: 50,
+        voiceConversionPitchShift: 0,
+        normalizeLyricsOverlay: true,
+        lyricsScriptOverlay: 'auto',
         shift: 1.0,
         guidance_scale: 7.0,
         infer_method: 'ode',
@@ -249,7 +255,10 @@ export const useAceStep = () => {
                             progress: 100,
                             output_files: files,
                             processingTime: pTime,
-                            error: files.length === 0 ? '生成は完了しましたが出力ファイルを取得できませんでした。' : null
+                            // 声質変換が失敗して AI の歌声のまま仕上がった場合などはサーバーが
+                            // warnings で知らせる。成功扱いのまま黙って渡さないよう表示する。
+                            error: files.length === 0 ? '生成は完了しましたが出力ファイルを取得できませんでした。'
+                                : (Array.isArray(r.warnings) && r.warnings.length > 0 ? r.warnings.join(' / ') : null)
                         };
                     });
                 } else if (st === 'failed') {
@@ -301,11 +310,24 @@ export const useAceStep = () => {
                     return;
                 }
 
+                if (state.useVoiceConversionOverlay && !state.voiceConversionReferenceFile) {
+                    setState(prev => ({ ...prev, isGenerating: false, status: 'failed', error: '声質変換を使うには参照音声（お手本にしたい声）をアップロードしてください。' }));
+                    return;
+                }
+
                 // Apply style presets to the vocal-style prompt
                 let ovPrompt = state.prompt;
                 if (state.stylePreset === 'suno') ovPrompt = `[Suno v4 Style] ${ovPrompt}`;
                 else if (state.stylePreset === 'realistic') ovPrompt = `[High Fidelity, Studio Quality] ${ovPrompt}`;
                 else if (state.stylePreset === 'vintage') ovPrompt = `[Lo-Fi, Analog Warmth, 90s Aesthetic] ${ovPrompt}`;
+
+                // Voice conversion: pre-upload the reference voice so its server-side
+                // path can travel in the same JSON request as the instrumental path.
+                let refAudioPath: string | null = null;
+                if (state.useVoiceConversionOverlay && state.voiceConversionReferenceFile) {
+                    const refUp = await acestepApi.uploadSource(state.voiceConversionReferenceFile);
+                    refAudioPath = refUp.path;
+                }
 
                 const ovData = await acestepApi.generateVocalsOverlay({
                     instrumental_url: instPath,
@@ -320,6 +342,12 @@ export const useAceStep = () => {
                     shift: state.shift,
                     infer_method: state.infer_method,
                     seed: state.useRandomSeed ? -1 : state.seed,
+                    use_voice_conversion: state.useVoiceConversionOverlay && !!refAudioPath,
+                    reference_audio_path: refAudioPath,
+                    vc_diffusion_steps: state.voiceConversionDiffusionSteps,
+                    vc_pitch_shift: state.voiceConversionPitchShift,
+                    normalize_lyrics: state.normalizeLyricsOverlay,
+                    lyrics_script: state.lyricsScriptOverlay,
                 });
 
                 if (ovData.task_id) {

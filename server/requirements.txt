@@ -11,15 +11,35 @@ python-multipart
 exllamav2
 requests
 beautifulsoup4
-audio-separator[gpu]
+audio-separator[gpu]>=0.48.0   # Mel-Band RoFormer vocal models (server/separation.py)
 soundfile
 yt-dlp
 pedalboard
 matchering
-pretty_midi
-basic-pitch
 pydantic-settings
 google-generativeai
 python-dotenv
 openai-whisper
 Pillow
+
+# --- YuE2 Studio ---
+# YuE2 (yue2-infer) and SheetSage2 are NOT installed here: their torch /
+# transformers / numpy pins conflict with this venv, so the official docs require
+# separate environments. They live in yue2/.venv-yue2 and yue2/.venv-sheetsage2
+# and are driven as subprocesses by server/yue2_service.py.
+#   setup: py -3.12 scripts/setup_yue2.py
+# This venv only needs what it already has: librosa (analysis), audio-separator
+# (Demucs vocal split), pedalboard + matchering (mixing), pydub (mp3 delivery).
+
+# --- Vocal Studio (score-faithful singing synthesis; server/svs_service.py) ---
+# A DiffSinger voicebank (OpenUtau ONNX format, kept locally under diffsinger/) is run directly
+# through onnxruntime on CPU. Melody and beats come from SheetSage2 (the YuE2 Studio venv above).
+onnxruntime
+PyYAML
+jaconv
+mido
+# Japanese lyric preprocessing (server/lyrics_ja.py): particle readings, numbers, mora counts,
+# and a kanji reader for Vocal Studio when pyopenjtalk is absent. Pure Python, dictionary bundled.
+janome
+# Optional: a better kanji reader for Vocal Studio (janome is used when this is missing).
+# pyopenjtalk-plus

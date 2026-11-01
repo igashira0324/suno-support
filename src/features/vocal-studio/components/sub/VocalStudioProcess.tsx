@@ -1,5 +1,5 @@
 import React from 'react';
-import { Sparkles, AlertCircle, XCircle } from 'lucide-react';
+import { Sparkles, AlertCircle, AlertTriangle, XCircle } from 'lucide-react';
 
 interface VocalStudioProcessProps {
     isProcessing: boolean;
@@ -7,6 +7,8 @@ interface VocalStudioProcessProps {
     progress: number;
     error: string | null;
     canGenerate: boolean;
+    // 生成前に知らせること (音源や採譜モデルが未導入など)。
+    notices?: string[];
     onGenerate: () => void;
     onCancel?: () => void;
 }
@@ -17,12 +19,24 @@ export const VocalStudioProcess: React.FC<VocalStudioProcessProps> = ({
     progress,
     error,
     canGenerate,
+    notices = [],
     onGenerate,
     onCancel
 }) => {
     return (
         <div className="bg-slate-900/50 backdrop-blur-xl border border-white/10 rounded-2xl p-6 shadow-2xl sticky top-6">
             <div className="flex flex-col gap-6">
+                {notices.length > 0 && (
+                    <div className="p-4 bg-amber-500/10 border border-amber-500/20 rounded-xl flex items-start gap-3">
+                        <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+                        <ul className="text-sm text-amber-200 space-y-1 break-words">
+                            {notices.map((notice, index) => (
+                                <li key={index}>{notice}</li>
+                            ))}
+                        </ul>
+                    </div>
+                )}
+
                 <button
                     onClick={onGenerate}
                     disabled={isProcessing || !canGenerate}
@@ -66,7 +80,7 @@ export const VocalStudioProcess: React.FC<VocalStudioProcessProps> = ({
                                 <span className="text-slate-400">{progress}%</span>
                             </div>
                             <div className="h-2 w-full bg-slate-800 rounded-full overflow-hidden">
-                                <div 
+                                <div
                                     className="h-full bg-gradient-to-r from-purple-500 to-indigo-500 transition-all duration-500 relative"
                                     style={{ width: `${progress}%` }}
                                 >
@@ -75,7 +89,7 @@ export const VocalStudioProcess: React.FC<VocalStudioProcessProps> = ({
                             </div>
                         </div>
                     )}
-                    
+
                     {error && (
                         <div className="p-4 bg-red-500/10 border border-red-500/20 rounded-xl flex items-start gap-3">
                             <AlertCircle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />

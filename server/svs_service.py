@@ -1,35 +1,44 @@
-import os
+"""Vocal Studio のサービス層 — 楽譜どおりに歌わせる歌声合成 (SVS) でインストに歌を付ける。
+
+    インスト音源
+      → SheetSage2 で旋律・拍・小節・構成を採譜 (原曲の絶対時刻つき。結果は音源ごとに再利用)
+      → 歌詞をモーラに分け、小節の枠へ割り当てて歌メロを作る (svs_melody)
+      → DiffSinger 音源で歌わせる (diffsinger_engine。CPU)
+      → 元インストは加工せず、歌だけを重ねる
+
+生成モデルに歌わせる経路 (ACE-Step lego / YuE2) と違い、音符の時刻が原曲の採譜から来るので
+歌は最初から原曲に同期し、発音も音素単位で指定どおりになる。歌声の分離 (Demucs) も要らない。
+"""
+import asyncio
+import hashlib
+import json
 import logging
+import time
 import uuid
 from pathlib import Path
-from typing import Dict, Any, Optional
+from typing import Any, Dict, List, Optional
 
-try:
-    from basic_pitch.inference import predict
-    HAS_BASIC_PITCH = True
-except ImportError as e:
-    HAS_BASIC_PITCH = False
-    print(f"Warning: basic-pitch not installed or failed to load: {e}")
+import librosa
+import soundfile as sf
 
-try:
-    import pretty_midi
-    HAS_PRETTY_MIDI = True
-except ImportError:
-    HAS_PRETTY_MIDI = False
-
-try:
-    from pydub import AudioSegment
-    HAS_PYDUB = True
-except ImportError:
-    HAS_PYDUB = False
-
-try:
-    from audio_separator.separator import Separator
-    HAS_SEPARATOR = True
-except ImportError:
-    HAS_SEPARATOR = False
+from core.config import settings
+from diffsinger_engine import DiffSingerNotInstalled, DiffSingerVoice
+from svs_lyrics import LyricsError, has_reader, parse_lyrics
+from svs_melody import MelodyError, load_sheetsage, plan_vocal_line
+from yue2_service import Yue2NotInstalled, yue2_service
 
 logger = logging.getLogger(__name__)
+
+MELODY_SOURCES = ("auto", "instrumental", "vocal")
+# 歌声 (有声区間の RMS) を伴奏よりどれだけ前に出すか。合成歌声は伴奏に埋もれやすく、
+# 同じレベルだと聞き取れなかった (2026-07 の検証で +4dB を採用)。
+DEFAULT_VOCAL_LEVEL_DB = 4.0
+DEFAULT_PRESENCE_DB = 4.0
+
+
+class _Cancelled(Exception):
+    pass
+
 
 class SVSService:
     def __init__(self, upload_dir: str, output_dir: str):
@@ -38,294 +47,176 @@ class SVSService:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         # Store running tasks for status API
         self.tasks: Dict[str, Any] = {}
+        self.voice = DiffSingerVoice(settings.diffsinger_voicebank_dir, settings.diffsinger_vocoder_path)
+
+    def health(self) -> Dict[str, Any]:
+        """UI が生成前に出す導入状況。"""
+        return {
+            "voice_ready": self.voice.is_ready(),
+            "voice_name": settings.diffsinger_voice_name,
+            "voice_missing": self.voice.missing_files(),
+            "sheetsage2_ready": yue2_service.install_state()["sheetsage2_ready"],
+            "kanji_reader": has_reader(),
+        }
 
     def is_cancelled(self, task_id: str) -> bool:
         """Helper to check if a task is cancelled."""
         return self.tasks.get(task_id, {}).get("status") == "cancelled"
 
-    def extract_midi_sync(self, task_id: str, file_path: str, instrument: str, lyrics: str):
-        """
-        Runs the extraction pipeline synchronously (should be called in a background thread).
-        """
-        logger.info(f"[{task_id}] Starting SVS extraction for instrument: {instrument}")
-        
+    def _stage(self, task_id: str, status: str, progress: int, stage: str) -> None:
+        """工程の境界。キャンセル済みならここで抜ける (終了状態を上書きしない)。"""
+        if self.is_cancelled(task_id):
+            raise _Cancelled()
+        self.tasks[task_id].update({"status": status, "progress": progress, "stage": stage})
+
+    # ── 採譜 (音源ごとに 1 回) ───────────────────────────────────────────────
+    def _transcription_dir(self, audio_path: Path) -> Path:
+        """SheetSage2 の出力フォルダ。同じ音源は内容のハッシュで引き当てて再採譜しない
+        (歌詞だけ直して作り直すとき、GPU を使う採譜を飛ばせる)。"""
+        digest = hashlib.sha1()
+        with open(audio_path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        directory = self.output_dir / "svs_cache" / digest.hexdigest()[:16] / "transcription"
+        if not (directory / "beat.lab").exists():
+            yue2_service.transcribe_instrumental(audio_path, directory, melody_only=True)
+        return directory
+
+    # ── パイプライン ────────────────────────────────────────────────────────
+    def run_pipeline(self, task_id: str, file_path: str, lyrics: str, melody_source: str = "auto",
+                     bars_per_line: Optional[int] = None,
+                     vocal_level_db: float = DEFAULT_VOCAL_LEVEL_DB) -> Dict[str, Any]:
+        """Runs the SVS pipeline synchronously (should be called in a background thread)."""
+        started = time.time()
+        audio_path = Path(file_path)
+        task_dir = self.output_dir / task_id
         try:
-            # Race condition protection: Check if cancelled during queue
-            if self.is_cancelled(task_id):
-                logger.info(f"[{task_id}] Cancelled before starting.")
-                return {}
+            # 歌詞の誤り (読めない漢字など) は、GPU を使う採譜の前に見つける。
+            self._stage(task_id, "planning", 3, "歌詞を解析中")
+            lines = parse_lyrics(lyrics, self.voice.phonemes_for)
 
-            self.tasks[task_id].update({
-                "status": "separating",
-                "progress": 10,
-                "result": {}
-            })
-            
-            task_output_dir = self.output_dir / task_id
-            task_output_dir.mkdir(parents=True, exist_ok=True)
-            
-            # Step 1: Instrument Separation using Demucs 6-stem model
-            if not HAS_SEPARATOR:
-                raise ImportError("audio-separator not installed.")
+            self._stage(task_id, "transcribing", 8, "SheetSage2 で旋律と拍を採譜中")
+            transcription = load_sheetsage(self._transcription_dir(audio_path), prefer=melody_source,
+                                           time_offset=settings.svs_timing_offset_ms / 1000.0)
 
-            separator = Separator(
-                output_dir=str(task_output_dir),
-                output_format="wav"
-            )
-            # htdemucs_6s separates into: vocals, drums, bass, other, piano, guitar
-            separator.load_model(model_filename='htdemucs_6s.yaml')
-            
-            logger.info(f"[{task_id}] Running separation with htdemucs_6s...")
-            output_files = separator.separate(file_path)
-            
-            if self.is_cancelled(task_id):
-                logger.info(f"[{task_id}] Cancelled after separation.")
-                return {}
+            self._stage(task_id, "planning", 40, "歌詞を旋律に割り当て中")
+            plan = plan_vocal_line(transcription, lines, range_low=settings.diffsinger_range_low,
+                                   range_high=settings.diffsinger_range_high,
+                                   bars_per_line=bars_per_line)
+            warnings: List[str] = list(plan.warnings)
+            # m4a など libsndfile が読めない形式もあるので、尺は librosa (ffmpeg 経由) で取る。
+            instrumental_seconds = float(librosa.get_duration(path=str(audio_path)))
+            if instrumental_seconds - transcription.duration > 2.0:
+                warnings.append(
+                    f"インストは {instrumental_seconds:.0f}秒 ありますが、採譜は先頭 "
+                    f"{transcription.duration:.0f}秒 までです（.env の YUE2_SHEETSAGE_MAX_SECONDS）。")
 
-            # Find the requested stem
-            target_stem_path = None
-            
-            # Map frontend dropdown values to demucs stem identifiers
-            stem_keyword_map = {
-                'piano': 'piano',
-                'guitar': 'guitar',
-                'vocals': 'vocals',
-                'other': 'other'
+            def on_phrase(index: int, total: int) -> None:
+                self._stage(task_id, "vocal_synthesis", 45 + int(40 * index / max(1, total)),
+                            f"歌声を合成中 {index + 1}/{total} 行")
+
+            vocal = self.voice.render_song(plan.phrases, instrumental_seconds, on_phrase=on_phrase,
+                                           expressiveness=settings.diffsinger_expressiveness)
+            task_dir.mkdir(parents=True, exist_ok=True)
+            vocal_path = task_dir / "vocal.wav"
+            sf.write(str(vocal_path), vocal, self.voice.sample_rate, subtype="PCM_24")
+            midi_path = self._write_midi(plan.phrases, transcription, task_dir / "vocal_line.mid")
+            score = [{
+                "line": index + 1, "start": round(phrase[0].start, 3), "end": round(phrase[-1].end, 3),
+                "text": "".join(note.kana for note in phrase),
+                "notes": [{"kana": n.kana, "pitch": n.pitch, "start": round(n.start, 3),
+                           "end": round(n.end, 3)} for n in phrase],
+            } for index, phrase in enumerate(plan.phrases)]
+            (task_dir / "score.json").write_text(json.dumps(score, ensure_ascii=False, indent=1),
+                                                 encoding="utf-8")
+
+            self._stage(task_id, "mixing", 88, "元インストに歌を重ねてミックス中")
+            # 歌の時刻は採譜由来で原曲に合っているので、頭出し (align_onset) はしない。
+            mix = yue2_service.overlay_on_instrumental(
+                vocal_path=vocal_path, instrumental_path=audio_path, out_path=task_dir / "mix.wav",
+                align_onset=False, auto_level=True, level_ratio=10 ** (vocal_level_db / 20.0),
+                presence_db=DEFAULT_PRESENCE_DB)
+            playable = yue2_service.to_mp3(mix["path"]) or mix["path"]
+            # マスタリングをしないので pre_master.wav は mix.wav と同じ中身。残すと容量が倍になる。
+            (task_dir / "pre_master.wav").unlink(missing_ok=True)
+
+            self._stage(task_id, "mixing", 99, "仕上げ中")
+            result = {
+                "midi_url": f"/outputs/{task_id}/{midi_path.name}" if midi_path else None,
+                "vocal_url": f"/outputs/{task_id}/{vocal_path.name}",
+                "mix_url": f"/outputs/{task_id}/{playable.name}",
+                "mix_wav_url": f"/outputs/{task_id}/{mix['path'].name}",
+                "score": score,
+                "info": {**plan.info, "voice": settings.diffsinger_voice_name,
+                         "vocal_gain": mix["total_gain"],
+                         "processing_time": round(time.time() - started, 1)},
+                "warnings": warnings,
             }
-            target_keyword = stem_keyword_map.get(instrument.lower(), 'other')
-            
-            logger.info(f"[{task_id}] Looking for stem containing '{target_keyword}'...")
-            
-            for fname in output_files:
-                if target_keyword in fname.lower():
-                    target_stem_path = task_output_dir / fname
-            
-            if not target_stem_path or not target_stem_path.exists():
-                logger.error(f"[{task_id}] Target stem {target_keyword} not found in outputs: {output_files}")
-                raise Exception(f"Stem '{target_keyword}' could not be extracted.")
-                
-            logger.info(f"[{task_id}] Target stem found: {target_stem_path}")
-            
-            if self.is_cancelled(task_id): return {}
-            self.tasks[task_id].update({"progress": 50, "status": "midi_conversion"})
-            
-            # Step 2: Audio-to-MIDI via basic-pitch
-            midi_url = None
-            midi_filepath = None
-            if HAS_BASIC_PITCH:
-                logger.info(f"[{task_id}] Running basic-pitch Audio-to-MIDI conversion...")
-                model_output, midi_data, note_events = predict(str(target_stem_path))
-                
-                midi_filename = f"{task_id}_{target_keyword}_extracted.mid"
-                midi_filepath = task_output_dir / midi_filename
-                midi_data.write(str(midi_filepath))
-                
-                logger.info(f"[{task_id}] MIDI saved successfully: {midi_filepath}")
-                midi_url = f"/outputs/{task_id}/{midi_filename}"
-            else:
-                logger.warning(f"[{task_id}] basic-pitch missing. Skipping MIDI generation.")
-            
-            if self.is_cancelled(task_id): return {}
-            self.tasks[task_id].update({"progress": 70, "status": "vocal_synthesis"})
-            
-            # Step 3: Vocal Synthesis (Phase 3 Implementation)
-            vocal_url = None
-            mix_url = None
-            
-            if midi_filepath and midi_filepath.exists() and lyrics:
-                try:
-                    vocal_path = self.synthesize_vocals(task_id, midi_filepath, lyrics, task_output_dir)
-                    
-                    if self.is_cancelled(task_id): return {}
-                    
-                    if vocal_path and vocal_path.exists():
-                        vocal_url = f"/outputs/{task_id}/{vocal_path.name}"
-                        
-                        # Step 4: Final Mix
-                        self.tasks[task_id].update({"status": "mixing", "progress": 90})
-                        mix_path = self.create_final_mix(task_id, vocal_path, file_path, task_output_dir)
-                        if mix_path:
-                            mix_url = f"/outputs/{task_id}/{mix_path.name}"
-                except Exception as e:
-                    logger.error(f"[{task_id}] Synthesis or Mixing failed: {e}")
-            
-            # Fallback if synthesis failed or was skipped
-            if not mix_url:
-                mix_url = f"/outputs/{task_id}/{target_stem_path.name}"
-            
-            result_data = {
-                "midi_url": midi_url,
-                "vocal_url": vocal_url, 
-                "mix_url": mix_url
-            }
-            
-            if self.is_cancelled(task_id): return {}
+            self.tasks[task_id].update({"progress": 100, "status": "completed", "stage": "完了",
+                                        "result": result})
+            return result
+        except _Cancelled:
+            logger.info(f"[{task_id}] Cancelled.")
+            return {}
+        except (LyricsError, MelodyError, Yue2NotInstalled, DiffSingerNotInstalled) as exc:
+            # 利用者が直せる失敗。メッセージをそのまま出す (スタックトレースは要らない)。
+            if not self.is_cancelled(task_id):
+                self.tasks[task_id].update({"status": "error", "error": str(exc)})
+            return {}
+        except Exception as exc:
+            if not self.is_cancelled(task_id):
+                logger.exception(f"[{task_id}] Error in SVS pipeline: {exc}")
+                self.tasks[task_id].update({"status": "error", "error": str(exc)})
+            return {}
 
-            self.tasks[task_id].update({
-                "progress": 100,
-                "status": "completed",
-                "result": result_data
-            })
-            
-            return result_data
-            
-        except Exception as e:
-            if self.is_cancelled(task_id):
-                return {}
-            logger.exception(f"[{task_id}] Error in SVS extraction pipeline: {e}")
-            self.tasks[task_id].update({"status": "error", "error": str(e)})
-            raise e
+    @staticmethod
+    def _write_midi(phrases, transcription, path: Path) -> Optional[Path]:
+        """歌メロを歌詞つき MIDI に書き出す (Synthesizer V など他の歌声合成ソフトへ渡せる)。
 
-    def synthesize_vocals(self, task_id: str, midi_path: Path, lyrics: str, output_dir: Path) -> Optional[Path]:
+        補助的な出力なので、失敗しても歌の生成は止めない。
         """
-        Main entry point for SVS synthesis.
-        1. Parse MIDI notes.
-        2. Assign lyrics to notes.
-        3. Run SVS engine.
-        """
-        if not HAS_PRETTY_MIDI:
-            logger.error(f"[{task_id}] pretty_midi missing. Cannot synthesize.")
-            return None
-            
-        logger.info(f"[{task_id}] Synthesizing vocals for lyrics: {lyrics[:30]}...")
-        
-        # 1. Phonetic Splitting (Simple Hiranaga/Katakana/English syllable splitter)
-        def split_into_syllables(text: str) -> list:
-            # For now, just split by whitespace or character for Japanese
-            # A more robust version would use a morphological analyzer like MeCab
-            text = text.replace('\n', ' ').strip()
-            # If user used spaces (like "あ い し て る"), use that
-            if ' ' in text:
-                return [s for s in text.split(' ') if s.strip()]
-            # Otherwise, just break into individual characters (common for J-SVS PoC)
-            return list(text.replace(' ', ''))
-
-        syllables = split_into_syllables(lyrics)
-        logger.info(f"[{task_id}] Split lyrics into {len(syllables)} syllables.")
-
-        # 2. Parse MIDI
-        pm = pretty_midi.PrettyMIDI(str(midi_path))
-        all_notes = []
-        for inst in pm.instruments:
-            all_notes.extend(inst.notes)
-        
-        # Sort notes by start time
-        all_notes.sort(key=lambda x: x.start)
-        
-        if not all_notes:
-            logger.warning(f"[{task_id}] No MIDI notes found for synthesis.")
-            return None
-
-        # 3. Align Notes and Syllables (1 note = 1 syllable)
-        aligned_data = []
-        for i, note in enumerate(all_notes):
-            if i < len(syllables):
-                aligned_data.append({
-                    "start": note.start,
-                    "end": note.end,
-                    "pitch": note.pitch,
-                    "syllable": syllables[i]
-                })
-        
-        # 4. Run SVS Engine (Placeholder for DiffSinger/SoulX-Singer CLI)
-        # In a real implementation, we would write a project file (.ds, .ust, .json)
-        # and then call the inference script.
-        # For PoC, we return the synthesis output path if it was generated.
-        
-        vocal_out = output_dir / f"vocal_synth_{task_id}.wav"
-        
-        # --- SVS INFERENCE (DIFFSINGER/SOULX-SINGER) ---
-        # TODO: Configure your SVS engine path here
-        svs_engine_available = False # Set to True if engine script is found
-        
-        if svs_engine_available:
-            try:
-                # 1. Export MIDI/Lyric data to engine format (e.g. .ds)
-                # 2. subprocess.run(["python", "infer.py", ...])
-                logger.info(f"[{task_id}] Running SVS Engine inference...")
-                pass
-            except Exception as e:
-                logger.error(f"SVS Engine failed: {e}")
-
-        # --- FALLBACK: Sine-wave Synthesis (for PoC testing) ---
-        if not vocal_out.exists():
-            logger.info(f"[{task_id}] SVS Engine missing. Generating sine-wave melody fallback...")
-            try:
-                # Create a silent track
-                sample_rate = 44100
-                total_duration_ms = int(max([n.end for n in all_notes]) * 1000) + 1000
-                vocal_synth = AudioSegment.silent(duration=total_duration_ms)
-                
-                # Simple beep synthesis for each note
-                import numpy as np
-                import soundfile as sf
-                import io
-
-                for note in aligned_data:
-                    start_ms = int(note["start"] * 1000)
-                    dur_ms = int((note["end"] - note["start"]) * 1000)
-                    
-                    # Generate a simple sine wave for the pitch
-                    freq = 440.0 * (2.0 ** ((note["pitch"] - 69.0) / 12.0))
-                    t = np.linspace(0, dur_ms / 1000.0, int(sample_rate * (dur_ms / 1000.0)), False)
-                    wave = np.sin(freq * t * 2 * np.pi)
-                    
-                    # Fade in/out to avoid clicks
-                    fade_len = int(len(wave) * 0.1)
-                    wave[:fade_len] *= np.linspace(0, 1, fade_len)
-                    wave[-fade_len:] *= np.linspace(1, 0, fade_len)
-                    
-                    # Convert to AudioSegment
-                    with io.BytesIO() as wav_io:
-                        sf.write(wav_io, wave, sample_rate, format='WAV')
-                        wav_io.seek(0)
-                        beep = AudioSegment.from_wav(wav_io)
-                        vocal_synth = vocal_synth.overlay(beep, position=start_ms)
-                
-                vocal_synth.export(vocal_out, format="wav")
-                logger.info(f"[{task_id}] Fallback sine-vocal created: {vocal_out}")
-            except Exception as e:
-                logger.error(f"Fallback synthesis failed: {e}")
-                return None
-        
-        return vocal_out
-
-    def create_final_mix(self, task_id: str, vocal_path: Path, instrumental_path: str, output_dir: Path) -> Optional[Path]:
-        """
-        Overlays the synthesized vocal onto the original instrumental.
-        """
-        if not HAS_PYDUB:
-            logger.error("pydub not installed.")
-            return None
-            
         try:
-            logger.info(f"[{task_id}] Creating final mix...")
-            vocal = AudioSegment.from_file(vocal_path)
-            instrumental = AudioSegment.from_file(instrumental_path)
-            
-            # Normalize and Mix
-            # vocal = vocal + 2 # Slight boost
-            combined = instrumental.overlay(vocal, position=0)
-            
-            mix_path = output_dir / f"final_mix_{task_id}.wav"
-            combined.export(mix_path, format="wav")
-            logger.info(f"[{task_id}] Final mix created: {mix_path}")
-            return mix_path
-        except Exception as e:
-            logger.error(f"Error mixing audio: {e}")
+            import mido
+
+            beats = [t for t, _ in transcription.beats]
+            gaps = sorted(b - a for a, b in zip(beats, beats[1:]))
+            bpm = 60.0 / gaps[len(gaps) // 2] if gaps else 120.0
+            ticks_per_beat = 480
+
+            def tick(seconds: float) -> int:
+                return int(round(seconds * bpm / 60.0 * ticks_per_beat))
+
+            # 同じ時刻では「前の音を止める → 歌詞 → 次の音を鳴らす」の順に並べる。
+            events = []
+            for phrase in phrases:
+                for note in phrase:
+                    on = tick(note.start)
+                    events.append((on, 1, mido.MetaMessage("lyrics", text=note.kana)))
+                    events.append((on, 2, mido.Message("note_on", note=int(note.pitch), velocity=96)))
+                    events.append((max(tick(note.end), on + 1), 0,
+                                   mido.Message("note_off", note=int(note.pitch), velocity=0)))
+            events.sort(key=lambda event: event[:2])
+            # mido の既定 (latin-1) では日本語の歌詞を書けないので UTF-8 にする。
+            midi = mido.MidiFile(ticks_per_beat=ticks_per_beat, charset="utf-8")
+            track = mido.MidiTrack()
+            midi.tracks.append(track)
+            track.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(bpm), time=0))
+            track.append(mido.MetaMessage("track_name", name="Vocal", time=0))
+            previous = 0
+            for at, _, message in events:
+                track.append(message.copy(time=at - previous))
+                previous = at
+            midi.save(str(path))
+            return path
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Could not write the vocal-line MIDI: {exc}")
             return None
 
-    async def start_extraction_task(self, file_path: str, instrument: str, lyrics: str) -> str:
-        """
-        Starts the workflow in a background thread and returns the task ID.
-        """
+    async def start_task(self, file_path: str, lyrics: str, **options: Any) -> str:
+        """Starts the workflow in a background thread and returns the task ID."""
         task_id = f"svs_{uuid.uuid4().hex[:8]}"
-        self.tasks[task_id] = {"status": "queued", "progress": 0}
-        
-        import asyncio
-        asyncio.create_task(
-            asyncio.to_thread(self.extract_midi_sync, task_id, file_path, instrument, lyrics)
-        )
+        self.tasks[task_id] = {"status": "queued", "progress": 0, "stage": "待機中"}
+        asyncio.create_task(asyncio.to_thread(self.run_pipeline, task_id, file_path, lyrics, **options))
         return task_id
 
     def get_task_status(self, task_id: str) -> Optional[Dict[str, Any]]:
@@ -339,7 +230,9 @@ class SVSService:
         Marks a task as cancelled.
         """
         if task_id in self.tasks:
-            self.tasks[task_id]["status"] = "cancelled"
-            logger.info(f"[{task_id}] Task marked as cancelled.")
+            # 終わったタスクを cancelled に書き換えると、完成した結果が隠れてしまう。
+            if self.tasks[task_id].get("status") not in ("completed", "error", "cancelled"):
+                self.tasks[task_id]["status"] = "cancelled"
+                logger.info(f"[{task_id}] Task marked as cancelled.")
             return True
         return False

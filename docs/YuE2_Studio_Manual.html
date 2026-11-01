@@ -1,0 +1,722 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>YuE2 Studio - インスト＋歌唱付与 高品質音楽生成 完全解説マニュアル</title>
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+  <style>
+    :root {
+      --bg-main: #0a0f1d;
+      --bg-card: #111827;
+      --bg-card-hover: #1f293d;
+      --accent-emerald: #10b981;
+      --accent-teal: #14b8a6;
+      --accent-cyan: #06b6d4;
+      --accent-purple: #8b5cf6;
+      --text-main: #f3f4f6;
+      --text-muted: #9ca3af;
+      --border-color: rgba(255, 255, 255, 0.08);
+      --font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      background-color: var(--bg-main);
+      color: var(--text-main);
+      font-family: var(--font-family);
+      line-height: 1.7;
+      padding-bottom: 80px;
+    }
+
+    /* Animated background header */
+    .hero {
+      position: relative;
+      background: radial-gradient(circle at 50% 20%, rgba(16, 185, 129, 0.15), transparent 70%),
+                  linear-gradient(180deg, #0d1527 0%, var(--bg-main) 100%);
+      padding: 80px 24px 60px;
+      text-align: center;
+      border-bottom: 1px solid var(--border-color);
+      overflow: hidden;
+    }
+
+    .badge-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 14px;
+      background: rgba(16, 185, 129, 0.15);
+      border: 1px solid rgba(16, 185, 129, 0.35);
+      border-radius: 9999px;
+      color: var(--accent-emerald);
+      font-size: 0.8rem;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      margin-bottom: 20px;
+      animation: pulseGlow 2.5s infinite alternate ease-in-out;
+    }
+
+    @keyframes pulseGlow {
+      0% { box-shadow: 0 0 10px rgba(16, 185, 129, 0.2); }
+      100% { box-shadow: 0 0 25px rgba(16, 185, 129, 0.6); }
+    }
+
+    h1 {
+      font-size: 2.8rem;
+      font-weight: 900;
+      letter-spacing: -0.02em;
+      margin-bottom: 16px;
+      background: linear-gradient(135deg, #ffffff 40%, var(--accent-emerald) 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+
+    .hero-sub {
+      max-width: 800px;
+      margin: 0 auto 30px;
+      color: var(--text-muted);
+      font-size: 1.15rem;
+    }
+
+    /* Waveform audio visualizer animation */
+    .visualizer {
+      display: flex;
+      justify-content: center;
+      align-items: flex-end;
+      gap: 5px;
+      height: 48px;
+      margin-top: 20px;
+    }
+
+    .bar {
+      width: 5px;
+      background: linear-gradient(180deg, var(--accent-teal), var(--accent-emerald));
+      border-radius: 4px;
+      animation: soundWave 1.2s ease-in-out infinite alternate;
+    }
+
+    .bar:nth-child(1) { height: 30%; animation-delay: 0.1s; }
+    .bar:nth-child(2) { height: 60%; animation-delay: 0.4s; }
+    .bar:nth-child(3) { height: 90%; animation-delay: 0.2s; }
+    .bar:nth-child(4) { height: 50%; animation-delay: 0.5s; }
+    .bar:nth-child(5) { height: 80%; animation-delay: 0.3s; }
+    .bar:nth-child(6) { height: 100%; animation-delay: 0.15s; }
+    .bar:nth-child(7) { height: 40%; animation-delay: 0.6s; }
+    .bar:nth-child(8) { height: 75%; animation-delay: 0.25s; }
+    .bar:nth-child(9) { height: 55%; animation-delay: 0.45s; }
+    .bar:nth-child(10) { height: 85%; animation-delay: 0.35s; }
+
+    @keyframes soundWave {
+      0% { transform: scaleY(0.25); }
+      100% { transform: scaleY(1); }
+    }
+
+    .container {
+      max-width: 1100px;
+      margin: 0 auto;
+      padding: 40px 24px;
+    }
+
+    .section-title {
+      font-size: 1.8rem;
+      font-weight: 800;
+      color: #fff;
+      margin-bottom: 24px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .section-title::before {
+      content: "";
+      display: inline-block;
+      width: 6px;
+      height: 28px;
+      background: var(--accent-emerald);
+      border-radius: 3px;
+    }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border-color);
+      border-radius: 16px;
+      padding: 30px;
+      margin-bottom: 32px;
+      transition: all 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+
+    .card:hover {
+      border-color: rgba(16, 185, 129, 0.3);
+      transform: translateY(-2px);
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.4);
+    }
+
+    /* Grid layout */
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 24px;
+    }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 20px;
+    }
+
+    .feature-box {
+      background: rgba(255, 255, 255, 0.02);
+      border: 1px solid var(--border-color);
+      border-radius: 12px;
+      padding: 20px;
+      transition: border-color 0.2s;
+    }
+
+    .feature-box:hover {
+      border-color: rgba(16, 185, 129, 0.4);
+    }
+
+    .feature-icon {
+      font-size: 1.6rem;
+      margin-bottom: 12px;
+    }
+
+    .feature-title {
+      font-size: 1.1rem;
+      font-weight: 700;
+      color: #fff;
+      margin-bottom: 8px;
+    }
+
+    .feature-desc {
+      font-size: 0.9rem;
+      color: var(--text-muted);
+      line-height: 1.6;
+    }
+
+    /* Mermaid diagrams container */
+    .mermaid-wrapper {
+      background: #0d1322;
+      border: 1px solid rgba(16, 185, 129, 0.2);
+      border-radius: 14px;
+      padding: 24px;
+      margin: 20px 0;
+      overflow-x: auto;
+    }
+
+    /* Step guide */
+    .step-card {
+      display: flex;
+      gap: 20px;
+      padding: 20px 0;
+      border-bottom: 1px solid var(--border-color);
+    }
+
+    .step-card:last-child {
+      border-bottom: none;
+    }
+
+    .step-num {
+      flex-shrink: 0;
+      width: 44px;
+      height: 44px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, var(--accent-emerald), var(--accent-teal));
+      color: #fff;
+      font-size: 1.2rem;
+      font-weight: 800;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 4px 15px rgba(16, 185, 129, 0.3);
+    }
+
+    .step-content h3 {
+      font-size: 1.15rem;
+      font-weight: 700;
+      color: #fff;
+      margin-bottom: 6px;
+    }
+
+    .step-content p {
+      color: var(--text-muted);
+      font-size: 0.95rem;
+    }
+
+    /* Table styles */
+    .tech-table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 16px;
+    }
+
+    .tech-table th, .tech-table td {
+      padding: 14px 18px;
+      text-align: left;
+      border-bottom: 1px solid var(--border-color);
+      font-size: 0.95rem;
+    }
+
+    .tech-table th {
+      background: rgba(255, 255, 255, 0.04);
+      color: var(--accent-emerald);
+      font-weight: 700;
+    }
+
+    .tech-table tr:hover td {
+      background: rgba(255, 255, 255, 0.02);
+    }
+
+    /* Code block styling */
+    pre, code {
+      font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+    }
+
+    pre {
+      background: #090e17;
+      border: 1px solid var(--border-color);
+      border-radius: 10px;
+      padding: 16px;
+      color: #34d399;
+      font-size: 0.88rem;
+      overflow-x: auto;
+      margin: 12px 0;
+    }
+
+    .btn-action {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: linear-gradient(135deg, var(--accent-emerald), var(--accent-teal));
+      color: #fff;
+      text-decoration: none;
+      font-weight: 700;
+      padding: 12px 24px;
+      border-radius: 10px;
+      font-size: 0.95rem;
+      transition: all 0.2s;
+    }
+
+    .btn-action:hover {
+      opacity: 0.9;
+      transform: translateY(-1px);
+      box-shadow: 0 6px 20px rgba(16, 185, 129, 0.4);
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Hero Section -->
+  <header class="hero">
+    <div class="badge-pill">✨ Frontier Music with Symbolic Planning · 2026.09</div>
+    <h1>YuE 2 Studio 総合解説マニュアル</h1>
+    <p class="hero-sub">
+      公式 YuE2（<code>m-a-p/YuE2-3B</code> / yue2-infer 0.1.6）を実際に組み込んだ統合スタジオです。
+      インストを SheetSage2 でメロディ譜（ABC）に採譜し、その譜面に沿って YuE2 が 48kHz ステレオで歌を付与します。
+      生成エンジンは本物の YuE2 のみで、代替合成やダミー音源は使いません。
+    </p>
+
+    <!-- Animated Equalizer -->
+    <div class="visualizer">
+      <div class="bar"></div>
+      <div class="bar"></div>
+      <div class="bar"></div>
+      <div class="bar"></div>
+      <div class="bar"></div>
+      <div class="bar"></div>
+      <div class="bar"></div>
+      <div class="bar"></div>
+      <div class="bar"></div>
+      <div class="bar"></div>
+    </div>
+  </header>
+
+  <main class="container">
+
+    <!-- 1. 構成 -->
+    <section>
+      <h2 class="section-title">1. このアプリの YuE2 統合構成</h2>
+      <p style="color:var(--text-muted); margin-bottom:24px;">
+        YuE2・SheetSage2・本アプリのバックエンドは <strong>torch / transformers / numpy のピンが互いに衝突する</strong>ため、
+        公式ドキュメント（models-and-setup.md「Keep the environments separate」）の指示どおり
+        <strong>3つの独立した Python 仮想環境</strong>に分離し、音声ファイルと ABC 譜だけを受け渡しています。
+        GPU は 1 枚なので、採譜・プラン・生成はサーバ側のロックで必ず直列実行されます。
+      </p>
+
+      <div class="mermaid-wrapper">
+        <div class="mermaid">
+flowchart LR
+  subgraph UI["ブラウザ :3300"]
+    TAB["YuE 2 Studio タブ"]
+  end
+  subgraph API["FastAPI :8100 / server venv"]
+    R["routers/yue2.py<br/>タスク登録・進捗"]
+    S["yue2_service.py<br/>サブプロセス制御"]
+    D["Demucs htdemucs_ft<br/>歌声分離"]
+    L["librosa<br/>BPM・キー解析"]
+  end
+  subgraph SS2[".venv-sheetsage2 / Python 3.10"]
+    T["SheetSage2 infer.py<br/>+ MERT-v2-FullSong"]
+  end
+  subgraph Y2[".venv-yue2 / Python 3.12"]
+    G["yue2 CLI<br/>YuE2-3B + YuE2-Vae"]
+  end
+  TAB -->|"POST /api/yue2/*"| R
+  TAB -->|"GET /task/id"| R
+  R --> S
+  S --> L
+  S -->|"音声 → score.abc"| T
+  S -->|"request.json + score.abc → audio.flac"| G
+  S -->|"hybrid / vocal_only"| D
+        </div>
+      </div>
+
+      <h3 style="margin:32px 0 12px; font-size:1.15rem;">公式要件と本機の実測値</h3>
+      <table class="tech-table">
+        <thead><tr><th>項目</th><th>公式要件</th><th>この環境</th></tr></thead>
+        <tbody>
+          <tr><td>OS</td><td>Linux</td><td>Windows 11（非公式構成。cp312 の torch 2.10.0+cu128 wheel で動作）</td></tr>
+          <tr><td>Python</td><td>3.10 以上（リリースカードは 3.12）</td><td>YuE2: 3.12 / SheetSage2: 3.10</td></tr>
+          <tr><td>GPU</td><td>BF16 対応 NVIDIA・<strong>24GB VRAM</strong></td><td>RTX 3060 <strong>12GB</strong> / compute 8.6</td></tr>
+          <tr><td>省メモリ手段</td><td><code>--budget</code> / <code>--offload-ar</code> / <code>--quantization fp8</code></td>
+              <td><code>--budget 12 --offload-ar</code> のみ。<strong>fp8 は compute 8.9 以上が必須</strong>のため使用不可</td></tr>
+          <tr><td>Attention 実装</td><td>Flash Attention（CUDA グラフ経路）</td>
+              <td><strong>使用不可</strong>。Windows の torch wheel は Flash Attention 無効ビルドのため
+              <code>backend=torch-eager</code>（CUDA グラフなし・SDPA）で実行</td></tr>
+          <tr><td>出力</td><td>48kHz ステレオ（量子化なし）</td><td>audio.flac（24bit）+ 配信用 MP3 320k</td></tr>
+        </tbody>
+      </table>
+      <div class="feature-box" style="margin-top:16px;">
+        <div class="feature-title">⚠ VRAM について</div>
+        <div class="feature-desc">
+          公式要件 24GB に対して本機は 12GB です。<code>budget=12</code> + AR モデルの CPU 退避で動かしますが、
+          生成中に VRAM 不足になる可能性があります。失敗時はアプリが原因を判別して日本語で表示します。
+          他の GPU プロセス（ComfyUI・ACE-Step など）は必ず終了してから実行してください。
+        </div>
+      </div>
+      <div class="feature-box" style="margin-top:16px;">
+        <div class="feature-title">⏱ 生成速度（この環境の実測値）</div>
+        <div class="feature-desc">
+          RTX 3060 12GB / <code>backend=torch-eager</code> / <code>cot=off</code> で、
+          歌詞2行から <strong>128秒（2:08）の曲を 43分（2577秒）</strong>で生成できました（途中打ち切りなし）。内訳:
+          <table class="tech-table" style="margin-top:10px;">
+            <thead><tr><th>工程</th><th>時間</th><th>内容</th></tr></thead>
+            <tbody>
+              <tr><td>Generating song（自己回帰）</td><td>1893 s</td>
+                  <td>3203 トークン / 平均 1.69 tok/s。<code>execution: eager</code> / <code>attention: sdpa</code> /
+                  <code>cfg_branches: 2</code>。文脈が伸びるほど遅くなります（序盤 4 tok/s → 終盤失速）</td></tr>
+              <tr><td>Synthesizing audio（NAR）</td><td>646 s</td><td>ODE 32 ステップ</td></tr>
+              <tr><td>Decoding audio（VAE）</td><td>21 s</td><td>48kHz ステレオへデコード</td></tr>
+            </tbody>
+          </table>
+          <p style="margin-top:10px;">
+            律速は自己回帰段です。CUDA グラフが使えないこと（Windows）と、<code>cot=off</code> では CFG が有効で
+            1 トークンあたり 2 回 forward すること（<code>cfg_branches: 2</code>）が効いています。
+            <strong><code>cot=melody</code> / <code>full</code> は cfg 既定が 1.0 で分岐が 1 本</strong>になるため、
+            自己回帰段はおよそ半分の時間になります。まずは歌詞を短く（1〜2 セクション）して試すのが現実的で、
+            速度を根本的に上げたい場合は WSL2（Linux）へ YuE2 を置いて CUDA グラフ経路を使うのが公式構成です。
+            VRAM は全工程で 10.4〜11.7GB を使い切るので、他の GPU プロセスは必ず止めてください。
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. セットアップ -->
+    <section>
+      <h2 class="section-title">2. セットアップ（初回のみ・約10GB）</h2>
+      <p style="color:var(--text-muted);">
+        次のコマンドが専用 venv の作成・公式パッケージの導入・重みの取得・環境診断まで行います。冪等なので中断しても再実行すれば続きから進みます。
+      </p>
+      <pre><code>py -3.12 scripts\setup_yue2.py                    # 全ステージ
+py -3.12 scripts\setup_yue2.py --stage yue2       # YuE2 本体のみ
+py -3.12 scripts\setup_yue2.py --stage sheetsage2 # 採譜のみ
+py -3.12 scripts\setup_yue2.py --stage doctor     # 環境診断のみ</code></pre>
+
+      <table class="tech-table">
+        <thead><tr><th>取得物</th><th>用途</th><th>サイズ</th></tr></thead>
+        <tbody>
+          <tr><td><code>m-a-p/YuE2-3B</code></td><td>スタイル+歌詞 → ABC プラン → セマンティックトークン</td><td>6.8 GB</td></tr>
+          <tr><td><code>m-a-p/YuE2-Vae</code></td><td>潜在表現 → 48kHz ステレオ音声デコーダ</td><td>0.5 GB</td></tr>
+          <tr><td><code>m-a-p/SheetSage2</code></td><td>音源 → メロディ/コード/ABC 採譜（<code>infer.py</code> 同梱）</td><td>0.2 GB</td></tr>
+          <tr><td><code>m-a-p/MERT-v2-FullSong</code></td><td>SheetSage2 が自動ロードする親エンコーダ</td><td>2.4 GB</td></tr>
+          <tr><td>torch 2.10.0+cu128 / 2.8.0+cu126</td><td>各 venv のランタイム（公式ピン）</td><td>約 5 GB</td></tr>
+        </tbody>
+      </table>
+      <p style="color:var(--text-muted); margin-top:12px;">
+        配置先は <code>yue2/</code>（<code>.gitignore</code> 済み）。<code>yue2-infer</code> は PyPI に存在せず、
+        公式リポジトリのタグ <code>yue2-v0.1.6</code> から導入します（公式が「似た名前の PyPI パッケージを使うな」と明示）。
+        導入状況はアプリ画面上部の「実行環境」パネルと <code>GET /api/yue2/health</code> で確認できます。
+      </p>
+    </section>
+
+    <!-- 3. 使い方 -->
+    <section>
+      <h2 class="section-title">3. インストに歌を付与する 4 ステップ</h2>
+
+      <div class="mermaid-wrapper">
+        <div class="mermaid">
+sequenceDiagram
+  participant U as ユーザー
+  participant A as アプリ (8100)
+  participant S as SheetSage2
+  participant Y as YuE2
+  participant D as Demucs
+  U->>A: ① インストをアップロード
+  A->>A: librosa で BPM / キー / 尺
+  A-->>U: 解析結果（style に自動反映）
+  U->>A: ② 歌詞・スタイル・cot・仕上げモード
+  U->>A: ③ 採譜を実行
+  A->>S: infer.py --melody-only
+  S-->>A: score.abc
+  A-->>U: ABC 譜（編集可）
+  U->>A: ④ 生成を実行
+  A->>Y: yue2 generate --abc-file score.abc --cot melody
+  Y-->>A: audio.flac（48kHz ステレオ）
+  A->>D: hybrid のとき歌声を分離
+  D-->>A: vocals.wav
+  A->>A: 元インストに重ねる（元音源は再生成しない）
+  A-->>U: 完成曲 + 歌声ステム
+        </div>
+      </div>
+
+      <div class="step-card">
+        <div class="step-num">1</div>
+        <div class="step-content">
+          <h3>インスト音源のアップロードと解析</h3>
+          <p>mp3 / wav / flac / ogg / aac / m4a（最大 200MB）。librosa が BPM・キー・コード進行・全体の尺を推定し、
+          BPM とキーはスタイルプロンプトに自動追記されます（YuE2 はテンポも文字列で受け取ります）。
+          この工程に GPU は使いません。</p>
+        </div>
+      </div>
+
+      <div class="step-card">
+        <div class="step-num">2</div>
+        <div class="step-content">
+          <h3>歌詞とスタイルの設定</h3>
+          <p>歌詞は <code>[Verse]</code> <code>[Chorus]</code> などのセクションタグを付けます（公式 <code>song.json</code> と同じ形式）。
+          スタイルは<strong>英語</strong>で「言語・ジャンル・声質・楽器・テンポ」を並べるのが公式例の書き方です。
+          シードを入れると同じ結果を再現できます（空欄ならランダム。ブラウザで丸められない 0 以上 2<sup>53</sup> 未満の整数）。</p>
+        </div>
+      </div>
+
+      <div class="step-card">
+        <div class="step-num">3</div>
+        <div class="step-content">
+          <h3>ABC 譜を用意する（採譜 or プランナ）</h3>
+          <p><strong>インストのメロディを引き継ぐなら「採譜」</strong>。SheetSage2 がメロディ譜を書き起こします（公式カバー手順のステップ1）。
+          新曲として作るなら「YuE2 プランナ」で譜面を生成します。どちらも編集可で、直接貼り付けても構いません。
+          <code>cot=off</code> のときは譜面なしで歌詞とスタイルから直接生成します。</p>
+        </div>
+      </div>
+
+      <div class="step-card">
+        <div class="step-num">4</div>
+        <div class="step-content">
+          <h3>生成と仕上げ</h3>
+          <p>YuE2 が 48kHz ステレオの完成曲を生成します。所要時間は数分〜数十分で、進捗は YuE2 自身のステージ
+          （Planning score → Generating song → Synthesizing audio → Decoding audio）がそのまま画面に出ます。
+          途中で「中断」も可能です。</p>
+        </div>
+      </div>
+
+      <h3 style="margin:32px 0 12px; font-size:1.15rem;">仕上げモードの違い</h3>
+      <table class="tech-table">
+        <thead><tr><th>モード</th><th>最終音源</th><th>元インスト</th><th>向く用途</th></tr></thead>
+        <tbody>
+          <tr><td><strong>Hybrid</strong></td>
+              <td>元インスト + YuE2 の歌声（Demucs で抽出）</td>
+              <td><strong>そのまま維持</strong>（再生成しない）</td>
+              <td>自分で作ったインストに歌だけ乗せたい</td></tr>
+          <tr><td><strong>Reimagine</strong></td>
+              <td>YuE2 が生成した 48kHz 完成曲</td>
+              <td>採譜の参照のみに使用</td>
+              <td>音質最優先・公式カバー手順そのまま</td></tr>
+          <tr><td><strong>Vocal Stem</strong></td>
+              <td>分離した歌声トラック</td>
+              <td>使用しない</td>
+              <td>DAW で自分でミックスする</td></tr>
+        </tbody>
+      </table>
+      <div class="feature-box" style="margin-top:16px;">
+        <div class="feature-title">Hybrid の注意点</div>
+        <div class="feature-desc">
+          <p>YuE2 は元インストの波形に同期して歌うわけではありません（譜面を介した再生成です）。
+          実測では、40秒のサビに対して YuE2 は「イントロ19秒 → 歌17秒 → 間奏 → 歌」という
+          <strong>独自の66秒アレンジ</strong>を返しました。そのまま t=0 から重ねると冒頭19秒が無声になります。</p>
+          <p style="margin-top:8px;"><strong>歌い出しの整合（既定 ON）:</strong>
+          歌声ステム先頭の無声部（50ms 窓の RMS がしきい値未満）を自動トリムし、歌い出しを
+          <code>vocal_offset</code>（秒、既定 0）に置きます。<strong>レベル整合（既定 ON）:</strong>
+          Demucs 分離後の歌声は控えめなので、有声区間の RMS がインスト RMS × <code>level_ratio</code>（既定 1.0）に
+          なるようゲインを自動算出し、その上で <code>vocal_gain</code> を掛けます。出力の長さは常に元インストと同じで
+          （歌が先に終われば残りはインストのみ）、リミッターやコンプは元インストに掛けず、クリップしそうなときだけ
+          全体を一律に下げます。結果には「先頭トリム秒数 / 歌声カバー秒数 /
+          適用ゲイン」が付き、歌声がミックスの 6 割未満しか覆わないときは警告が出ます。</p>
+          <p style="margin-top:8px;">歌唱区間が短いのは歌詞の音節数が旋律の音数より少ないのが主因です
+          （4行≒52音節 → 17秒、6行≒79音節で 73音の旋律をほぼ埋める）。位置やレベルの微調整は
+          <strong>再ミックス</strong>（<code>POST /api/yue2/remix</code>・GPU 不要・数秒）で再生成なしに行えます。</p>
+          <p style="margin-top:8px;"><strong>サンプリングレート:</strong>
+          歌声分離に使う Demucs は 44.1kHz で書き出します。ミックスは
+          <strong>元インストのレートを基準</strong>にし（元インストを劣化させないため）、
+          歌声側をそれに合わせてリサンプルします。24bit で書き出します。
+          元インストが 44.1kHz なら最終音源も 44.1kHz になるので、
+          YuE2 の 48kHz をそのまま使いたい場合は Reimagine モードか、
+          結果画面の「YuE2 オリジナル出力（48kHz FLAC）」を使ってください。
+          最終音源のレートは結果画面に実測値で表示され、48kHz と異なる場合は警告が出ます。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. API -->
+    <section>
+      <h2 class="section-title">4. API と画面の対応</h2>
+      <table class="tech-table">
+        <thead><tr><th>エンドポイント</th><th>処理</th><th>応答</th></tr></thead>
+        <tbody>
+          <tr><td><code>GET /api/yue2/health</code></td><td>導入状況 + <code>yue2 doctor</code>（GPU・依存関係）</td><td>即時</td></tr>
+          <tr><td><code>GET /api/yue2/presets</code></td><td>スタイルプリセット</td><td>即時</td></tr>
+          <tr><td><code>POST /api/yue2/upload</code></td><td>インスト保存 + 音響解析</td><td>即時（数秒）</td></tr>
+          <tr><td><code>POST /api/yue2/transcribe</code></td><td>SheetSage2 採譜</td><td><code>task_id</code></td></tr>
+          <tr><td><code>POST /api/yue2/plan</code></td><td>YuE2 プランナ（<code>--stage plan</code>）</td><td><code>task_id</code></td></tr>
+          <tr><td><code>POST /api/yue2/generate</code></td><td>YuE2 生成 + 仕上げ</td><td><code>task_id</code></td></tr>
+          <tr><td><code>POST /api/yue2/remix</code></td><td>生成済みタスクの歌声ステムを元インストに重ね直す（オフセット / ゲイン / 自動レベル）</td><td>即時（数秒・CPU）</td></tr>
+          <tr><td><code>GET /task/{task_id}</code></td><td>進捗・結果の取得（既存タスク基盤を共用）</td><td>2秒間隔でポーリング</td></tr>
+          <tr><td><code>POST /task/{task_id}/cancel</code></td><td>中断要求（サブプロセスを終了）</td><td>即時</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- 5. パラメータ -->
+    <section>
+      <h2 class="section-title">5. パラメータ</h2>
+      <table class="tech-table">
+        <thead><tr><th>項目</th><th>既定</th><th>意味</th></tr></thead>
+        <tbody>
+          <tr><td><code>cot</code></td><td>melody</td>
+              <td><code>full</code>=メロディ+コードを固定 / <code>melody</code>=メロディのみ固定（カバー推奨。伴奏の自由度が高い） / <code>off</code>=譜面なし</td></tr>
+          <tr><td><code>seed</code></td><td>ランダム</td><td>0 以上 2<sup>53</sup> 未満の整数（範囲外は 400）。同じ値 + 同じ入力で再現可能</td></tr>
+          <tr><td><code>cfg_scale</code></td><td>1.0（cot=off は 1.01）</td><td>テキスト条件の強さ。0〜20</td></tr>
+          <tr><td><code>YUE2_BUDGET_GIB</code></td><td>12</td><td>GPU メモリ上限の宣言値。2GiB を予備に残す設計</td></tr>
+          <tr><td><code>YUE2_OFFLOAD_AR</code></td><td>true</td><td>AR モデルを段階間で CPU に退避し、VAE デコードに VRAM を譲る</td></tr>
+          <tr><td><code>YUE2_QUANTIZATION</code></td><td>none</td><td>fp8 は compute capability 8.9 以上のみ。3060 では none 固定</td></tr>
+          <tr><td><code>YUE2_BACKEND</code></td><td>torch-eager（Windows）</td>
+              <td><code>torch</code>=CUDA グラフ（Linux 向け・高速） / <code>torch-eager</code>=SDPA のみ（Windows 必須） / <code>vllm</code>=Linux 専用</td></tr>
+          <tr><td><code>YUE2_SHEETSAGE_MAX_SECONDS</code></td><td>300</td><td>採譜する長さの上限（秒）。超えた部分は採譜されず、採譜結果に警告が出る</td></tr>
+          <tr><td><code>align_onset</code></td><td>true</td><td>歌声ステム先頭の無声部（YuE2 のイントロ）をトリムして歌い出しを揃える</td></tr>
+          <tr><td><code>vocal_offset</code></td><td>0.0</td><td>歌い出し位置（秒）。正で遅らせ、負で早める</td></tr>
+          <tr><td><code>auto_level</code> / <code>level_ratio</code></td><td>true / 1.0</td><td>有声区間 RMS をインスト RMS × 比率に自動整合。その後 <code>vocal_gain</code> を掛ける</td></tr>
+        </tbody>
+      </table>
+      <p style="color:var(--text-muted); margin-top:12px;">
+        いずれもリポジトリ直下の <code>.env</code> で変更できます（<code>server/core/config.py</code> が読み込みます）。
+      </p>
+    </section>
+
+    <!-- 6. 生成物 -->
+    <section>
+      <h2 class="section-title">6. 生成物</h2>
+      <p style="color:var(--text-muted);">
+        タスクごとに <code>outputs/yue2/&lt;task_id&gt;/</code> に保存されます。YuE2 は再現に必要な情報を一式書き出します。
+      </p>
+      <table class="tech-table">
+        <thead><tr><th>ファイル</th><th>内容</th></tr></thead>
+        <tbody>
+          <tr><td><code>out/song/audio.flac</code></td><td>YuE2 のオリジナル出力（48kHz ステレオ / 24bit）</td></tr>
+          <tr><td><code>out/song/score.abc</code></td><td>実際に使われた ABC 譜</td></tr>
+          <tr><td><code>out/song/result.json</code></td><td>状態・尺・所要時間・重みの同一性・成果物ハッシュ</td></tr>
+          <tr><td><code>out/song/plan.json</code> / <code>semantic.npy</code> / <code>latent.npy</code></td><td>プラン・中間トークン・潜在表現（再デコード用）</td></tr>
+          <tr><td><code>hybrid_mix.wav</code> / <code>.mp3</code></td><td>元インストに歌声を重ねたミックス</td></tr>
+          <tr><td><code>stems/*vocals*.wav</code></td><td>Demucs が分離した歌声ステム</td></tr>
+          <tr><td><code>generate.log</code> / <code>plan.log</code></td><td>YuE2 の実行ログ（失敗時の一次資料）</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- 7. トラブルシューティング -->
+    <section>
+      <h2 class="section-title">7. トラブルシューティング</h2>
+      <div class="grid-2">
+        <div class="feature-box">
+          <div class="feature-title">VRAM 不足で停止する</div>
+          <div class="feature-desc">他の GPU プロセスを終了し、<code>.env</code> の <code>YUE2_BUDGET_GIB</code> を下げて再試行します。
+          アプリは OOM を検出して日本語の対処案を表示します。</div>
+        </div>
+        <div class="feature-box">
+          <div class="feature-title">USE_FLASH_ATTENTION was not enabled for build</div>
+          <div class="feature-desc">Windows 版 torch は Flash Attention を含みません。
+          <code>.env</code> に <code>YUE2_BACKEND=torch-eager</code> を設定します（既定値）。
+          速度が必要なら WSL2（Linux）に YuE2 を置くのが公式構成です。</div>
+        </div>
+        <div class="feature-box">
+          <div class="feature-title">fp8 が使えない</div>
+          <div class="feature-desc">compute capability 8.9 以上（Ada / Hopper 以降）が必須です。
+          RTX 3060 は 8.6 なので <code>YUE2_QUANTIZATION=none</code> のままにします。</div>
+        </div>
+        <div class="feature-box">
+          <div class="feature-title">「未導入」と表示される</div>
+          <div class="feature-desc"><code>py -3.12 scripts\setup_yue2.py</code> を実行し、
+          画面の「再診断」を押します。どの部品が欠けているかは health の <code>components</code> で分かります。</div>
+        </div>
+        <div class="feature-box">
+          <div class="feature-title">曲が途中で切れる（truncated）</div>
+          <div class="feature-desc">生成トークン上限に達しています。歌詞を短くするか、セクションを分けて複数回生成してください。</div>
+        </div>
+        <div class="feature-box">
+          <div class="feature-title">採譜が失敗する</div>
+          <div class="feature-desc">SheetSage2 は FFmpeg 6.1 とその共有ライブラリを要求します。
+          ログは <code>outputs/yue2/&lt;task_id&gt;/sheetsage2.log</code> と <code>transcription/failure.json</code> を確認します。</div>
+        </div>
+        <div class="feature-box">
+          <div class="feature-title">歌が聞こえない / 途中から始まる</div>
+          <div class="feature-desc">YuE2 出力のイントロがサビに重なっているか、歌声レベルが低いのが典型です。
+          既定の歌い出し整合＋自動レベルで解消します。結果画面の「歌声カバー」が短い場合は歌詞を増やして再生成、
+          位置の微調整は再ミックスの <code>vocal_offset</code> で行います。</div>
+        </div>
+        <div class="feature-box">
+          <div class="feature-title">歌とインストがズレる</div>
+          <div class="feature-desc">YuE2 は譜面経由の再生成なので波形同期はしません。歌声ステムを DAW で微調整するか、
+          Reimagine モードで YuE2 の伴奏ごと使ってください。</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 8. 出典 -->
+    <section>
+      <h2 class="section-title">8. 出典</h2>
+      <p style="color:var(--text-muted);">
+        本ページの仕様・要件・既定値は下記の一次情報に基づきます（2026-09-13 時点）。
+        ベンチマーク値（WildSongBench 192 プロンプトでの SongBench 平均、ゼロショットカバーの CLEWS mAP）は
+        公式リポジトリ <code>docs/benchmarks.md</code> の記載です。
+      </p>
+      <ul style="color:var(--text-muted); margin:12px 0 0 20px; line-height:2;">
+        <li><a href="https://github.com/multimodal-art-projection/YuE" target="_blank" rel="noopener">公式リポジトリ multimodal-art-projection/YuE</a>（README / docs/generation.md / docs/covers.md / src/yue2/*）</li>
+        <li><a href="https://map-yue2.github.io/" target="_blank" rel="noopener">YuE2 プロジェクトページ・デモ</a></li>
+        <li><a href="https://huggingface.co/m-a-p/YuE2-3B" target="_blank" rel="noopener">m-a-p/YuE2-3B</a> / <a href="https://huggingface.co/m-a-p/SheetSage2" target="_blank" rel="noopener">m-a-p/SheetSage2</a></li>
+      </ul>
+    </section>
+
+  </main>
+
+  <script>
+    mermaid.initialize({
+      startOnLoad: true,
+      theme: 'dark',
+      themeVariables: {
+        darkMode: true,
+        background: '#0d1322',
+        primaryColor: '#10b981',
+        primaryBorderColor: '#059669',
+        primaryTextColor: '#ffffff',
+        lineColor: '#14b8a6',
+        secondaryColor: '#1e293b',
+        tertiaryColor: '#0f172a'
+      }
+    });
+  </script>
+</body>
+</html>
+

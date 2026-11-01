@@ -11,7 +11,7 @@ export const VocalStudioHeader: React.FC = () => {
                 カスタムAIボーカルスタジオ
             </h1>
             <p className="text-lg text-slate-400 max-w-2xl mx-auto leading-relaxed">
-                既存のインストゥルメンタル楽曲と歌詞から、AI技術（Audio-to-MIDI分離＆歌声合成）を用いて新しいボーカルトラックを生成し、完璧なミックスを作り出します。
+                インスト音源の旋律と拍を採譜し、歌詞を音符に割り当てて、歌声合成（DiffSinger）で楽譜どおりに歌わせます。元のインストは作り直さず、歌だけを重ねます。
             </p>
         </div>
     );

@@ -1,0 +1,4 @@
+# cmd.exe misparses LF-only batch files (it re-seeks by byte offset per line),
+# so batch scripts must always be checked out with CRLF line endings.
+*.bat text eol=crlf
+*.cmd text eol=crlf

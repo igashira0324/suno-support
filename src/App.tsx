@@ -6,11 +6,13 @@ import ResultSection from './features/results/components/ResultSection';
 import AceStepTab from './components/AceStepTab';
 import MvProductionTab from './components/MvProductionTab';
 import VocalStudioTab from './features/vocal-studio/components/VocalStudioTab';
-import { AudioWaveform as Waveform, Sparkles, AlertCircle, Wand2, Music, Settings, Info, Video, AudioLines } from 'lucide-react';
+import YuE2StudioTab from './components/YuE2StudioTab';
+import SongStudioTab from './features/song-studio/components/SongStudioTab';
+import { AudioWaveform as Waveform, Sparkles, AlertCircle, Wand2, Music, Settings, Info, Video, AudioLines, Mic } from 'lucide-react';
 import { toApiUrl } from './api/client';
 
 const App: React.FC = () => {
-    const [activeTab, setActiveTab] = useState<'prompt' | 'ace' | 'mv' | 'vocal'>('prompt');
+    const [activeTab, setActiveTab] = useState<'prompt' | 'ace' | 'mv' | 'vocal' | 'yue2' | 'song'>('prompt');
     const [state, setState] = useState<AppState>({
         inputText: '',
         youtubeUrl: '',
@@ -234,6 +236,27 @@ const App: React.FC = () => {
                             <AudioLines className="w-4 h-4" />
                             Vocal Studio
                         </button>
+                        <button
+                            onClick={() => setActiveTab('yue2')}
+                            className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-bold transition-all ${activeTab === 'yue2'
+                                ? 'bg-emerald-600 text-white shadow-lg shadow-emerald-500/20'
+                                : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
+                                }`}
+                        >
+                            <Music className="w-4 h-4" />
+                            YuE 2 Studio
+                            <span className="text-[9px] font-black bg-emerald-500 text-white px-1.5 py-0.5 rounded-full leading-none">NEW</span>
+                        </button>
+                        <button
+                            onClick={() => setActiveTab('song')}
+                            className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-bold transition-all ${activeTab === 'song'
+                                ? 'bg-amber-600 text-white shadow-lg shadow-amber-500/20'
+                                : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
+                                }`}
+                        >
+                            <Mic className="w-4 h-4" />
+                            Song Studio
+                        </button>
                     </nav>
 
                     <div className="hidden md:flex items-center gap-4">
@@ -293,6 +316,12 @@ const App: React.FC = () => {
                 </div>
                 <div style={{ display: activeTab === 'vocal' ? 'block' : 'none' }}>
                     <VocalStudioTab />
+                </div>
+                <div style={{ display: activeTab === 'yue2' ? 'block' : 'none' }}>
+                    <YuE2StudioTab />
+                </div>
+                <div style={{ display: activeTab === 'song' ? 'block' : 'none' }}>
+                    <SongStudioTab />
                 </div>
             </main>
 

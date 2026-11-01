@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef } from 'react';
 import { 
     Settings, 
     Sliders, 
@@ -17,7 +17,10 @@ import {
     Music2,
     Scissors,
     Layers,
-    Mic
+    Mic,
+    Upload,
+    X,
+    Wand2
 } from 'lucide-react';
 import { AceStepState } from '../types';
 
@@ -39,6 +42,8 @@ export const SettingsSection: React.FC<SettingsSectionProps> = ({
     healthError = null
 }) => {
     const [showAdvanced, setShowAdvanced] = useState(false);
+    const [isVcDragOver, setIsVcDragOver] = useState(false);
+    const vcFileInputRef = useRef<HTMLInputElement>(null);
 
     const getModeDescription = (mode: string) => {
         switch (mode) {
@@ -385,6 +390,130 @@ export const SettingsSection: React.FC<SettingsSectionProps> = ({
                             >
                                 <div className={`absolute top-0.5 w-2.5 h-2.5 bg-white rounded-full transition-all ${state.masterOverlay ? 'left-4' : 'left-0.5'}`} />
                             </button>
+                        </div>
+
+                        {/* Japanese lyric preprocessing (server/lyrics_ja.py) */}
+                        <div className="pt-3 border-t border-white/5 space-y-2">
+                            <div className="flex items-center justify-between">
+                                <div className="flex flex-col">
+                                    <label className="text-[8px] text-slate-500 font-bold uppercase">歌詞の読みを整える</label>
+                                    <span className="text-[7px] text-slate-600 italic">助詞 は/へ/を → わ/え/お、数字をかな読みにして渡します（表示の歌詞は変わりません）</span>
+                                </div>
+                                <button
+                                    onClick={() => setState(prev => ({ ...prev, normalizeLyricsOverlay: !prev.normalizeLyricsOverlay }))}
+                                    className={`w-7 h-3.5 rounded-full relative transition-colors flex-shrink-0 ${state.normalizeLyricsOverlay ? 'bg-emerald-600' : 'bg-slate-700'}`}
+                                >
+                                    <div className={`absolute top-0.5 w-2.5 h-2.5 bg-white rounded-full transition-all ${state.normalizeLyricsOverlay ? 'left-4' : 'left-0.5'}`} />
+                                </button>
+                            </div>
+                            {state.normalizeLyricsOverlay && (
+                                <div className="flex items-center gap-2">
+                                    <label className="text-[8px] text-slate-500 font-bold uppercase whitespace-nowrap">表記</label>
+                                    <select
+                                        value={state.lyricsScriptOverlay}
+                                        onChange={(e) => setState(prev => ({ ...prev, lyricsScriptOverlay: e.target.value as 'auto' | 'kana' | 'romaji' }))}
+                                        className="flex-1 bg-slate-900/50 border border-slate-800 rounded-lg px-2 py-1 text-[10px] text-slate-200 focus:outline-none focus:border-emerald-500/60"
+                                    >
+                                        <option value="auto">漢字かな交じりのまま</option>
+                                        <option value="kana">すべてひらがな</option>
+                                        <option value="romaji">ローマ字（歌詞が飛ぶ・読み違えるときに）</option>
+                                    </select>
+                                </div>
+                            )}
+                        </div>
+
+                        {/* Voice Conversion (Seed-VC) toggle + reference-voice upload */}
+                        <div className="pt-3 border-t border-white/5 space-y-3">
+                            <div className="flex items-center justify-between">
+                                <div className="flex flex-col">
+                                    <label className="text-[8px] text-slate-500 font-bold uppercase flex items-center gap-1">
+                                        <Wand2 className="w-3 h-3 text-emerald-400" /> 声質変換（Voice Conversion）
+                                    </label>
+                                    <span className="text-[7px] text-slate-600 italic">AIが作曲したメロディはそのまま、声色だけお手本の声に差し替えます</span>
+                                </div>
+                                <button
+                                    onClick={() => setState(prev => ({ ...prev, useVoiceConversionOverlay: !prev.useVoiceConversionOverlay }))}
+                                    className={`w-7 h-3.5 rounded-full relative transition-colors flex-shrink-0 ${state.useVoiceConversionOverlay ? 'bg-emerald-600' : 'bg-slate-700'}`}
+                                >
+                                    <div className={`absolute top-0.5 w-2.5 h-2.5 bg-white rounded-full transition-all ${state.useVoiceConversionOverlay ? 'left-4' : 'left-0.5'}`} />
+                                </button>
+                            </div>
+
+                            {state.useVoiceConversionOverlay && (
+                                <div className="space-y-2 animate-in fade-in slide-in-from-top-2 duration-300">
+                                    <div
+                                        onDragOver={(e) => { e.preventDefault(); setIsVcDragOver(true); }}
+                                        onDragLeave={() => setIsVcDragOver(false)}
+                                        onDrop={(e) => {
+                                            e.preventDefault();
+                                            setIsVcDragOver(false);
+                                            const file = e.dataTransfer.files?.[0];
+                                            if (file && file.type.startsWith('audio/')) {
+                                                setState(prev => ({ ...prev, voiceConversionReferenceFile: file }));
+                                            }
+                                        }}
+                                        className={`relative p-4 border-2 border-dashed rounded-xl flex flex-col items-center justify-center gap-1 transition-all ${
+                                            state.voiceConversionReferenceFile
+                                                ? 'border-emerald-500/50 bg-emerald-500/5'
+                                                : isVcDragOver
+                                                    ? 'border-emerald-500 bg-emerald-600/10'
+                                                    : 'border-slate-800 hover:border-slate-700 hover:bg-slate-800/20'
+                                        }`}
+                                    >
+                                        <input
+                                            ref={vcFileInputRef}
+                                            type="file"
+                                            accept="audio/*"
+                                            onChange={(e) => {
+                                                const file = e.target.files?.[0];
+                                                if (file) setState(prev => ({ ...prev, voiceConversionReferenceFile: file }));
+                                            }}
+                                            className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10"
+                                        />
+                                        {state.voiceConversionReferenceFile ? (
+                                            <div className="flex items-center gap-2">
+                                                <Mic className="w-4 h-4 text-emerald-400" />
+                                                <span className="text-[10px] font-bold text-slate-200 truncate max-w-[200px]">{state.voiceConversionReferenceFile.name}</span>
+                                                <button
+                                                    onClick={(e) => {
+                                                        e.stopPropagation();
+                                                        setState(prev => ({ ...prev, voiceConversionReferenceFile: null }));
+                                                        // Reset the native input's value too, otherwise re-selecting the
+                                                        // exact same file afterward fires no change event (browser
+                                                        // only fires 'change' when the value actually changes).
+                                                        if (vcFileInputRef.current) vcFileInputRef.current.value = '';
+                                                    }}
+                                                    className="relative z-20 p-1 rounded-lg text-slate-500 hover:text-red-400 transition-colors"
+                                                >
+                                                    <X className="w-3 h-3" />
+                                                </button>
+                                            </div>
+                                        ) : (
+                                            <>
+                                                <Upload className="w-4 h-4 text-slate-500" />
+                                                <span className="text-[9px] font-bold text-slate-400 uppercase tracking-wider">お手本の声（参照音声）をアップロード</span>
+                                                <span className="text-[7px] text-slate-600">歌声のみのクリーンな音源が高品質（BGM混在は非推奨）</span>
+                                            </>
+                                        )}
+                                    </div>
+
+                                    <div className="space-y-1.5">
+                                        <div className="flex justify-between items-center">
+                                            <span className="text-[8px] text-slate-500 font-bold uppercase">Pitch Shift（半音）</span>
+                                            <span className="text-[9px] font-mono text-emerald-400">{state.voiceConversionPitchShift > 0 ? '+' : ''}{state.voiceConversionPitchShift}</span>
+                                        </div>
+                                        <input
+                                            type="range"
+                                            min="-12"
+                                            max="12"
+                                            step="1"
+                                            value={state.voiceConversionPitchShift}
+                                            onChange={(e) => setState(prev => ({ ...prev, voiceConversionPitchShift: parseInt(e.target.value) }))}
+                                            className="w-full h-1 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-emerald-500"
+                                        />
+                                    </div>
+                                </div>
+                            )}
                         </div>
                     </div>
                 )}

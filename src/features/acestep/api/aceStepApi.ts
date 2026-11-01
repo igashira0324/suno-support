@@ -131,6 +131,12 @@ export const aceStepApi = {
     shift: number;
     infer_method: string;
     seed: number;
+    use_voice_conversion?: boolean;
+    reference_audio_path?: string | null;
+    vc_diffusion_steps?: number;
+    vc_pitch_shift?: number;
+    normalize_lyrics?: boolean;
+    lyrics_script?: 'auto' | 'kana' | 'romaji';
   }) => {
     return apiClient.post<{ task_id: string }>('/acestep/generate-vocals-overlay', params);
   },

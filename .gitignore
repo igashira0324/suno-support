@@ -46,6 +46,7 @@ outputs/
 local_llm/
 ace-step/
 seed-vc/
+/diffsinger/
 
 # Large binaries and executables
 *.exe
@@ -75,3 +76,9 @@ tsc_error.log
 tmp/
 scratch/
 archive/
+# Local input audio (may contain copyrighted material - never commit).
+# Anchored to the repo root: a bare `input/` would also hide new files under src/features/input/.
+/input/
+
+# YuE2 kit: official repo clone, dedicated venvs, and ~10GB of model weights
+/yue2/

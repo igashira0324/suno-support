@@ -43,6 +43,16 @@ export interface AceStepState {
     // Vocal-overlay mode: preserve original instrumental exactly, layer AI vocals on top
     vocalGain: number;
     masterOverlay: boolean;
+    // Vocal-overlay voice conversion (Seed-VC): replace the AI-drafted vocal's timbre
+    // with a user-supplied reference voice, keeping the AI-composed melody/pitch intact.
+    useVoiceConversionOverlay: boolean;
+    voiceConversionReferenceFile: File | null;
+    voiceConversionDiffusionSteps: number;
+    voiceConversionPitchShift: number;
+    // Japanese lyric preprocessing for 歌付与 (server/lyrics_ja.py): particles は/へ/を → わ/え/お and
+    // digits in kana; lyricsScriptOverlay chooses what the model sees (kanji as-is / all kana / romaji).
+    normalizeLyricsOverlay: boolean;
+    lyricsScriptOverlay: 'auto' | 'kana' | 'romaji';
     shift: number;
     guidance_scale: number;
     infer_method: 'ode' | 'sde';

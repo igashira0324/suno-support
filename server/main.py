@@ -4,7 +4,7 @@ from fastapi import FastAPI
 from core.config import settings
 from core.cors import setup_cors
 from core.static_files import setup_static_files
-from routers import tasks, acestep, files, suno, gemini, svs
+from routers import tasks, acestep, files, suno, gemini, svs, yue2 as yue2_router
 
 # Initialize logging
 logging.basicConfig(level=logging.INFO)
@@ -34,6 +34,7 @@ app.include_router(files.router)
 app.include_router(suno.router)
 app.include_router(gemini.router)
 app.include_router(svs.router)
+app.include_router(yue2_router.router)
 
 @app.get("/")
 async def root():

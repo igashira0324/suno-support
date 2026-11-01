@@ -41,5 +41,31 @@ class WhisperService:
             logger.error(f"Transcription failed: {e}")
             raise e
 
+    def transcribe_words(self, audio_path: str, language: Optional[str] = None) -> Dict:
+        """Word-level timestamps for aligning sung lyrics (server/vocal_align.py).
+
+        condition_on_previous_text=False keeps Whisper from looping a hallucinated line over
+        vocalise or silence; the caller still drops words placed beyond the file's end.
+        """
+        self._load_model()
+        try:
+            logger.info(f"Transcribing {audio_path} with word timestamps...")
+            return self.model.transcribe(
+                audio_path, language=language, word_timestamps=True,
+                condition_on_previous_text=False, fp16=(self.device == "cuda"))
+        except Exception as e:
+            logger.error(f"Word-level transcription failed: {e}")
+            raise e
+
+    def unload(self) -> None:
+        """Free the model (about 1 GB of VRAM for 'small') so a following YuE2 subprocess gets it back."""
+        if self.model is None:
+            return
+        self.model = None
+        import gc
+        gc.collect()
+        if self.device == "cuda":
+            torch.cuda.empty_cache()
+
 def get_whisper_service():
     return WhisperService.get_instance()

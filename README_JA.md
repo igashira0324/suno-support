@@ -38,6 +38,37 @@ graph TD
     Router -- Serve Static --> Disk
 ```
 
+## YuE2 Studio（インスト＋歌付与）
+
+公式 YuE2（`m-a-p/YuE2-3B` / yue2-infer 0.1.6）と SheetSage2 を専用 venv に導入し、
+アプリの「YuE 2 Studio」タブから使います。
+
+```bat
+py -3.12 scripts\setup_yue2.py    :: 初回のみ。約10GB（専用venv + 公式モデル）
+run_yue2_studio.bat               :: アプリ起動（8100 / 3300）
+```
+
+- 手順・パラメータ・トラブルシューティング: [`docs/YuE2_Studio_Manual.html`](docs/YuE2_Studio_Manual.html)
+- 導入状況と GPU 診断はタブ上部の「実行環境」パネル（`GET /api/yue2/health`）で確認できます。
+- **Windows では `YUE2_BACKEND=torch-eager` が必須**（Windows 版 torch は Flash Attention 無効ビルドのため）。
+
+## Vocal Studio（楽譜どおりに歌わせる歌付与）
+
+インスト音源の旋律と拍を SheetSage2 で採譜し、歌詞を音符に割り当てて、DiffSinger 音源
+（OpenUtau 形式の ONNX。既定は「コシラズ」）に歌わせます。元のインストは作り直さず、歌だけを重ねます。
+歌の時刻は原曲の拍から取るので、後から位置合わせをしなくても同期します。アプリの「Vocal Studio」タブから使います。
+
+- **必要なもの**: SheetSage2（YuE2 Studio のセットアップで入ります）と、`diffsinger/` 以下の音源・ボコーダー
+  （場所は `server/core/config.py` の `diffsinger_*`）。歌声の合成は CPU で動き、40 秒の曲で 30〜60 秒ほどです。
+- **歌詞**: 1 行が 1 フレーズです。ひらがな・カタカナで書き、助詞の「は」「へ」は「わ」「え」と書きます。
+  漢字を使うには `server/venv` に `pyopenjtalk-plus` が必要です（任意）。
+- **設定**: 歌メロの元（自動 / 楽器の主旋律 / 既存の歌）、歌詞 1 行の小節数、歌声の音量。
+  拍に対する歌の前後は `.env` の `SVS_TIMING_OFFSET_MS`（既定 15）で調整できます。
+  音の高さの揺れは `DIFFSINGER_EXPRESSIVENESS`（既定 0.8）で変えられます。上げると揺れが増えますが、音を外しやすくなります。
+- **出力**（`outputs/svs_xxxxxxxx/`）: `mix.mp3` / `mix.wav`（完成曲）、`vocal.wav`（歌だけ）、
+  `vocal_line.mid`（歌詞つきの歌メロ）、`score.json`（どの時刻に何と歌ったか）。
+- **ライセンス**: SheetSage2 は CC BY-NC 4.0（非商用）です。音源「コシラズ」は利用規約でクレジット表記を求めています。
+
 ## 起動方法
 
 Windows環境で簡単に起動できるよう、`start.bat` を用意しました。
