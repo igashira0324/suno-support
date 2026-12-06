@@ -27,6 +27,21 @@ echo.
 
 cd /d "%~dp0"
 
+:: 0. Workspace GPU lease (2026-12-06): if remotion's factory is using the GPU, stop here
+::    before touching any port. Exit 3 = busy. SUNO_IGNORE_GPU_LEASE=1 lets a person override.
+echo [0/5] Checking the workspace GPU lease ...
+python scripts\check_gpu_lease.py
+if %errorlevel% equ 3 goto :GpuBusy
+goto :LeaseOk
+
+:GpuBusy
+echo.
+echo Not started: the GPU is in use by another job. See above.
+pause
+exit /b 3
+
+:LeaseOk
+
 :: 1. Stop only the processes listening on the ports we are about to use.
 ::    Killing every python.exe / node.exe would also take down other projects' servers.
 echo [1/5] Releasing ports 8100 / 3300 ...
