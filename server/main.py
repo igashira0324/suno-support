@@ -5,6 +5,8 @@ from core.config import settings
 from core.cors import setup_cors
 from core.static_files import setup_static_files
 from routers import tasks, acestep, files, suno, gemini, svs, yue2 as yue2_router
+from core.state import tasks as task_state
+import gpu_lease_holder
 
 # Initialize logging
 logging.basicConfig(level=logging.INFO)
@@ -20,6 +22,10 @@ async def startup_event():
         logger.info(f"FFmpeg found at: {ffmpeg_path}")
     else:
         logger.warning("FFmpeg NOT found in PATH. Audio transcoding (transcode_to_mp3) will fail!")
+
+# Hold the workspace-wide GPU lease while this backend generates; refuse to start a GPU job while someone else holds it
+# (2026-12-06, workspace judgment 15. server/gpu_lease_holder.py)
+gpu_lease_holder.install(app, task_state)
 
 # Setup CORS
 setup_cors(app)
