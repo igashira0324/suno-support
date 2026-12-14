@@ -74,6 +74,11 @@ def _run_model(model_file: str, input_path: Path, out_dir: Path) -> Path:
                   use_autocast=bool(settings.separator_autocast))
     if settings.separator_model_dir:
         kwargs["model_file_dir"] = str(settings.separator_model_dir)
+    if settings.separator_overlap and settings.separator_overlap > 0:
+        # Only the MDXC (RoFormer) architecture reads these; Demucs ignores them.
+        # batch_size 1 with overlap 8 reproduced the library default bit-exactly (measured 2026-11-15).
+        kwargs["mdxc_params"] = {"segment_size": 256, "override_model_segment_size": False,
+                                 "batch_size": 1, "overlap": int(settings.separator_overlap), "pitch_shift": 0}
     separator = None
     try:
         # 歌声だけ書き出す (伴奏ステムは使わないので時間とディスクの節約)。

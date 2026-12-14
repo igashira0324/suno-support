@@ -60,8 +60,8 @@ export interface SongStudioState {
     isExtractingLyrics: boolean;
 
     // ── ミックス / 生成パラメータ ──────────────────────────────────
-    /** audio_cover_strength (0.1-0.9)。高いほど元インストに追従する */
-    coverStrength: number;
+    /** 作るテイク数 (1-8)。サーバーが採点して最良のテイクをミックスする */
+    takes: number;
     /** 重ねる歌声の相対音量 */
     vocalGain: number;
     /** matchering によるマスタリング (既定 off: 参照がボーカル無しのため) */

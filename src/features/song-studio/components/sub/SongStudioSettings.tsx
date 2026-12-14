@@ -5,7 +5,7 @@ interface SongStudioSettingsProps {
     prompt: string;
     lyrics: string;
     language: string;
-    coverStrength: number;
+    takes: number;
     vocalGain: number;
     master: boolean;
     inferenceSteps: number;
@@ -18,7 +18,7 @@ interface SongStudioSettingsProps {
     onPromptChange: (v: string) => void;
     onLyricsChange: (v: string) => void;
     onLanguageChange: (v: string) => void;
-    onCoverStrengthChange: (v: number) => void;
+    onTakesChange: (v: number) => void;
     onVocalGainChange: (v: number) => void;
     onMasterChange: (v: boolean) => void;
     onInferenceStepsChange: (v: number) => void;
@@ -75,11 +75,11 @@ const Toggle: React.FC<{
 );
 
 export const SongStudioSettings: React.FC<SongStudioSettingsProps> = ({
-    prompt, lyrics, language, coverStrength, vocalGain, master, inferenceSteps,
+    prompt, lyrics, language, takes, vocalGain, master, inferenceSteps,
     useVoiceConversion, vcDiffusionSteps, vcPitchShift, hasReference,
     isProcessing, isExtractingLyrics,
     onPromptChange, onLyricsChange, onLanguageChange,
-    onCoverStrengthChange, onVocalGainChange, onMasterChange, onInferenceStepsChange,
+    onTakesChange, onVocalGainChange, onMasterChange, onInferenceStepsChange,
     onUseVoiceConversionChange, onVcDiffusionStepsChange, onVcPitchShiftChange,
     onExtractLyrics,
 }) => {
@@ -161,10 +161,10 @@ export const SongStudioSettings: React.FC<SongStudioSettingsProps> = ({
                 </h2>
                 <div className="space-y-5">
                     <ParamSlider
-                        label="元音源への追従 (Cover Strength)"
-                        value={coverStrength} min={0.1} max={0.9} step={0.05}
-                        disabled={isProcessing} onChange={onCoverStrengthChange}
-                        hint="高いほど元インストのテンポ/キーに強く追従します (0.1-0.9)"
+                        label="テイク数 (Takes)"
+                        value={takes} min={1} max={8} step={1}
+                        disabled={isProcessing} onChange={onTakesChange}
+                        hint="歌詞のセクション（[Verse] [Chorus] など）ごとに曲を区切り、区間ごとにこの数ずつ作って、歌詞をいちばん歌えているテイクをつなぎます。歌えていない区間は最大 16 テイクまで作り直すので、3 分の曲で数十分かかります"
                     />
                     <ParamSlider
                         label="歌声の音量 (Vocal Gain)"

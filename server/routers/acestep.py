@@ -168,8 +168,25 @@ class VocalOverlayRequest(BaseModel):
     prompt: str = ""
     lyrics: str = ""
     language: str = "ja"
-    # How tightly the generated vocal is bound to the source track (0.1-0.9)
-    audio_cover_strength: float = 0.5
+    # Ignored: lego always runs at 1.0 (0.5 / 0.8 / 1.0 measured the same, 2026-11-15).
+    # Kept so that older clients which still send it are accepted.
+    audio_cover_strength: float = 1.0
+    # lego results depend mostly on the seed, so several takes are generated and the best one
+    # (server/take_scoring.py) is mixed. seed >= 0 makes the takes seed, seed+1, ...
+    takes: int = 4
+    # "sections" (default): the song is cut into the lyric sections and each one gets its own
+    # takes; the best take of every section is assembled (server/overlay_sections.py). On a
+    # 3 min instrumental with 24 lyric lines (2026-11-15) whole-song takes sang 11 lines at best,
+    # sections 15+. `takes` is then the number of takes per section and round; sections still
+    # under target_score get more rounds, up to max_takes takes each. "whole": one pass over the
+    # whole song, `takes` times (faster, used automatically when the lyrics are one short block).
+    mode: str = "sections"
+    max_takes: int = 16
+    # Whole-song takes made first in "sections" mode: where they sing each lyric line decides
+    # where the sections are (instead of splitting the song by lyric length), and their pieces
+    # are candidates too. 0 turns this off.
+    guide_takes: int = 2
+    target_score: float = 0.8
     # Volume of the overlaid vocal relative to the instrumental
     vocal_gain: float = 0.95
     # Optional matchering master pass (off by default: reference is vocal-less)
@@ -192,9 +209,10 @@ class VocalOverlayRequest(BaseModel):
     vc_pitch_shift: int = 0
     # Japanese lyric preprocessing (server/lyrics_ja.py), applied only to what the model sees:
     # particles は/へ/を sung as わ/え/お, digits read in kana. lyrics_script: auto (keep kanji),
-    # kana (all hiragana) or romaji (Hepburn; ACE-Step is reported to follow romaji better).
+    # kana (all hiragana) or romaji (Hepburn). kana is the default: on a 40 s instrumental
+    # (2026-11-15) 7 of 12 seeds sang at least half of the lyrics with kana, 2 of 12 with kanji.
     normalize_lyrics: bool = True
-    lyrics_script: str = "auto"
+    lyrics_script: str = "kana"
 
 # Directories
 UPLOAD_DIR = settings.upload_dir
@@ -579,161 +597,727 @@ def analyze_music_profile(audio_path: Path):
     return bpm, key_scale, duration
 
 
-def run_vocal_overlay_task(
-    task_id: str,
-    instrumental_path: Path,
-    prompt: str,
-    lyrics: str,
-    language: str = "ja",
-    audio_cover_strength: float = 0.5,
-    vocal_gain: float = 0.95,
-    master: bool = False,
-    inference_steps: int = 8,
-    guidance_scale: float = 7.0,
-    shift: float = 1.0,
-    infer_method: str = "ode",
-    seed: int = -1,
-    thinking: bool = False,
-    use_voice_conversion: bool = False,
-    reference_audio_path: Optional[str] = None,
-    vc_diffusion_steps: int = 50,
-    vc_pitch_shift: int = 0,
-    normalize_lyrics_text: bool = True,
-    lyrics_script: str = "auto",
-):
+OVERLAY_MAX_TAKES = 8
+OVERLAY_TASK_ID = re.compile(r"^ov_[0-9a-f]{8}$")
+# Below this share of the lyrics recognised in the best take, tell the user the result is weak.
+OVERLAY_WEAK_COVERAGE = 0.4
+
+
+def _generate_lego_take(task_id: str, instrumental_path: Path, prompt: str, lyrics: str, seed: int,
+                        gen_kwargs: Dict, timeout: float, on_progress) -> Optional[Path]:
+    """Run one ACE-Step lego generation and return the generated audio file.
+
+    Returns None when the overlay task was cancelled while waiting.
+    """
+    release = acestep_service.release_task(
+        prompt, lyrics,
+        task_type="lego",
+        src_audio_path=str(instrumental_path),
+        track_name="vocals",
+        model="acestep-v15-base",
+        seed=seed,
+        # Lossless hand-off: the stem is separated and mixed again, so an MP3 here would be
+        # one lossy generation for nothing.
+        audio_format="wav",
+        **gen_kwargs,
+    )
+    if release.get("error"):
+        raise Exception(f"ACE-Step generation failed to start: {release.get('error')}")
+    ace_task_id = release.get("task_id") or (release.get("data") or {}).get("task_id")
+    if not ace_task_id:
+        raise Exception("ACE-Step did not return a task_id")
+
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if tasks[task_id].get("status") == "cancelled":
+            return None
+        info = acestep_service.query_result(ace_task_id)
+        st = info.get("status")
+        if st == 1:
+            ace_output = _extract_acestep_output_path(info.get("result"))
+            if ace_output is None or not ace_output.exists():
+                raise Exception("ACE-Step finished but its output file was not found")
+            return ace_output
+        if st in (-1, 2):
+            raise Exception(f"ACE-Step generation failed: {info.get('error')}")
+        try:
+            on_progress(float(info.get("progress") or 0.0))
+        except (TypeError, ValueError):
+            pass
+        time.sleep(3)
+    raise Exception("ACE-Step generation timed out")
+
+
+def _mix_overlay(vocal_path: Path, instrumental_path: Path, output_dir: Path,
+                 vocal_gain: float, master: bool) -> Path:
+    """Layer `vocal_path` onto the untouched instrumental and write merged_output.wav / .mp3."""
+    from pedalboard import Pedalboard, Compressor, HighpassFilter
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    vox, sr = librosa.load(str(vocal_path), sr=None, mono=False)
+    if vox.ndim == 1:
+        vox = vox[np.newaxis, :]
+    inst_audio, _ = librosa.load(str(instrumental_path), sr=sr, mono=False)
+    if inst_audio.ndim == 1:
+        inst_audio = inst_audio[np.newaxis, :]
+
+    # Clean the vocal: gentle compression + high-pass to drop low-end bleed.
+    vocal_proc = Pedalboard([
+        Compressor(threshold_db=-20.0, ratio=3.0, attack_ms=10.0, release_ms=150.0),
+        HighpassFilter(cutoff_frequency_hz=80.0),
+    ])
+    vox = vocal_proc(vox, sr)
+
+    # Match channel counts (vocal may be mono, instrumental stereo or vice versa).
+    if vox.shape[0] != inst_audio.shape[0]:
+        if inst_audio.shape[0] == 1:
+            inst_audio = np.repeat(inst_audio, vox.shape[0], axis=0)
+        elif vox.shape[0] == 1:
+            vox = np.repeat(vox, inst_audio.shape[0], axis=0)
+
+    # The instrumental sets the length: a vocal stem that ends early must not cut the song short.
+    length = inst_audio.shape[1]
+    if vox.shape[1] < length:
+        vox = np.pad(vox, ((0, 0), (0, length - vox.shape[1])))
+    mixed = vox[:, :length] * float(vocal_gain) + inst_audio
+
+    # Prevent clipping without altering the instrumental's balance: a uniform gain only,
+    # judged on the 4x-oversampled true peak (inter-sample peaks clip on MP3 decode / D/A).
+    mixed, _peak_gain, _peak_db = limit_true_peak(mixed, sr, settings.mix_true_peak_ceiling_db)
+
+    pre_master = output_dir / "pre_master.wav"
+    sf.write(str(pre_master), mixed.T, sr)
+
+    final_output = output_dir / "merged_output.wav"
+    if master:
+        try:
+            import matchering as mg
+            mg.process(
+                target=str(pre_master),
+                reference=str(instrumental_path),
+                results=[mg.pcm24(str(final_output))],
+            )
+        except Exception as m_err:
+            logger.warning(f"Mastering failed, using unmastered mix: {m_err}")
+            shutil.copy(pre_master, final_output)
+    else:
+        # Without mastering the two files would be the same 10 MB per minute twice.
+        final_output.unlink(missing_ok=True)
+        shutil.move(str(pre_master), str(final_output))
+
+    overlay_mp3 = transcode_to_mp3(final_output)
+    if not overlay_mp3.exists():
+        raise Exception(f"MP3 transcoding produced no file: {overlay_mp3}")
+    return final_output
+
+
+def _overlay_urls(task_id: str) -> Dict[str, str]:
+    # The file names are fixed, so a re-mix needs a cache-buster for the player to reload.
+    stamp = int(time.time())
+    return {
+        "merged_url": f"/outputs/vocal_overlay/{task_id}/merged_output.mp3?v={stamp}",
+        "merged_wav_url": f"/outputs/vocal_overlay/{task_id}/merged_output.wav?v={stamp}",
+    }
+
+
+OVERLAY_SECTION_MAX_TAKES = 24
+# A take whose voice is this far from the anchor voice loses this much score (see _overlay_sections).
+OVERLAY_VOICE_MIN_SIMILARITY = 0.90
+OVERLAY_VOICE_PENALTY = 0.15
+# Below this score no take is trusted as the voice every other section has to follow.
+OVERLAY_ANCHOR_MIN_SCORE = 0.5
+OVERLAY_EDGE_PENALTY = 0.03
+# Stems kept per section for "use another take" (the one in the mix is always kept). A stem is
+# about 10 MB per 30 s; 60 takes of a 3 min song were 660 MB before the rest was deleted.
+OVERLAY_KEEP_TAKES = 4
+# Longest window (previous section + this one) used when a section is generated with its lead-in.
+OVERLAY_CONTEXT_MAX_SECONDS = 80.0
+# Guide takes run the whole song at once; 180 s peaked at 12.1 GB of the RTX 3060's 12.3 GB.
+OVERLAY_GUIDE_MAX_SECONDS = 240.0
+
+
+def _drop_head(path: Path, seconds: float) -> None:
+    """Rewrite an audio file without its first `seconds`."""
+    audio, sr = sf.read(str(path), always_2d=True)
+    sf.write(str(path), audio[int(round(seconds * sr)):], sr)
+
+
+def _score_generated(task_id: str, item: Dict, stem_dir: Path, lyrics: str, language: str,
+                     warnings: List[str], lead_in_seconds: float = 0.0) -> Optional[Dict]:
+    """Isolate the vocal stem of one generated take and score it. The raw take is deleted.
+
+    lead_in_seconds: the take starts this long before the part that is wanted (it was generated
+    together with the previous section); that head is cut off the stem before scoring.
+    Returns None (and adds a warning) when the stem could not be isolated.
+    """
+    from take_scoring import score_take
+
+    try:
+        separation = separate_vocals_stem(item["raw_path"], stem_dir)
+        if separation is None or not separation.vocal_path.exists():
+            raise Exception("Failed to isolate vocal stem from generated audio")
+        if lead_in_seconds > 0:
+            _drop_head(Path(item["raw_path"]), lead_in_seconds)
+            _drop_head(separation.vocal_path, lead_in_seconds)
+        for w in separation.warnings:
+            if w not in warnings:
+                warnings.append(w)
+        score = score_take(item["raw_path"], separation.vocal_path, lyrics, language or "ja")
+    except Exception as take_err:  # noqa: BLE001 - one bad take must not lose the others
+        logger.warning(f"[{task_id}] take {item['take']} could not be scored: {take_err}")
+        warnings.append(f"テイク {item['take']} は歌声を取り出せなかったため除外しました（{str(take_err)[:120]}）。")
+        return None
+    finally:
+        # Only the stem is kept; the lossless raw take (about 11 MB per minute) would
+        # otherwise pile up in ACE-Step's temp folder with every take.
+        try:
+            Path(item["raw_path"]).unlink()
+        except OSError:
+            pass
+    logger.info(f"[{task_id}] take {item['take']} seed={item['seed']} score={score.score:.3f} "
+                f"coverage={score.lyric_coverage} bleed={score.bleed_db:.1f}dB sung={score.sung_fraction:.2f}")
+    return {
+        "take": item["take"], "seed": item["seed"], "separator": separation.label,
+        "vocal_path": str(separation.vocal_path), "vocal_url": to_web_path(separation.vocal_path),
+        **score.to_dict(),
+    }
+
+
+def _unload_whisper() -> None:
+    try:
+        import whisper_service
+        whisper_service.get_whisper_service().unload()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _overlay_whole(task_id: str, instrumental_path: Path, prompt: str, lyrics: str, lyrics_original: str,
+                   language: str, gen_kwargs: Dict, gen_timeout: float, n_takes: int, base_seed: int,
+                   output_dir: Path, warnings: List[str]) -> Optional[Dict]:
+    """Whole-song takes: generate `n_takes`, score them, pick the best. None when cancelled."""
+    # Phase 1: generate every take first. Separation and Whisper run in this process and
+    # ACE-Step in another; interleaving them made the two fight over the 12 GB of VRAM and
+    # generation fell from 4.7 steps/s to 0.8 steps/s (measured 2026-11-15).
+    generated: List[Dict] = []
+    gen_lo, gen_hi, score_hi = 3.0, 42.0, 62.0
+    per_gen = (gen_hi - gen_lo) / n_takes
+    for k in range(n_takes):
+        if tasks[task_id].get("status") == "cancelled":
+            return None
+        seed_k = base_seed + k
+        lo = gen_lo + per_gen * k
+        tasks[task_id]["stage"] = f"Generating vocals with ACE-Step (take {k + 1}/{n_takes})"
+        tasks[task_id]["progress"] = int(lo)
+
+        def _on_progress(frac: float, _lo: float = lo) -> None:
+            tasks[task_id]["progress"] = int(_lo + max(0.0, min(1.0, frac)) * per_gen)
+
+        try:
+            ace_output = _generate_lego_take(task_id, instrumental_path, prompt, lyrics, seed_k,
+                                             gen_kwargs, gen_timeout, _on_progress)
+        except Exception as take_err:  # noqa: BLE001 - one bad take must not lose the others
+            logger.warning(f"[{task_id}] take {k + 1}/{n_takes} failed to generate: {take_err}")
+            if not generated and k == n_takes - 1:
+                raise
+            warnings.append(f"テイク {k + 1} は生成に失敗したため除外しました（{str(take_err)[:120]}）。")
+            continue
+        if ace_output is None:
+            return None  # cancelled
+        generated.append({"take": k + 1, "seed": seed_k, "raw_path": ace_output})
+
+    # Phase 2: isolate each take's vocal stem and score it.
+    takes: List[Dict] = []
+    per_score = (score_hi - gen_hi) / max(1, len(generated))
+    for i, item in enumerate(generated):
+        if tasks[task_id].get("status") == "cancelled":
+            return None
+        tasks[task_id]["stage"] = f"Separating and scoring the vocal (take {item['take']}/{n_takes})"
+        tasks[task_id]["progress"] = int(gen_hi + per_score * i)
+        scored = _score_generated(task_id, item, output_dir / "takes" / f"take_{item['take']}",
+                                  lyrics_original, language, warnings)
+        if scored:
+            takes.append(scored)
+    _unload_whisper()
+    if not takes:
+        raise Exception("No usable take was produced (generation or vocal isolation failed for every take)")
+
+    best = max(takes, key=lambda t: t["score"])
+    for t in takes:
+        t["selected"] = t is best
+    coverage = best.get("lyric_coverage")
+    if coverage is not None and coverage < OVERLAY_WEAK_COVERAGE:
+        warnings.append(
+            f"どのテイクも歌詞を十分に歌えませんでした（最良のテイク {best['take']} で歌詞の {round(coverage * 100)}% を認識）。"
+            "テイク数を増やすか、歌詞の量を曲の長さに合わせて調整してください。")
+    return {"takes": takes, "vocal_path": Path(best["vocal_path"]), "separator": best["separator"],
+            "selected_take": best["take"], "sections": None}
+
+
+def _effective_score(take: Dict) -> float:
+    """Score used to choose between the takes of one section: the lyric score, lowered for a
+    take whose voice differs from the anchor voice (a song must not change singer mid-way)."""
+    score = float(take["score"])
+    similarity = take.get("voice_similarity")
+    if similarity is not None and similarity < OVERLAY_VOICE_MIN_SIMILARITY:
+        score -= OVERLAY_VOICE_PENALTY
+    # A take that is still singing at the section border gets cut there: between two takes
+    # that sing the lyrics equally well, the one that ends inside its section wins.
+    score -= OVERLAY_EDGE_PENALTY * sum(flag in ("cut_start", "cut_end") for flag in take.get("flags", []))
+    return score
+
+
+def _select_section_takes(takes: List[Dict], n_sections: int) -> List[Optional[Dict]]:
+    chosen: List[Optional[Dict]] = []
+    for t in takes:
+        t["selected"] = False
+    for s in range(1, n_sections + 1):
+        pool = [t for t in takes if t["section"] == s]
+        best = max(pool, key=_effective_score) if pool else None
+        if best is not None:
+            best["selected"] = True
+        chosen.append(best)
+    return chosen
+
+
+def _overlay_guides(task_id: str, instrumental_path: Path, prompt: str, lyrics: str, lyrics_original: str,
+                    language: str, gen_kwargs: Dict, gen_timeout: float, n_guides: int, base_seed: int,
+                    output_dir: Path, warnings: List[str]) -> Optional[List[Dict]]:
+    """Guide takes: whole-song takes whose only jobs are to show WHERE each lyric line is sung
+    (the model hears the intro and the interludes; the lyric text does not say how long they
+    are) and to offer their own pieces as candidates for each section. None when cancelled.
+
+    Each returned guide has "line_times": {lyric line index: (start, end) seconds}.
+    """
+    from vocal_align import lyric_lines, match_lines_global, whisper_words_cached
+
+    generated: List[Dict] = []
+    for k in range(n_guides):
+        if tasks[task_id].get("status") == "cancelled":
+            return None
+        tasks[task_id]["stage"] = f"Generating a guide take of the whole song ({k + 1}/{n_guides})"
+        tasks[task_id]["progress"] = 3
+        seed = base_seed + 900_000 + k
+        try:
+            ace_output = _generate_lego_take(task_id, instrumental_path, prompt, lyrics, seed, gen_kwargs,
+                                             gen_timeout, lambda _f: None)
+        except Exception as take_err:  # noqa: BLE001 - sections can still be placed by lyric length
+            logger.warning(f"[{task_id}] guide take {k + 1} failed to generate: {take_err}")
+            break  # a failure here is usually memory (the whole song at once); do not retry
+        if ace_output is None:
+            return None
+        generated.append({"take": f"guide {k + 1}", "seed": seed, "raw_path": ace_output})
+    guides: List[Dict] = []
+    lines = lyric_lines(lyrics_original)
+    for item in generated:
+        if tasks[task_id].get("status") == "cancelled":
+            return None
+        tasks[task_id]["stage"] = f"Separating and scoring the guide take ({item['take']})"
+        scored = _score_generated(task_id, item, output_dir / "guides" / item["take"].replace(" ", "_"),
+                                  lyrics_original, language, warnings)
+        if not scored:
+            continue
+        try:
+            words = whisper_words_cached(Path(scored["vocal_path"]), language=(language or None))
+            scored["line_times"] = {m.line: (m.start, m.end) for m in match_lines_global(lines, words)}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[{task_id}] guide {item['take']} could not be aligned: {exc}")
+            scored["line_times"] = {}
+        guides.append(scored)
+    _unload_whisper()
+    return guides
+
+
+def _guide_piece(guide: Dict, plan, target: Path, language: str) -> Optional[Dict]:
+    """The part of a guide take that falls into one section, scored against that section's lyrics."""
+    from take_scoring import score_stem
+
+    try:
+        audio, sr = sf.read(guide["vocal_path"], always_2d=True)
+        piece = audio[int(round(plan.start * sr)):int(round(plan.end * sr))]
+        if len(piece) < sr:
+            return None
+        target.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(str(target), piece, sr)
+        score = score_stem(target, plan.lyrics, language or "ja", guide["bleed_db"])
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"Guide piece for section {plan.index + 1} failed: {exc}")
+        return None
+    return {"seed": guide["seed"], "separator": guide["separator"], "vocal_path": str(target),
+            "vocal_url": to_web_path(target), **score.to_dict()}
+
+
+def _overlay_sections(task_id: str, plans: List, instrumental_path: Path, prompt: str, language: str,
+                      gen_kwargs: Dict, gen_timeout: float, req: "VocalOverlayRequest", base_seed: int,
+                      output_dir: Path, warnings: List[str], inst_duration: float,
+                      normalize, guides: Optional[List[Dict]] = None) -> Optional[Dict]:
+    """Section-by-section takes (server/overlay_sections.py). None when cancelled.
+
+    Round 1 generates `takes` takes of every section. The best-scoring take of the song becomes
+    the anchor voice: from round 2 on every generation gets its stem as reference_audio, which
+    keeps the singer the same across sections. Sections whose best take is still under
+    `target_score` get further rounds until `max_takes` takes of that section exist.
+    """
+    from overlay_sections import assemble_stem, cut_section_audio, cut_window, voice_embedding, voice_similarity
+
+    n_sections = len(plans)
+    per_round = max(1, min(OVERLAY_MAX_TAKES, int(req.takes)))
+    max_takes = max(per_round, min(OVERLAY_SECTION_MAX_TAKES, int(req.max_takes)))
+    target = max(0.0, min(1.0, float(req.target_score)))
+    sections_dir = output_dir / "sections"
+    inst_paths = cut_section_audio(instrumental_path, plans, sections_dir)
+    model_lyrics = [normalize(p.lyrics) for p in plans]
+
+    takes: List[Dict] = []
+    embeddings: Dict[int, object] = {}
+    counts = [0] * n_sections
+    state = {"next_take": 1, "done": 0, "planned": n_sections * per_round * 2}
+    anchor: Optional[Dict] = None
+
+    def _progress() -> int:
+        # Never goes back: a new round raises "planned", which would otherwise drop the bar.
+        value = int(3 + 59 * min(1.0, state["done"] / max(1, state["planned"])))
+        state["shown"] = max(state.get("shown", 0), value)
+        return state["shown"]
+
+    def _best(section: int) -> Optional[Dict]:
+        pool = [t for t in takes if t["section"] == section]
+        return max(pool, key=_effective_score) if pool else None
+
+    def _lead_in(s: int) -> float:
+        """Seconds of the previous section to generate together with section s (0 = on its own).
+
+        A section that keeps failing on its own is generated as the continuation of the one
+        before it: on 2026-11-15 the 30-60 s section of the test song sang 0 of its 4 lines in
+        all 12 takes that started at 30 s (or 22 s), and 3 of 4 takes of 0-60 s sang them.
+        """
+        if s == 0 or counts[s] < 2 * per_round:
+            return 0.0
+        lead = plans[s].start - plans[s - 1].start
+        return lead if plans[s].end - plans[s - 1].start <= OVERLAY_CONTEXT_MAX_SECONDS else 0.0
+
+    def _round(round_no: int, section_ids: List[int], n: int) -> bool:
+        """Generate n takes of each listed section, then score them. False when cancelled."""
+        reference = anchor["vocal_path"] if anchor else None
+        jobs = [(s, j) for s in section_ids for j in range(min(n, max_takes - counts[s]))]
+        leads = {s: _lead_in(s) for s in section_ids}  # decided once per round, not per take
+        state["planned"] = max(state["planned"], state["done"] + len(jobs) * 2)
+        generated: List[Dict] = []
+        for s, j in jobs:
+            if tasks[task_id].get("status") == "cancelled":
+                return False
+            plan = plans[s]
+            take_id = state["next_take"]
+            state["next_take"] += 1
+            counts[s] += 1
+            tasks[task_id]["stage"] = (f"Generating vocals with ACE-Step (round {round_no}, section {s + 1}/{n_sections}"
+                                       f" [{plan.label}], take {counts[s]}/{max_takes})")
+            tasks[task_id]["progress"] = _progress()
+            lead = leads[s]
+            src_path, src_lyrics = inst_paths[s], model_lyrics[s]
+            if lead > 0:
+                src_path = sections_dir / f"section_{s + 1}" / "instrumental_with_previous.wav"
+                if not src_path.exists():
+                    cut_window(instrumental_path, plans[s - 1].start, plan.end, src_path)
+                src_lyrics = f"{model_lyrics[s - 1]}\n{model_lyrics[s]}"
+            kwargs = dict(gen_kwargs, audio_duration=round(plan.duration + lead, 2))
+            if reference:
+                kwargs["reference_audio_path"] = reference
+            try:
+                ace_output = _generate_lego_take(task_id, src_path, prompt, src_lyrics,
+                                                 base_seed + take_id - 1, kwargs, gen_timeout, lambda _f: None)
+            except Exception as take_err:  # noqa: BLE001
+                logger.warning(f"[{task_id}] section {s + 1} take {take_id} failed to generate: {take_err}")
+                warnings.append(f"区間 {s + 1} のテイク {take_id} は生成に失敗したため除外しました（{str(take_err)[:120]}）。")
+                state["done"] += 2
+                continue
+            if ace_output is None:
+                return False
+            state["done"] += 1
+            generated.append({"take": take_id, "seed": base_seed + take_id - 1, "raw_path": ace_output,
+                              "section": s, "reference": bool(reference), "lead_in": lead})
+        for item in generated:
+            if tasks[task_id].get("status") == "cancelled":
+                return False
+            s = item["section"]
+            tasks[task_id]["stage"] = (f"Separating and scoring the vocal (round {round_no}, section {s + 1}/{n_sections},"
+                                       f" take {item['take']})")
+            tasks[task_id]["progress"] = _progress()
+            scored = _score_generated(task_id, item, sections_dir / f"section_{s + 1}" / f"take_{item['take']}",
+                                      plans[s].lyrics, language, warnings, lead_in_seconds=item["lead_in"])
+            state["done"] += 1
+            if not scored:
+                continue
+            scored.update(section=s + 1, reference=item["reference"], voice_similarity=None,
+                          with_previous=item["lead_in"] > 0)
+            if scored["score"] >= 0.3:  # a voice comparison of a take that will not be used is wasted time
+                embeddings[scored["take"]] = voice_embedding(Path(scored["vocal_path"]))
+                if anchor is not None:
+                    sim = voice_similarity(embeddings.get(anchor["take"]), embeddings[scored["take"]])
+                    scored["voice_similarity"] = round(sim, 3) if sim is not None else None
+            takes.append(scored)
+        _unload_whisper()
+        return True
+
+    # The guide takes sang the whole song: their part of each section competes with the takes
+    # made for that section alone.
+    for guide in guides or []:
+        for s, plan in enumerate(plans):
+            name = guide["take"].replace(" ", "_")
+            piece = _guide_piece(guide, plan, sections_dir / f"section_{s + 1}" / f"{name}.wav", language)
+            if piece is None:
+                continue
+            piece.update(take=state["next_take"], section=s + 1, reference=False, voice_similarity=None,
+                         with_previous=False, guide=True)
+            state["next_take"] += 1
+            if piece["score"] >= 0.3:
+                embeddings[piece["take"]] = voice_embedding(Path(piece["vocal_path"]))
+            takes.append(piece)
+    _unload_whisper()
+
+    if not _round(1, list(range(n_sections)), per_round):
+        return None
+    if not takes:
+        raise Exception("No usable take was produced (generation or vocal isolation failed for every take)")
+
+    candidate = max(takes, key=lambda t: t["score"])
+    if candidate["score"] >= OVERLAY_ANCHOR_MIN_SCORE:
+        anchor = candidate
+        anchor["anchor"] = True
+        for t in takes:
+            sim = voice_similarity(embeddings.get(anchor["take"]), embeddings.get(t["take"]))
+            t["voice_similarity"] = round(sim, 3) if sim is not None else None
+        logger.info(f"[{task_id}] anchor voice: take {anchor['take']} (section {anchor['section']}, score {anchor['score']})")
+    else:
+        warnings.append("基準にできる歌声が最初の一巡で得られなかったため、区間ごとの声質をそろえずに進めました。")
+
+    round_no = 2
+    pending = [s for s in range(n_sections) if anchor is None or s != anchor["section"] - 1]
+    while True:
+        # Round 2 covers every section but the anchor's (their round-1 takes have other voices);
+        # after that only the sections still under the target.
+        if round_no > 2 or anchor is None:
+            pending = [s for s in range(n_sections)
+                       if (_best(s + 1) is None or _effective_score(_best(s + 1)) < target)]
+        pending = [s for s in pending if counts[s] < max_takes]
+        if not pending:
+            break
+        if not _round(round_no, pending, per_round):
+            return None
+        round_no += 1
+
+    chosen = _select_section_takes(takes, n_sections)
+    pieces = [(plans[s], Path(t["vocal_path"])) for s, t in enumerate(chosen) if t is not None]
+    if not pieces:
+        raise Exception("No usable take was produced for any section")
+    tasks[task_id]["stage"] = "Assembling the sections"
+    assembled = assemble_stem(pieces, inst_duration, output_dir / "vocal_assembled.wav")
+
+    # How much of the singing sits on the song's scale: information for the user, measured on
+    # the takes in the mix only (see take_scoring.measure_in_key for why it does not select).
+    from take_scoring import measure_in_key
+    for t in chosen:
+        if t is not None:
+            try:
+                value = measure_in_key(Path(t["vocal_path"]), gen_kwargs.get("key_scale"))
+            except Exception:  # noqa: BLE001
+                value = None
+            t["in_key"] = round(value, 3) if value is not None else None
+
+    # Disk: keep the best few stems of every section, delete the rest and the working files.
+    for s in range(1, n_sections + 1):
+        ranked = sorted((t for t in takes if t["section"] == s),
+                        key=lambda t: (bool(t.get("selected")), _effective_score(t)), reverse=True)
+        for t in ranked[OVERLAY_KEEP_TAKES:]:
+            stem = Path(t["vocal_path"])
+            try:
+                if stem.parent.name.startswith("take_"):
+                    shutil.rmtree(stem.parent, ignore_errors=True)
+                else:
+                    stem.unlink(missing_ok=True)
+                    stem.with_suffix(".words.json").unlink(missing_ok=True)
+            except OSError:
+                pass
+            t.update(vocal_path=None, vocal_url=None, pruned=True)
+    for leftover in list(sections_dir.glob("*/instrumental*.wav")):
+        leftover.unlink(missing_ok=True)
+    shutil.rmtree(output_dir / "guides", ignore_errors=True)
+
+    sections: List[Dict] = []
+    weak: List[str] = []
+    for s, t in enumerate(chosen):
+        info = plans[s].to_dict()
+        info.update(selected_take=t["take"] if t else None, score=t["score"] if t else None,
+                    matched_lines=t.get("matched_lines") if t else None, in_key=t.get("in_key") if t else None,
+                    total_lines=t.get("total_lines") if t else None, takes_generated=counts[s])
+        sections.append(info)
+        if t is None or (t.get("lyric_coverage") is not None and t["lyric_coverage"] < OVERLAY_WEAK_COVERAGE):
+            weak.append(f"{s + 1}（{plans[s].label}）")
+    if weak:
+        warnings.append(
+            f"区間 {'、'.join(weak)} は {max_takes} テイクまで作っても歌詞を十分に歌えませんでした。"
+            "歌詞のタグに開始時刻を書いて区間の位置を合わせる（例: [Verse 2 @0:45]）か、その区間の歌詞の量を見直してください。")
+    separators = sorted({t["separator"] for t in chosen if t})
+    return {"takes": takes, "vocal_path": assembled, "separator": " / ".join(separators),
+            "selected_take": None, "sections": sections}
+
+
+def run_vocal_overlay_task(task_id: str, instrumental_path: Path, req: VocalOverlayRequest):
     """Generate AI singing for an instrumental, keeping the ORIGINAL instrumental
     as the exact mix base.
 
     Pipeline:
-      1. ACE-Step 'lego' generation -> full vocals+instrumental mix (re-rendered).
-      2. Demucs isolates ONLY the vocal stem from that generated mix.
-      3. Optional: Seed-VC converts that vocal's timbre to a user-supplied reference
+      1. ACE-Step 'lego' generates the vocal track `takes` times with different seeds.
+      2. Each take's vocal stem is isolated (the model sometimes adds accompaniment of its own)
+         and scored: how much of the lyrics is sung, accompaniment bleed, time spent singing.
+      3. Optional: Seed-VC converts the best take's timbre to a user-supplied reference
          voice, keeping the AI-composed melody/pitch intact (f0_condition=True).
-      4. Overlay that vocal onto the ORIGINAL uploaded instrumental (never re-encoded).
+      4. The best take is laid onto the ORIGINAL uploaded instrumental (never re-rendered).
     """
+    import random
+    from overlay_sections import beat_times_of, plan_sections, strip_time_tags
+
     try:
         start_t = time.time()
         tasks[task_id]["status"] = "processing"
         tasks[task_id]["progress"] = 2
         tasks[task_id]["stage"] = "Analyzing instrumental (BPM/key)"
 
+        language = req.language
+        prompt = req.prompt
         # Japanese lyric preprocessing: only the text sent to ACE-Step changes; the result
         # keeps both versions so the UI can show what was sung.
-        lyrics_original = lyrics
+        # Section start times written in the tags ("[Verse 1 @0:15]") are for the planner only.
+        lyrics_original = strip_time_tags(req.lyrics)
         lyric_changes: List[str] = []
-        if normalize_lyrics_text and (language or "").lower().startswith("ja") and lyrics.strip():
+        normalize_ja = req.normalize_lyrics and (language or "").lower().startswith("ja")
+
+        def _model_lyrics(text: str, changes: Optional[List[str]] = None) -> str:
+            if not (normalize_ja and text.strip()):
+                return text
             try:
                 normalized = normalize_lyrics(
-                    lyrics, particles=True, numbers=True,
-                    kana=(lyrics_script == "kana"), romaji=(lyrics_script == "romaji"))
-                lyrics = normalized.text
-                lyric_changes = normalized.changes
-                logger.info(f"[{task_id}] Lyrics normalized (script={lyrics_script}, changes={len(lyric_changes)})")
+                    text, particles=True, numbers=True,
+                    kana=(req.lyrics_script == "kana"), romaji=(req.lyrics_script == "romaji"))
             except Exception as norm_err:  # noqa: BLE001 - never block generation on preprocessing
                 logger.warning(f"[{task_id}] Lyrics normalization skipped: {norm_err}")
+                return text
+            if changes is not None:
+                changes.extend(normalized.changes)
+            return normalized.text
 
-        # 0) Analyze the instrumental so the LM plans vocals that actually fit it.
-        #    The 5Hz LM cannot hear the source; without these locks it invents its own
-        #    tempo/key/duration and the vocals won't align with the uploaded track.
+        lyrics = _model_lyrics(lyrics_original, lyric_changes)
+        logger.info(f"[{task_id}] Lyrics prepared (script={req.lyrics_script}, changes={len(lyric_changes)})")
+
+        # Tempo, key and length of the instrumental go into the request metadata so the
+        # generated track is described as belonging to this song.
         inst_bpm, inst_key, inst_duration = analyze_music_profile(instrumental_path)
         logger.info(f"[{task_id}] Instrumental profile: bpm={inst_bpm}, key={inst_key}, duration={inst_duration}")
 
         # This pipeline always runs the BASE model; turbo-oriented defaults from the
         # frontend (8 steps, shift=1.0) leave the output under-denoised and vocals
         # never materialize. Clamp to base-sane sampling values.
+        inference_steps = req.inference_steps
+        shift = req.shift
         if inference_steps < 16:
             logger.info(f"[{task_id}] inference_steps={inference_steps} too low for base model, raising to 32")
             inference_steps = 32
         if shift <= 1.0:
             shift = 3.0
 
-        tasks[task_id]["progress"] = 3
-        tasks[task_id]["stage"] = "Generating vocals with ACE-Step"
-
-        # 1) Submit ACE-Step lego generation (source = the instrumental).
-        release = acestep_service.release_task(
-            prompt, lyrics,
-            task_type="lego",
-            src_audio_path=str(instrumental_path),
-            track_name="vocals",
-            model="acestep-v15-base",
-            audio_cover_strength=audio_cover_strength,
+        gen_kwargs = dict(
+            # lego runs at full strength. Lower values hand the last diffusion steps to the
+            # text2music instruction; 0.5 / 0.8 / 1.0 measured the same on 2026-11-15, so the
+            # official value is used and the request field is ignored.
+            audio_cover_strength=1.0,
             vocal_language=language,
             inference_steps=inference_steps,
-            guidance_scale=guidance_scale,
+            guidance_scale=req.guidance_scale,
             shift=shift,
-            infer_method=infer_method,
-            seed=seed,
+            infer_method=req.infer_method,
             audio_duration=inst_duration if inst_duration and inst_duration > 0 else -1,
             bpm=inst_bpm,
             key_scale=inst_key,
-            thinking=thinking,
+            thinking=req.thinking,
         )
-        if release.get("error"):
-            raise Exception(f"ACE-Step generation failed to start: {release.get('error')}")
-        ace_task_id = release.get("task_id") or (release.get("data") or {}).get("task_id")
-        if not ace_task_id:
-            raise Exception("ACE-Step did not return a task_id")
-
-        # 2) Poll ACE-Step until the mix is ready.
-        # Base-model generation is slow on 12GB VRAM (roughly 4-6s of compute per second
-        # of audio at 32 steps), so scale the ceiling with track length instead of a
-        # flat 15 minutes (a 225s track needs ~20 min).
+        # A 40 s take generates in about 12 s on the RTX 3060; the ceiling is generous because
+        # the first request also loads the model.
         gen_timeout = max(900, int((inst_duration or 240) * 8))
-        ace_output = None
-        deadline = time.time() + gen_timeout
-        while time.time() < deadline:
-            if tasks[task_id].get("status") == "cancelled":
-                return
-            info = acestep_service.query_result(ace_task_id)
-            st = info.get("status")
-            if st == 1:
-                ace_output = _extract_acestep_output_path(info.get("result"))
-                break
-            if st in (-1, 2):
-                raise Exception(f"ACE-Step generation failed: {info.get('error')}")
-            # Reflect real ACE-Step progress in the 5-45 band while generating.
-            try:
-                ace_prog = float(info.get("progress") or 0.0)
-                tasks[task_id]["progress"] = min(45, max(5, int(5 + ace_prog * 40)))
-            except (TypeError, ValueError):
-                tasks[task_id]["progress"] = min(45, max(5, tasks[task_id].get("progress", 5) + 1))
-            time.sleep(3)
 
-        if ace_output is None or not ace_output.exists():
-            raise Exception("ACE-Step generation timed out or produced no output")
+        n_takes = max(1, min(OVERLAY_MAX_TAKES, int(req.takes)))
+        if req.seed is not None and int(req.seed) >= 0:
+            base_seed = int(req.seed)
+        else:
+            base_seed = random.randrange(2 ** 31 - 1000)
+        output_dir = OVERLAY_DIR / task_id
+        output_dir.mkdir(parents=True, exist_ok=True)
 
-        tasks[task_id]["progress"] = 50
-        tasks[task_id]["stage"] = "Separating vocal stem"
+        warnings: List[str] = []
+        plans: List = []
+        if req.mode == "sections" and lyrics_original.strip() and inst_duration:
+            beats = beat_times_of(instrumental_path)
+            plans = plan_sections(req.lyrics, inst_duration, beats)
+            if len(plans) < 2:
+                plans = []  # one section is the whole song: nothing to split
 
-        # 3) Isolate ONLY the vocal from the generated mix.
-        sep_dir = OVERLAY_DIR / task_id / "separation"
-        separation = separate_vocals_stem(ace_output, sep_dir)
-        if separation is None or not separation.vocal_path.exists():
-            raise Exception("Failed to isolate vocal stem from generated audio")
-        vocals_stem = separation.vocal_path
+        guides: List[Dict] = []
+        placement = "lyrics"
+        if plans:
+            n_guides = max(0, min(4, int(req.guide_takes)))
+            if n_guides and inst_duration > OVERLAY_GUIDE_MAX_SECONDS:
+                n_guides = 0
+                warnings.append(
+                    f"曲が {round(OVERLAY_GUIDE_MAX_SECONDS / 60)} 分を超えるため、下歌による区間の位置決めを省きました"
+                    "（区間は歌詞の量から割り振っています。ずれる場合はタグに開始時刻を書いてください）。")
+            if n_guides:
+                found = _overlay_guides(task_id, instrumental_path, prompt, lyrics, lyrics_original, language,
+                                        gen_kwargs, gen_timeout, n_guides, base_seed, output_dir, warnings)
+                if found is None:
+                    return  # cancelled
+                guides = found
+            # The guide that placed the most lyric lines decides where the sections are.
+            n_lines = sum(p.n_lines for p in plans)
+            best_guide = max(guides, key=lambda g: (len(g["line_times"]), g["score"]), default=None)
+            if best_guide and len(best_guide["line_times"]) * 2 >= n_lines:
+                guided = plan_sections(req.lyrics, inst_duration, beats, line_times=best_guide["line_times"])
+                if len(guided) >= 2:
+                    plans, placement = guided, "guide"
+            elif n_guides:
+                warnings.append("下歌で歌詞の位置を十分に読み取れなかったため、区間は歌詞の量から割り振りました。")
+            logger.info(f"[{task_id}] {len(plans)} sections (placed by {placement}): "
+                        + ", ".join(f"{p.label} {p.start:.1f}-{p.end:.1f}s" for p in plans))
+            outcome = _overlay_sections(task_id, plans, instrumental_path, prompt, language, gen_kwargs,
+                                        gen_timeout, req, base_seed, output_dir, warnings, inst_duration,
+                                        _model_lyrics, guides)
+            if outcome is not None:
+                outcome["placement"] = placement
+        else:
+            outcome = _overlay_whole(task_id, instrumental_path, prompt, lyrics, lyrics_original, language,
+                                     gen_kwargs, gen_timeout, n_takes, base_seed, output_dir, warnings)
+        if outcome is None:
+            return  # cancelled
+        takes = outcome["takes"]
+        vocals_stem = outcome["vocal_path"]
 
-        # 3.5) Optional voice conversion: swap the AI draft's synthetic timbre for a
+        # 3) Optional voice conversion: swap the AI draft's synthetic timbre for a
         # user-supplied reference voice. Best-effort - if it fails, keep singing with
         # the AI draft's own timbre rather than failing the whole task, but tell the
         # user via result["warnings"] (a silent fallback looks like a successful conversion).
         vocal_for_mix = vocals_stem
-        warnings: List[str] = list(separation.warnings)
         vc_applied = False
-        if use_voice_conversion and reference_audio_path:
-            ref_path = Path(reference_audio_path)
+        if req.use_voice_conversion and req.reference_audio_path:
+            ref_path = Path(req.reference_audio_path)
             if ref_path.exists():
-                tasks[task_id]["progress"] = 60
+                tasks[task_id]["progress"] = 64
                 tasks[task_id]["stage"] = "Converting vocal to reference voice"
                 try:
                     converted = run_seed_vc_conversion(
                         source_path=vocals_stem,
                         reference_path=ref_path,
-                        output_dir=OVERLAY_DIR / task_id / "voice_conversion",
-                        diffusion_steps=vc_diffusion_steps,
+                        output_dir=output_dir / "voice_conversion",
+                        diffusion_steps=req.vc_diffusion_steps,
                         f0_condition=True,
                         auto_f0_adjust=False,
-                        pitch_shift=vc_pitch_shift,
+                        pitch_shift=req.vc_pitch_shift,
                         # Conversion time scales with track length, like generation above;
                         # a flat cap would turn slow-but-successful runs into fallbacks.
                         timeout=gen_timeout,
@@ -752,85 +1336,44 @@ def run_vocal_overlay_task(
                         else type(vc_err).__name__
                     warnings.append(f"声質変換に失敗したため、AI の歌声のまま仕上げました（{reason}）。")
             else:
-                logger.warning(f"[{task_id}] Reference audio not found: {reference_audio_path}; skipping voice conversion.")
+                logger.warning(f"[{task_id}] Reference audio not found: {req.reference_audio_path}; skipping voice conversion.")
                 warnings.append("参照音声が見つからなかったため、声質変換をせずに AI の歌声のまま仕上げました。")
 
-        tasks[task_id]["progress"] = 75
+        tasks[task_id]["progress"] = 78
         tasks[task_id]["stage"] = "Mixing onto original instrumental"
 
         # 4) Overlay the vocal onto the ORIGINAL instrumental (untouched base).
-        from pedalboard import Pedalboard, Compressor, HighpassFilter
+        _mix_overlay(vocal_for_mix, instrumental_path, output_dir, req.vocal_gain, req.master)
 
-        output_dir = OVERLAY_DIR / task_id
-        output_dir.mkdir(parents=True, exist_ok=True)
-
-        vox, sr = librosa.load(str(vocal_for_mix), sr=None, mono=False)
-        if vox.ndim == 1:
-            vox = vox[np.newaxis, :]
-        inst_audio, _ = librosa.load(str(instrumental_path), sr=sr, mono=False)
-        if inst_audio.ndim == 1:
-            inst_audio = inst_audio[np.newaxis, :]
-
-        # Clean the vocal: gentle compression + high-pass to drop low-end bleed.
-        vocal_proc = Pedalboard([
-            Compressor(threshold_db=-20.0, ratio=3.0, attack_ms=10.0, release_ms=150.0),
-            HighpassFilter(cutoff_frequency_hz=80.0),
-        ])
-        vox = vocal_proc(vox, sr)
-
-        # Match channel counts (vocal may be mono, instrumental stereo or vice versa).
-        if vox.shape[0] != inst_audio.shape[0]:
-            if inst_audio.shape[0] == 1:
-                inst_audio = np.repeat(inst_audio, vox.shape[0], axis=0)
-            elif vox.shape[0] == 1:
-                vox = np.repeat(vox, inst_audio.shape[0], axis=0)
-
-        min_len = min(vox.shape[1], inst_audio.shape[1])
-        mixed = vox[:, :min_len] * float(vocal_gain) + inst_audio[:, :min_len]
-
-        # Prevent clipping without altering the instrumental's balance: a uniform gain only,
-        # judged on the 4x-oversampled true peak (inter-sample peaks clip on MP3 decode / D/A).
-        mixed, _peak_gain, _peak_db = limit_true_peak(mixed, sr, settings.mix_true_peak_ceiling_db)
-
-        pre_master = output_dir / "pre_master.wav"
-        sf.write(str(pre_master), mixed.T, sr)
-
-        final_output = output_dir / "merged_output.wav"
-        if master:
-            try:
-                import matchering as mg
-                mg.process(
-                    target=str(pre_master),
-                    reference=str(instrumental_path),
-                    results=[mg.pcm24(str(final_output))],
-                )
-            except Exception as m_err:
-                logger.warning(f"Mastering failed, using unmastered mix: {m_err}")
-                shutil.copy(pre_master, final_output)
-        else:
-            shutil.copy(pre_master, final_output)
-
-        tasks[task_id]["progress"] = 92
-        tasks[task_id]["stage"] = "Finalizing"
-        overlay_mp3 = transcode_to_mp3(final_output)
-        if not overlay_mp3.exists():
-            raise Exception(f"MP3 transcoding produced no file: {overlay_mp3}")
-
-        tasks[task_id]["status"] = "completed"
-        tasks[task_id]["progress"] = 100
-        tasks[task_id]["result"] = {
-            "merged_url": f"/outputs/vocal_overlay/{task_id}/merged_output.mp3",
-            "merged_wav_url": f"/outputs/vocal_overlay/{task_id}/merged_output.wav",
+        public_takes = [{key: value for key, value in t.items() if key != "vocal_path"} for t in takes]
+        result = {
+            **_overlay_urls(task_id),
             "processing_time": round(time.time() - start_t, 2),
             "format": "mp3",
             "bitrate": "320k",
             "voice_conversion_applied": vc_applied,
-            "separator": separation.label,
+            "separator": outcome["separator"],
             "lyrics_used": lyrics,
             "lyrics_original": lyrics_original,
             "lyrics_changes": lyric_changes,
+            "takes": public_takes,
+            "selected_take": outcome["selected_take"],
+            "mode": "sections" if outcome["sections"] else "whole",
+            "sections": outcome["sections"],
+            "section_placement": outcome.get("placement"),
+            "matched_lines": sum(t.get("matched_lines") or 0 for t in takes if t.get("selected")),
+            "total_lines": sum(t.get("total_lines") or 0 for t in takes if t.get("selected")),
             "warnings": warnings,
         }
+        # What a later "use another take" needs (see /vocals-overlay/{task_id}/select-take).
+        (output_dir / "overlay.json").write_text(json.dumps({
+            "instrumental_path": str(instrumental_path), "vocal_gain": req.vocal_gain, "master": req.master,
+            "takes": takes, "result": result, "duration": inst_duration,
+        }, ensure_ascii=False, indent=1), encoding="utf-8")
+
+        tasks[task_id]["status"] = "completed"
+        tasks[task_id]["progress"] = 100
+        tasks[task_id]["result"] = result
     except Exception as e:
         logger.error(f"Vocal overlay failed for {task_id}: {e}")
         import traceback
@@ -1284,17 +1827,124 @@ async def acestep_generate_vocals_overlay(request: VocalOverlayRequest, backgrou
 
     task_id = f"ov_{uuid.uuid4().hex[:8]}"
     tasks[task_id] = {"status": "processing", "progress": 0, "type": "vocal_overlay"}
-    background_tasks.add_task(
-        run_vocal_overlay_task,
-        task_id, inst_path, request.prompt, request.lyrics, request.language,
-        request.audio_cover_strength, request.vocal_gain, request.master,
-        request.inference_steps, request.guidance_scale, request.shift,
-        request.infer_method, request.seed, request.thinking,
-        request.use_voice_conversion, request.reference_audio_path,
-        request.vc_diffusion_steps, request.vc_pitch_shift,
-        request.normalize_lyrics, request.lyrics_script,
-    )
+    background_tasks.add_task(run_vocal_overlay_task, task_id, inst_path, request)
     return {"task_id": task_id}
+
+
+class SelectTakeRequest(BaseModel):
+    take: int
+
+
+@router.post("/vocals-overlay/{task_id}/select-take")
+def acestep_overlay_select_take(task_id: str, request: SelectTakeRequest):
+    """Re-mix a finished 歌付与 with another of its takes (the automatic pick is only a score).
+
+    The stored stem of that take is laid onto the original instrumental again; nothing is
+    regenerated. Voice conversion is not re-applied: the take is mixed with its own timbre.
+    """
+    if not OVERLAY_TASK_ID.match(task_id):
+        raise HTTPException(status_code=404, detail="Task not found")
+    output_dir = OVERLAY_DIR / task_id
+    meta_path = output_dir / "overlay.json"
+    if not meta_path.exists():
+        raise HTTPException(status_code=404, detail="This task has no stored takes")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    chosen = next((t for t in meta["takes"] if t["take"] == request.take), None)
+    if chosen is None:
+        raise HTTPException(status_code=404, detail=f"Take {request.take} not found")
+    if not chosen.get("vocal_path"):
+        raise HTTPException(status_code=410, detail="The audio of this take was not kept (only the best takes of each section are)")
+    vocal_path, instrumental_path = Path(chosen["vocal_path"]), Path(meta["instrumental_path"])
+    if not vocal_path.exists() or not instrumental_path.exists():
+        raise HTTPException(status_code=410, detail="The stored audio of this take is no longer available")
+    sections = meta["result"].get("sections")
+    try:
+        if sections:
+            # Only the section this take belongs to changes; the stem is assembled again.
+            from overlay_sections import SectionPlan, assemble_stem
+            for t in meta["takes"]:
+                if t["section"] == chosen["section"]:
+                    t["selected"] = t["take"] == request.take
+            pieces = []
+            for sec in sections:
+                picked = next((t for t in meta["takes"] if t["section"] == sec["section"] and t.get("selected")), None)
+                if picked is None:
+                    continue
+                if not Path(picked["vocal_path"]).exists():
+                    raise HTTPException(status_code=410, detail="The stored audio of a section is no longer available")
+                pieces.append((SectionPlan(index=sec["section"] - 1, start=sec["start"], end=sec["end"],
+                                           lyrics=sec["lyrics"], n_lines=sec["n_lines"], label=sec["label"]),
+                               Path(picked["vocal_path"])))
+                if sec["section"] == chosen["section"]:
+                    sec.update(selected_take=picked["take"], score=picked["score"], in_key=picked.get("in_key"),
+                               matched_lines=picked.get("matched_lines"), total_lines=picked.get("total_lines"))
+            vocal_path = assemble_stem(pieces, meta["duration"], output_dir / "vocal_assembled.wav")
+        else:
+            for t in meta["takes"]:
+                t["selected"] = t["take"] == request.take
+        _mix_overlay(vocal_path, instrumental_path, output_dir, meta["vocal_gain"], meta["master"])
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Re-mix of {task_id} with take {request.take} failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+    result = dict(meta["result"])
+    result.update(_overlay_urls(task_id))
+    result["takes"] = [{key: value for key, value in t.items() if key != "vocal_path"} for t in meta["takes"]]
+    if sections:
+        result["sections"] = sections
+        result["matched_lines"] = sum(t.get("matched_lines") or 0 for t in meta["takes"] if t.get("selected"))
+    else:
+        result["selected_take"] = request.take
+        result["separator"] = chosen["separator"]
+    if result.get("voice_conversion_applied"):
+        result["voice_conversion_applied"] = False
+        result["warnings"] = list(result.get("warnings", [])) + [
+            "テイクを差し替えたため、声質変換はかかっていません（このテイク本来の歌声です）。"]
+    meta["result"] = result
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+    if task_id in tasks:
+        tasks[task_id]["result"] = result
+    return result
+
+class ResingRequest(BaseModel):
+    # 歌っている区間で、歌を伴奏よりどれだけ上に置くか (dB)
+    vocal_level_db: float = 3.0
+
+
+@router.post("/vocals-overlay/{task_id}/resing")
+def acestep_overlay_resing(task_id: str, request: ResingRequest):
+    """Re-sing a finished 歌付与 with the DiffSinger voice (CPU only; see server/resing.py).
+
+    The selected takes lend their melody and timing; the lyrics are sung as written.
+    The result is kept beside the original mix (resing/), which stays untouched.
+    """
+    if not OVERLAY_TASK_ID.match(task_id):
+        raise HTTPException(status_code=404, detail="Task not found")
+    output_dir = OVERLAY_DIR / task_id
+    if not (output_dir / "overlay.json").exists():
+        raise HTTPException(status_code=404, detail="This task has no stored takes")
+    if not -6.0 <= request.vocal_level_db <= 9.0:
+        raise HTTPException(status_code=400, detail="vocal_level_db は -6 〜 9 の範囲です")
+    import resing
+    from routers.svs import svs_service
+    if not svs_service.voice.is_ready():
+        raise HTTPException(status_code=409, detail="DiffSinger の音源が導入されていません（Vocal Studio の案内を参照）。")
+    return resing.start(task_id, output_dir, svs_service.voice,
+                        voice_name=settings.diffsinger_voice_name,
+                        range_low=settings.diffsinger_range_low, range_high=settings.diffsinger_range_high,
+                        expressiveness=settings.diffsinger_expressiveness, level_db=request.vocal_level_db)
+
+
+@router.get("/vocals-overlay/{task_id}/resing")
+def acestep_overlay_resing_status(task_id: str):
+    """Progress / result of the re-sing; {"status": "none"} when it has never been run."""
+    if not OVERLAY_TASK_ID.match(task_id):
+        raise HTTPException(status_code=404, detail="Task not found")
+    import resing
+    return resing.status(task_id, OVERLAY_DIR / task_id)
+
 
 class AnalyzeProfileRequest(BaseModel):
     """Estimate BPM / key / duration of an audio file (for metadata locking)."""

@@ -360,22 +360,62 @@ export const SettingsSection: React.FC<SettingsSectionProps> = ({
                             />
                         </div>
 
-                        {/* Bind strength (audio_cover_strength) */}
+                        {/* Sections (accuracy first) or one pass over the whole song */}
+                        <div className="space-y-1.5">
+                            <span className="text-[8px] text-slate-500 font-bold uppercase">作り方</span>
+                            <div className="grid grid-cols-2 gap-1.5">
+                                {([['sections', '区間ごと（精度優先）'], ['whole', '曲全体を一度に（速い）']] as const).map(([mode, label]) => (
+                                    <button
+                                        key={mode}
+                                        onClick={() => setState(prev => ({ ...prev, overlayMode: mode }))}
+                                        className={`px-2 py-1.5 rounded-lg text-[9px] font-bold border transition-all ${state.overlayMode === mode ? 'bg-emerald-600 border-emerald-500 text-white' : 'bg-slate-900 border-white/5 text-slate-400 hover:text-slate-200'}`}
+                                    >
+                                        {label}
+                                    </button>
+                                ))}
+                            </div>
+                            <p className="text-[7px] text-slate-600 italic">
+                                {state.overlayMode === 'sections'
+                                    ? '歌詞のセクション（[Verse] [Chorus] など）ごとに曲を区切って歌を作り、区間ごとに良いテイクをつなぎます。声は 1 つにそろえます。3 分の曲で 30〜50 分かかります。区間の位置がずれる曲は、タグに開始時刻を書けます（例: [Verse 1 @0:15]）。歌わない区間は [Intro] のように行の無いタグで空けられます。'
+                                    : '曲全体を一度に作ります。長い曲では歌詞の一部しか歌わないことがあります。'}
+                            </p>
+                        </div>
+
+                        {state.overlayMode === 'sections' && (
+                            <div className="space-y-1.5">
+                                <div className="flex justify-between items-center">
+                                    <span className="text-[8px] text-slate-500 font-bold uppercase">Max Takes（区間ごとの上限）</span>
+                                    <span className="text-[9px] font-mono text-emerald-400">{Math.max(state.overlayTakes, state.overlayMaxTakes)}</span>
+                                </div>
+                                <input
+                                    type="range"
+                                    min="4"
+                                    max="24"
+                                    step="4"
+                                    value={state.overlayMaxTakes}
+                                    onChange={(e) => setState(prev => ({ ...prev, overlayMaxTakes: parseInt(e.target.value, 10) }))}
+                                    className="w-full h-1 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-emerald-500"
+                                />
+                                <p className="text-[7px] text-slate-600 italic">歌詞を十分に歌えていない区間だけ、この数まで作り直します。大きいほど時間がかかります。</p>
+                            </div>
+                        )}
+
+                        {/* Number of takes (best one is picked by server/take_scoring.py) */}
                         <div className="space-y-1.5">
                             <div className="flex justify-between items-center">
-                                <span className="text-[8px] text-slate-500 font-bold uppercase">Bind to Track（伴奏への追従）</span>
-                                <span className="text-[9px] font-mono text-emerald-400">{state.audio_cover_strength.toFixed(2)}</span>
+                                <span className="text-[8px] text-slate-500 font-bold uppercase">{state.overlayMode === 'sections' ? 'Takes（1 巡あたりのテイク数）' : 'Takes（テイク数）'}</span>
+                                <span className="text-[9px] font-mono text-emerald-400">{state.overlayTakes}</span>
                             </div>
                             <input
                                 type="range"
-                                min="0.1"
-                                max="0.9"
-                                step="0.05"
-                                value={state.audio_cover_strength}
-                                onChange={(e) => setState(prev => ({ ...prev, audio_cover_strength: parseFloat(e.target.value) }))}
+                                min="1"
+                                max="8"
+                                step="1"
+                                value={state.overlayTakes}
+                                onChange={(e) => setState(prev => ({ ...prev, overlayTakes: parseInt(e.target.value, 10) }))}
                                 className="w-full h-1 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-emerald-500"
                             />
-                            <p className="text-[7px] text-slate-600 italic">高いほど歌のタイミング・音程が元の伴奏に強く結びつきます。</p>
+                            <p className="text-[7px] text-slate-600 italic">歌の出来はテイクごとに大きく変わります。この数だけ作り、歌詞をいちばん歌えているテイクを自動で選びます（結果の画面で別のテイクに差し替えられます）。</p>
                         </div>
 
                         {/* Mastering toggle */}
@@ -414,9 +454,9 @@ export const SettingsSection: React.FC<SettingsSectionProps> = ({
                                         onChange={(e) => setState(prev => ({ ...prev, lyricsScriptOverlay: e.target.value as 'auto' | 'kana' | 'romaji' }))}
                                         className="flex-1 bg-slate-900/50 border border-slate-800 rounded-lg px-2 py-1 text-[10px] text-slate-200 focus:outline-none focus:border-emerald-500/60"
                                     >
+                                        <option value="kana">すべてひらがな（おすすめ）</option>
                                         <option value="auto">漢字かな交じりのまま</option>
-                                        <option value="kana">すべてひらがな</option>
-                                        <option value="romaji">ローマ字（歌詞が飛ぶ・読み違えるときに）</option>
+                                        <option value="romaji">ローマ字</option>
                                     </select>
                                 </div>
                             )}

@@ -123,7 +123,10 @@ export const aceStepApi = {
     prompt: string;
     lyrics: string;
     language: string;
-    audio_cover_strength: number;
+    takes: number;
+    mode?: 'sections' | 'whole';
+    max_takes?: number;
+    guide_takes?: number;
     vocal_gain: number;
     master: boolean;
     inference_steps: number;
@@ -139,6 +142,24 @@ export const aceStepApi = {
     lyrics_script?: 'auto' | 'kana' | 'romaji';
   }) => {
     return apiClient.post<{ task_id: string }>('/acestep/generate-vocals-overlay', params);
+  },
+
+  /**
+   * Re-mix a finished vocal overlay with another of its takes. Returns the updated task result.
+   */
+  selectOverlayTake: async (taskId: string, take: number) => {
+    return apiClient.post<any>(`/acestep/vocals-overlay/${taskId}/select-take`, { take });
+  },
+
+  /**
+   * Re-sing a finished vocal overlay with the DiffSinger voice (melody and timing from the takes).
+   */
+  startOverlayResing: async (taskId: string, vocalLevelDb = 3) => {
+    return apiClient.post<any>(`/acestep/vocals-overlay/${taskId}/resing`, { vocal_level_db: vocalLevelDb });
+  },
+
+  getOverlayResing: async (taskId: string) => {
+    return apiClient.get<any>(`/acestep/vocals-overlay/${taskId}/resing`);
   },
 
   /**

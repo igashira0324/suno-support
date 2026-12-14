@@ -6,6 +6,7 @@ import { SongStudioProfile } from './sub/SongStudioProfile';
 import { SongStudioSettings } from './sub/SongStudioSettings';
 import { SongStudioProcess } from './sub/SongStudioProcess';
 import { SongStudioResults } from './sub/SongStudioResults';
+import { OverlayTakesSwitcher } from '../../acestep/components/OverlayTakesPanel';
 
 export default function SongStudioTab() {
     const {
@@ -47,7 +48,7 @@ export default function SongStudioTab() {
                         prompt={state.prompt}
                         lyrics={state.lyrics}
                         language={state.language}
-                        coverStrength={state.coverStrength}
+                        takes={state.takes}
                         vocalGain={state.vocalGain}
                         master={state.master}
                         inferenceSteps={state.inferenceSteps}
@@ -60,7 +61,7 @@ export default function SongStudioTab() {
                         onPromptChange={(v) => setState(p => ({ ...p, prompt: v }))}
                         onLyricsChange={(v) => setState(p => ({ ...p, lyrics: v }))}
                         onLanguageChange={(v) => setState(p => ({ ...p, language: v }))}
-                        onCoverStrengthChange={(v) => setState(p => ({ ...p, coverStrength: v }))}
+                        onTakesChange={(v) => setState(p => ({ ...p, takes: v }))}
                         onVocalGainChange={(v) => setState(p => ({ ...p, vocalGain: v }))}
                         onMasterChange={(v) => setState(p => ({ ...p, master: v }))}
                         onInferenceStepsChange={(v) => setState(p => ({ ...p, inferenceSteps: v }))}
@@ -84,6 +85,13 @@ export default function SongStudioTab() {
                         onCancel={handleCancel}
                     />
                     <SongStudioResults result={state.result} />
+                    {state.result && (
+                        <OverlayTakesSwitcher
+                            taskId={state.taskId}
+                            result={state.result}
+                            onResult={(result) => setState(prev => ({ ...prev, result }))}
+                        />
+                    )}
                 </div>
             </div>
         </div>

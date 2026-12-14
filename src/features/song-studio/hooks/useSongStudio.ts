@@ -19,7 +19,7 @@ const initialSongStudioState: SongStudioState = {
     lyrics: '',
     language: 'ja',
     isExtractingLyrics: false,
-    coverStrength: 0.5,
+    takes: 4,
     vocalGain: 0.95,
     master: false,
     inferenceSteps: 8,
@@ -42,9 +42,9 @@ const STAGE_LABELS: Record<string, string> = {
     Finalizing: '仕上げ中...',
 };
 
-/** 生成にかかる想定時間 (秒)。サーバ側の上限 max(900, duration*8) と揃える。 */
+/** 生成にかかる想定時間 (秒)。区間ごとに作る既定の方式 (下歌 2 本を含む) で、3 分の曲に 44 分、3 分 45 秒の曲に 65 分かかった (RTX 3060, 2026-11-15)。 */
 export const estimateGenerateSeconds = (duration: number | null | undefined): number =>
-    Math.max(900, Math.round((duration || 240) * 8));
+    Math.max(600, Math.round((duration || 240) * 16));
 
 export const useSongStudio = () => {
     const [state, setState] = useState<SongStudioState>(initialSongStudioState);
@@ -223,7 +223,7 @@ export const useSongStudio = () => {
                 prompt: state.prompt,
                 lyrics: state.lyrics,
                 language: state.language,
-                audio_cover_strength: state.coverStrength,
+                takes: state.takes,
                 vocal_gain: state.vocalGain,
                 master: state.master,
                 // サーバ側で base 用に最低 32 へ引き上げられる (turbo 既定だと歌声が出ない)
@@ -247,7 +247,18 @@ export const useSongStudio = () => {
                     const task: any = await songApi.getTask(taskId);
                     const status = task?.status as string;
                     const stageRaw = (task?.stage as string) || '';
-                    const stage = STAGE_LABELS[stageRaw] || stageRaw || '処理中...';
+                    // テイクごとの段階は "… (take 2/4)" の形で届く
+                    const takeStage = stageRaw.match(/^(Generating vocals with ACE-Step|Separating and scoring the vocal) \(take (\d+)\/(\d+)\)$/);
+                    // 区間ごとに作るときは "… (round 2, section 3/6 [Chorus], take 5/12)" の形
+                    const sectionStage = stageRaw.match(/^(Generating vocals with ACE-Step|Separating and scoring the vocal) \(round (\d+), section (\d+)\/(\d+)/);
+                    const stage = takeStage
+                        ? `${takeStage[1].startsWith('Generating') ? 'AI が歌声を生成中' : '歌声を分離・採点中'} (テイク ${takeStage[2]}/${takeStage[3]})...`
+                        : sectionStage
+                            ? `${sectionStage[1].startsWith('Generating') ? 'AI が歌声を生成中' : '歌声を分離・採点中'} (${sectionStage[2]} 巡目・区間 ${sectionStage[3]}/${sectionStage[4]})...`
+                            : stageRaw.startsWith('Generating a guide take') ? '下歌（区間の位置決め用）を生成中...'
+                                : stageRaw.startsWith('Separating and scoring the guide take') ? '下歌を分離・採点中...'
+                                    : stageRaw === 'Assembling the sections' ? '区間をつないでいます...'
+                                        : (STAGE_LABELS[stageRaw] || stageRaw || '処理中...');
 
                     if (status === 'completed') {
                         setState(prev => ({

@@ -41,6 +41,9 @@ class Settings(BaseSettings):
     # fp16 autocast for the RoFormer models: measured 2x faster on an RTX 3060 (75 s file: 81 s -> 42 s)
     # with the stem unchanged (70.9 dB SNR against fp32). Turn off if a GPU produces artifacts.
     separator_autocast: bool = True
+    # RoFormer (MDXC) chunk overlap. Model default is 8. Measured 2026-11-15 on a 40 s singing mix:
+    # overlap 4 = 1.9x faster (13.4 -> 7.2 s), vocal stem 41 dB SNR against overlap 8. 0 = model default.
+    separator_overlap: int = 4
     # Overlay mixes never use a limiter; when a mix would clip it is turned down uniformly so
     # that its 4x-oversampled true peak stays under this ceiling (dBTP). See server/mix_utils.py.
     mix_true_peak_ceiling_db: float = -1.0

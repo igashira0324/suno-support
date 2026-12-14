@@ -5,6 +5,7 @@ import { ImageSection } from '../features/acestep/components/ImageSection';
 import { LyricsSection } from '../features/acestep/components/LyricsSection';
 import { SettingsSection } from '../features/acestep/components/SettingsSection';
 import { ResultCard } from '../features/acestep/components/ResultCard';
+import { OverlayTakesPanel } from '../features/acestep/components/OverlayTakesPanel';
 import { VoiceChangeDialog } from '../features/acestep/components/VoiceChangeDialog';
 import { SourceAudioSection } from '../features/acestep/components/SourceAudioSection';
 
@@ -16,6 +17,7 @@ const AceStepTab: React.FC = () => {
         voiceChange,
         setVoiceChange,
         handleGenerate,
+        handleSelectOverlayTake,
         handleStartVoiceChange,
         handleConvertAndMerge,
         handleExtractLyrics,
@@ -109,6 +111,14 @@ const AceStepTab: React.FC = () => {
                                         />
                                     ))}
                                 </div>
+
+                                {state.overlayResult && (
+                                    <OverlayTakesPanel
+                                        result={state.overlayResult}
+                                        isSelecting={state.isSelectingOverlayTake}
+                                        onSelect={handleSelectOverlayTake}
+                                    />
+                                )}
                             </section>
                         )}
 

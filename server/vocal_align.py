@@ -181,6 +181,71 @@ def match_lines(lines: List[LyricLine], words: List[Word]) -> List[LineMatch]:
     return matches
 
 
+def match_lines_global(lines: List[LyricLine], words: List[Word], per_line: int = 6) -> List[LineMatch]:
+    """match_lines の全体最適版: 行ごとに候補位置を複数持ち、順序を保つ組み合わせのうち類似度の合計が最大のものを選ぶ。
+
+    match_lines は前の行の終わりから先だけを順に探すので、1 行を後ろの似た箇所に取り違えると
+    その間の行をすべて落とす。3 分の歌声 (2026-11-15) では、別の書き起こしで 24 行中 22 行が
+    6 割以上一致していたテイクを 11 行と数えた。こちらは歌付与の採点と区間の位置決めに使う。
+    """
+    kana_all = "".join(w.kana for w in words)
+    owner: List[int] = []
+    for i, w in enumerate(words):
+        owner += [i] * len(w.kana)
+    if not kana_all:
+        return []
+    candidates: List[List[Tuple[float, int, int]]] = []       # 行ごとの (類似度, 開始, 終了)
+    for line in lines:
+        target, n = line.kana, len(line.kana)
+        found: List[Tuple[float, int, int]] = []
+        if n >= MIN_LINE_KANA:
+            scored: List[Tuple[float, int, int]] = []
+            for length in sorted({max(MIN_LINE_KANA, int(round(n * f))) for f in (0.8, 0.9, 1.0, 1.1, 1.2)}):
+                for pos in range(0, max(0, len(kana_all) - length) + 1):
+                    ratio = difflib.SequenceMatcher(None, target, kana_all[pos:pos + length], autojunk=False).ratio()
+                    if ratio >= MIN_LINE_RATIO:
+                        scored.append((ratio, pos, pos + length))
+            scored.sort(reverse=True)
+            for cand in scored:                               # 重なる候補は類似度の高いものだけ残す
+                if all(cand[2] <= kept[1] or cand[1] >= kept[2] for kept in found):
+                    found.append(cand)
+                    if len(found) >= per_line:
+                        break
+        candidates.append(found)
+
+    # best[i][c]: 行 i の候補 c を採ったとき、行 0..i で得られる類似度の合計の最大。
+    best: List[List[float]] = []
+    back: List[List[Optional[Tuple[int, int]]]] = []
+    for i, cands in enumerate(candidates):
+        row, row_back = [], []
+        for ratio, lo, _hi in cands:
+            top, top_from = 0.0, None
+            for j in range(i):
+                for c, (_r, _lo, hi_prev) in enumerate(candidates[j]):
+                    if hi_prev <= lo and best[j][c] > top:
+                        top, top_from = best[j][c], (j, c)
+            row.append(top + ratio)
+            row_back.append(top_from)
+        best.append(row)
+        back.append(row_back)
+    end: Optional[Tuple[int, int]] = None
+    end_score = 0.0
+    for i, row in enumerate(best):
+        for c, value in enumerate(row):
+            if value > end_score:
+                end_score, end = value, (i, c)
+    matches: List[LineMatch] = []
+    while end is not None:
+        i, c = end
+        ratio, lo, hi = candidates[i][c]
+        first_word, last_word = words[owner[lo]], words[owner[min(hi, len(owner)) - 1]]
+        matches.append(LineMatch(line=lines[i].index, start=first_word.start, end=last_word.end, ratio=ratio,
+                                 heard="".join(w.text for w in words[owner[lo]:owner[min(hi, len(owner)) - 1] + 1])))
+        end = back[i][c]
+    matches.reverse()
+    return matches
+
+
 # ── 譜面の時刻 ────────────────────────────────────────────────────────────
 def score_note_times(parsed: Any, abc_offset_seconds: float = 0.0) -> List[Tuple[float, float]]:
     """Vocal 声部の鳴る音符を (開始秒, 終了秒) にする。インスト基準の時刻。"""

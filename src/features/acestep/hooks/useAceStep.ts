@@ -1,9 +1,18 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { AceStepState, VoiceChangeState, AceStepTaskType } from '../types';
+import { overlayResultOf } from '../overlayResult';
 import { GenerationMode } from '../../../types';
 import { aceStepApi as acestepApi } from '../api/aceStepApi';
 import { toApiUrl, ApiError } from '../../../api/client';
 import { generateSunoPrompt, generateTitle, structureLyrics, generateStyleFromLyrics } from '../../../services/geminiService';
+
+// 歌付与タスクの結果 (サーバーの result) を、再生カード用のファイル一覧とテイク一覧に直す。
+const overlayFiles = (r: any): any[] => {
+    const files: any[] = [];
+    if (r?.merged_url) files.push({ url: toApiUrl(r.merged_url), label: '歌付与ミックス（元伴奏そのまま）', format: 'mp3' });
+    if (r?.merged_wav_url) files.push({ url: toApiUrl(r.merged_wav_url), label: 'WAV（高音質・ロスレス）', format: 'wav' });
+    return files;
+};
 
 export const useAceStep = () => {
     const [state, setState] = useState<AceStepState>({
@@ -52,7 +61,12 @@ export const useAceStep = () => {
         voiceConversionDiffusionSteps: 50,
         voiceConversionPitchShift: 0,
         normalizeLyricsOverlay: true,
-        lyricsScriptOverlay: 'auto',
+        lyricsScriptOverlay: 'kana',
+        overlayTakes: 4,
+        overlayMode: 'sections',
+        overlayMaxTakes: 16,
+        overlayResult: null,
+        isSelectingOverlayTake: false,
         shift: 1.0,
         guidance_scale: 7.0,
         infer_method: 'ode',
@@ -242,9 +256,7 @@ export const useAceStep = () => {
                 if (st === 'completed') {
                     if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
                     const r = data.result || {};
-                    const files: any[] = [];
-                    if (r.merged_url) files.push({ url: toApiUrl(r.merged_url), label: '歌付与ミックス（元伴奏そのまま）', format: 'mp3' });
-                    if (r.merged_wav_url) files.push({ url: toApiUrl(r.merged_wav_url), label: 'WAV（高音質・ロスレス）', format: 'wav' });
+                    const files = overlayFiles(r);
                     setState(prev => {
                         const endTime = Date.now();
                         const pTime = prev.startTime ? (endTime - prev.startTime) / 1000 : r.processing_time;
@@ -254,6 +266,7 @@ export const useAceStep = () => {
                             status: 'completed',
                             progress: 100,
                             output_files: files,
+                            overlayResult: overlayResultOf(taskId, r),
                             processingTime: pTime,
                             // 声質変換が失敗して AI の歌声のまま仕上がった場合などはサーバーが
                             // warnings で知らせる。成功扱いのまま黙って渡さないよう表示する。
@@ -271,6 +284,25 @@ export const useAceStep = () => {
         }, 2000);
     }, []);
 
+    // 自動で選ばれたテイクの代わりに、別のテイクでミックスし直す (再生成はしない)。
+    const handleSelectOverlayTake = async (take: number) => {
+        const current = state.overlayResult;
+        if (!current || state.isSelectingOverlayTake || current.takes.find(t => t.take === take)?.selected) return;
+        setState(prev => ({ ...prev, isSelectingOverlayTake: true, error: null }));
+        try {
+            const r = await acestepApi.selectOverlayTake(current.taskId, take);
+            setState(prev => ({
+                ...prev,
+                isSelectingOverlayTake: false,
+                output_files: overlayFiles(r),
+                overlayResult: overlayResultOf(current.taskId, r),
+                error: Array.isArray(r.warnings) && r.warnings.length > 0 ? r.warnings.join(' / ') : null,
+            }));
+        } catch (err: any) {
+            setState(prev => ({ ...prev, isSelectingOverlayTake: false, error: err?.message || 'テイクの差し替えに失敗しました。' }));
+        }
+    };
+
     const handleGenerate = async () => {
         // P1: Pre-generation health check
         try {
@@ -285,7 +317,7 @@ export const useAceStep = () => {
             return;
         }
 
-        setState(prev => ({ ...prev, isGenerating: true, status: 'starting', progress: 0, error: null, startTime: Date.now() }));
+        setState(prev => ({ ...prev, isGenerating: true, status: 'starting', progress: 0, error: null, startTime: Date.now(), overlayResult: null }));
         setVisualProgress(0);
 
         try {
@@ -334,7 +366,9 @@ export const useAceStep = () => {
                     prompt: ovPrompt,
                     lyrics: state.lyrics,
                     language: state.language,
-                    audio_cover_strength: state.audio_cover_strength,
+                    takes: state.overlayTakes,
+                    mode: state.overlayMode,
+                    max_takes: Math.max(state.overlayTakes, state.overlayMaxTakes),
                     vocal_gain: state.vocalGain,
                     master: state.masterOverlay,
                     inference_steps: state.inference_steps,
@@ -600,6 +634,7 @@ export const useAceStep = () => {
         voiceChange,
         setVoiceChange,
         handleGenerate,
+        handleSelectOverlayTake,
         handleStartVoiceChange,
         handleConvertAndMerge,
         handleExtractLyrics,
