@@ -80,7 +80,7 @@ table{{border-collapse:collapse;width:100%}} td,th{{border-bottom:1px solid #ddd
 .n{{text-align:right;white-space:nowrap}} audio{{width:300px}} button{{margin:2px;padding:4px 8px}}
 small{{opacity:.75}}
 </style>
-<h1>歌付与 v4 聴き比べ（寄生獣 NEXT TO YOU インスト）</h1>
+<h1>歌付与 v4 聴き比べ</h1>
 <p>区間ボタンを押すと、すべての音源がその時刻に移動します。再生中の 1 本以外は止まります。
 かな誤り率は、歌詞の 1 行ごとに切り出して書き起こし、歌詞との編集距離をかな数で割った値。低いほど良い。聞き取りモデル 2 種 (Whisper large-v3-turbo と small) で測った。v3 の small の値が大きいのは、区間 3 で「ご視聴ありがとうございました」の幻聴が出たため。</p>
 <p>{secbtn}</p>
