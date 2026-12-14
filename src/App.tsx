@@ -8,11 +8,12 @@ import MvProductionTab from './components/MvProductionTab';
 import VocalStudioTab from './features/vocal-studio/components/VocalStudioTab';
 import YuE2StudioTab from './components/YuE2StudioTab';
 import SongStudioTab from './features/song-studio/components/SongStudioTab';
+import AceMusicTab from './components/AceMusicTab';
 import { AudioWaveform as Waveform, Sparkles, AlertCircle, Wand2, Music, Settings, Info, Video, AudioLines, Mic } from 'lucide-react';
 import { toApiUrl } from './api/client';
 
 const App: React.FC = () => {
-    const [activeTab, setActiveTab] = useState<'prompt' | 'ace' | 'mv' | 'vocal' | 'yue2' | 'song'>('prompt');
+    const [activeTab, setActiveTab] = useState<'prompt' | 'ace' | 'mv' | 'vocal' | 'yue2' | 'song' | 'acemusic'>('prompt');
     const [state, setState] = useState<AppState>({
         inputText: '',
         youtubeUrl: '',
@@ -257,6 +258,16 @@ const App: React.FC = () => {
                             <Mic className="w-4 h-4" />
                             Song Studio
                         </button>
+                        <button
+                            onClick={() => setActiveTab('acemusic')}
+                            className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-bold transition-all ${activeTab === 'acemusic'
+                                ? 'bg-cyan-600 text-white shadow-lg shadow-cyan-500/20'
+                                : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800'
+                                }`}
+                        >
+                            <Music className="w-4 h-4" />
+                            ACE Music
+                        </button>
                     </nav>
 
                     <div className="hidden md:flex items-center gap-4">
@@ -322,6 +333,9 @@ const App: React.FC = () => {
                 </div>
                 <div style={{ display: activeTab === 'song' ? 'block' : 'none' }}>
                     <SongStudioTab />
+                </div>
+                <div style={{ display: activeTab === 'acemusic' ? 'block' : 'none' }}>
+                    <AceMusicTab />
                 </div>
             </main>
 

@@ -51,6 +51,7 @@ GPU_START_PATHS = (
     "/acestep/generate-vocals-overlay",
     "/api/yue2/generate",
     "/api/yue2/remix",
+    "/api/acemusic/generate",
 )
 # requests that show a GPU job is still running (keep the activity window open)
 GPU_POLL_PREFIXES = ("/acestep/status/",)
