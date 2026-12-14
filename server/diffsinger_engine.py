@@ -110,6 +110,19 @@ class DiffSingerVoice:
         self.hop_size = int(config["hop_size"])
         self.fps = self.sample_rate / self.hop_size
         self.max_depth = float(config.get("max_depth", 0.4))
+        # メルの対数の底。音源 (acoustic) は dsconfig の mel_base、ボコーダーは vocoder.yaml の mel_base
+        # (無ければ OpenUtau と同じく 10)。底が違えば換算しないと、高域が 20-30 dB 落ちてこもった声になる
+        # (2026-12-10: コシラズは e、コミュニティボコーダーは 10。自然な歌声の再合成で帯域誤差 12 dB → 0.7 dB)。
+        vocoder_yaml = self.vocoder_path.parent / "vocoder.yaml"
+        vocoder_config = (yaml.safe_load(vocoder_yaml.read_text(encoding="utf-8"))
+                          if vocoder_yaml.exists() else {}) or {}
+        acoustic_base = str(config.get("mel_base", "10"))
+        vocoder_base = str(vocoder_config.get("mel_base", "10"))
+        self.mel_to_vocoder = 1.0
+        if acoustic_base == "e" and vocoder_base == "10":
+            self.mel_to_vocoder = float(np.log10(np.e))
+        elif acoustic_base == "10" and vocoder_base == "e":
+            self.mel_to_vocoder = float(np.log(10.0))
         phonemes = [line.strip() for line in
                     (self.dir / "dsmain" / "phonemes.txt").read_text(encoding="utf-8").splitlines()
                     if line.strip()]
@@ -325,6 +338,7 @@ class DiffSingerVoice:
                if name.endswith("_pred")},
             "gender": frames_of(0.0), "velocity": frames_of(1.0),
             "depth": np.array(self.max_depth, dtype=np.float32), "steps": step_count})["mel"]
+        mel = (mel * np.float32(self.mel_to_vocoder)).astype(np.float32)
         waveform = self._run("vocoder", {"mel": mel, "f0": f0})["waveform"][0]
         return waveform.astype(np.float32), phrase_start
 
