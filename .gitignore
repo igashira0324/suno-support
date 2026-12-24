@@ -90,3 +90,6 @@ archive/
 
 # ACE Music v1 Flash: official repo clone, its venv and model weights
 /acemusic/
+
+# Working files of the research scripts (stems, scores, renders)
+research/*/work/

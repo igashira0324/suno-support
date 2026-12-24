@@ -8,7 +8,7 @@
     band_snr_db   歌っている区間の 1-4 kHz で、歌がインストより何 dB 上か (言葉の聞こえやすさの目安)
     level_db      歌っている区間の全帯域で、歌がインストより何 dB 上か
     sibilance     歌の 6-10 kHz の割合 (dB)。大きいと「サ行が刺さる」
-    null_db       (ミックス − 歌) と (元インスト × 一律ゲイン) の差。-90 dB 以下なら「インストは無加工」
+    null_db       書き出した 2 つのファイルの差 (ミックス − 歌) と、元インスト × 一律ゲインの差。-90 dB 以下なら「インストは無加工」
 選び方: band_snr_db が 4-8 dB、level_db が +1〜+5 dB に入る案のうち、両者の中心に近いもの。
 上位だけを evaluate.py で書き起こして最終判断する (聴取ページは listen_page.py)。
 
@@ -164,13 +164,13 @@ def main() -> None:
         if rank < args.top:
             mix = inst + voc
             mix, g, before = limit_true_peak(mix, SR, -1.0)
-            # 無加工の確認: ミックスから (歌 × 同じゲイン) を引くと、元インスト × 同じゲインに戻るはず
-            resid = mix - voc * g - inst * g
-            r["null_db"] = round(20 * np.log10(np.max(np.abs(resid)) + 1e-12), 1)
             r["peak_gain_db"] = round(20 * np.log10(g), 2)
             name = f"{args.tag}_mix{rank + 1}"
             sf.write(out_dir / f"{name}.wav", mix.T, SR, subtype="PCM_24")
             sf.write(out_dir / f"{name}_vocal.wav", (voc * g).T, SR, subtype="PCM_24")
+            # 無加工の確認: 書き出したミックスから書き出した歌を引くと、元インスト × 同じゲインに戻るはず
+            alone = sf.read(out_dir / f"{name}.wav")[0].T - sf.read(out_dir / f"{name}_vocal.wav")[0].T
+            r["null_db"] = round(20 * np.log10(np.max(np.abs(alone - inst * g)) + 1e-12), 1)
             r["file"] = str(out_dir / f"{name}.wav")
         summary.append(r)
     save_json(out_dir / "variants.json", summary)

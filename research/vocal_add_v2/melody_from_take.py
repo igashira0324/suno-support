@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import List, Optional, Tuple
 
 import librosa
@@ -362,10 +363,10 @@ def main() -> None:
         print(f"section {k}: melody borrowed from section {best} (cramped={cramped}) "
               f"(cost/mora {per_mora[k]:.2f} -> {per_mora[best]:.2f})")
 
-    save_json(args.out if isinstance(args.out, type(WORK)) else WORK / "melody.json",
+    save_json(Path(args.out),
               {"key": [tonic, mode], "tempo_beat_gap": float(np.median(np.diff(beats))),
                "duration": duration, "sections": sections, "report": report})
-    print("key", tonic, mode, "->", WORK / "melody.json")
+    print("key", tonic, mode, "->", args.out)
 
 
 if __name__ == "__main__":
