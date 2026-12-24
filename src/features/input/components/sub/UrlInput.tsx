@@ -11,6 +11,8 @@ const OEMBED_PATTERNS = [
     /youtube\.com/, /youtu\.be/,
     /open\.spotify\.com/,
     /soundcloud\.com/,
+    /tiktok\.com/,
+    /\/\/(www\.)?x\.com\//, /twitter\.com/,
     /suno\.com/, /suno\.ai/
 ];
 
@@ -23,7 +25,7 @@ export const UrlInput: React.FC<UrlInputProps> = ({ value, onChange, searchEnabl
 
     return (
         <div>
-            <label className="block text-base font-medium text-slate-300 mb-2">URL (oEmbedサポート)</label>
+            <label className="block text-base font-medium text-slate-300 mb-2">URL (任意)</label>
             <input
                 type="text"
                 value={value}
@@ -35,8 +37,8 @@ export const UrlInput: React.FC<UrlInputProps> = ({ value, onChange, searchEnabl
                 <div className="mt-2 flex items-start gap-2 p-3 bg-amber-950/30 border border-amber-500/40 rounded-lg text-amber-200 text-sm">
                     <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
                     <div>
-                        <p className="font-medium text-amber-300">検索エンジンをONにしてください</p>
-                        <p className="text-xs text-amber-200/70 mt-1">このURLはoEmbed非対応のため、検索エンジンが必要です。</p>
+                        <p className="font-medium text-amber-300">「Google 検索」を ON にしてください</p>
+                        <p className="text-xs text-amber-200/70 mt-1">この URL からは曲名を取得できないので、検索で調べる必要があります。</p>
                     </div>
                 </div>
             )}

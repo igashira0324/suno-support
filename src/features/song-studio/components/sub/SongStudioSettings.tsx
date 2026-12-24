@@ -1,12 +1,16 @@
 import React from 'react';
 import { FileAudio, Wand2, Languages, Sliders, Mic } from 'lucide-react';
+import NumberField from '../../../../components/NumberField';
+import { PlacementPanel } from '../../../acestep/components/PlacementPanel';
+import { OverlayPlan } from '../../../acestep/types';
 
 interface SongStudioSettingsProps {
+    instrumental: File | null;
     prompt: string;
     lyrics: string;
     language: string;
     takes: number;
-    vocalGain: number;
+    vocalLevelDb: number;
     master: boolean;
     inferenceSteps: number;
     useVoiceConversion: boolean;
@@ -19,13 +23,14 @@ interface SongStudioSettingsProps {
     onLyricsChange: (v: string) => void;
     onLanguageChange: (v: string) => void;
     onTakesChange: (v: number) => void;
-    onVocalGainChange: (v: number) => void;
+    onVocalLevelChange: (v: number) => void;
     onMasterChange: (v: boolean) => void;
     onInferenceStepsChange: (v: number) => void;
     onUseVoiceConversionChange: (v: boolean) => void;
     onVcDiffusionStepsChange: (v: number) => void;
     onVcPitchShiftChange: (v: number) => void;
     onExtractLyrics: () => void;
+    onPlan: (lyrics: string) => Promise<OverlayPlan>;
 }
 
 const LANGUAGES = [
@@ -51,7 +56,7 @@ const ParamSlider: React.FC<{
             onChange={e => onChange(parseFloat(e.target.value))}
             className="w-full accent-amber-500 disabled:opacity-50"
         />
-        {hint && <p className="text-[10px] text-slate-500 mt-1">{hint}</p>}
+        {hint && <p className="text-[10px] text-slate-400 mt-1">{hint}</p>}
     </div>
 );
 
@@ -70,18 +75,18 @@ const Toggle: React.FC<{
                 <span className={`absolute top-0.5 w-5 h-5 bg-white rounded-full transition-all ${checked ? 'left-[22px]' : 'left-0.5'}`} />
             </button>
         </div>
-        {hint && <p className="text-[10px] text-slate-500 mt-1">{hint}</p>}
+        {hint && <p className="text-[10px] text-slate-400 mt-1">{hint}</p>}
     </div>
 );
 
 export const SongStudioSettings: React.FC<SongStudioSettingsProps> = ({
-    prompt, lyrics, language, takes, vocalGain, master, inferenceSteps,
+    instrumental, prompt, lyrics, language, takes, vocalLevelDb, master, inferenceSteps,
     useVoiceConversion, vcDiffusionSteps, vcPitchShift, hasReference,
     isProcessing, isExtractingLyrics,
     onPromptChange, onLyricsChange, onLanguageChange,
-    onTakesChange, onVocalGainChange, onMasterChange, onInferenceStepsChange,
+    onTakesChange, onVocalLevelChange, onMasterChange, onInferenceStepsChange,
     onUseVoiceConversionChange, onVcDiffusionStepsChange, onVcPitchShiftChange,
-    onExtractLyrics,
+    onExtractLyrics, onPlan,
 }) => {
     return (
         <div className="space-y-6">
@@ -139,7 +144,7 @@ export const SongStudioSettings: React.FC<SongStudioSettingsProps> = ({
                         ) : (
                             <>
                                 <Wand2 className="w-3.5 h-3.5" />
-                                インストから自動抽出
+                                歌入りの音源から聞き取る
                             </>
                         )}
                     </button>
@@ -151,6 +156,9 @@ export const SongStudioSettings: React.FC<SongStudioSettingsProps> = ({
                     placeholder="[Verse]&#10;ここに歌詞を入力してください..."
                     className="w-full h-40 bg-slate-950/50 border border-slate-700 rounded-xl p-4 text-white focus:outline-none focus:ring-2 focus:ring-amber-500/50 focus:border-amber-500 transition-all resize-none font-mono text-sm leading-relaxed"
                 />
+                <div className="mt-3">
+                    <PlacementPanel source={instrumental} lyrics={lyrics} disabled={isProcessing} onPlan={onPlan} onLyrics={onLyricsChange} />
+                </div>
             </div>
 
             {/* 4. ミックス & 生成パラメータ */}
@@ -167,21 +175,21 @@ export const SongStudioSettings: React.FC<SongStudioSettingsProps> = ({
                         hint="歌詞のセクション（[Verse] [Chorus] など）ごとに曲を区切り、区間ごとにこの数ずつ作って、歌詞をいちばん歌えているテイクをつなぎます。歌えていない区間は最大 16 テイクまで作り直すので、3 分の曲で数十分かかります"
                     />
                     <ParamSlider
-                        label="歌声の音量 (Vocal Gain)"
-                        value={vocalGain} min={0} max={2} step={0.05}
-                        disabled={isProcessing} onChange={onVocalGainChange}
-                        hint="重ねる歌声の相対音量 (1.0 = 元インストと同等)"
+                        label="歌声の音量 (dB)"
+                        value={vocalLevelDb} min={-6} max={9} step={1}
+                        disabled={isProcessing} onChange={onVocalLevelChange}
+                        hint="伴奏に対する歌の大きさ（標準は 3 dB）。伴奏の厚い所では自動で少し上げ、薄い所では下げます"
                     />
                     <div>
                         <div className="flex items-center justify-between">
                             <label className="text-xs font-bold text-slate-400">生成ステップ数</label>
-                            <input
-                                type="number" min={8} max={64} value={inferenceSteps} disabled={isProcessing}
-                                onChange={e => onInferenceStepsChange(parseInt(e.target.value || '8', 10))}
+                            <NumberField
+                                min={16} max={100} step={1} value={inferenceSteps} disabled={isProcessing}
+                                onCommit={v => onInferenceStepsChange(Math.round(v ?? 32))}
                                 className="w-24 bg-slate-950/50 border border-slate-700 rounded-lg px-3 py-1.5 text-xs font-mono text-white focus:outline-none focus:border-amber-500/60"
                             />
                         </div>
-                        <p className="text-[10px] text-slate-500 mt-1">base モデルでは 32 未満は自動で 32 に引き上げられます。</p>
+                        <p className="text-[10px] text-slate-400 mt-1">32 が標準です。増やすとその分だけ時間がかかります。</p>
                     </div>
                     <Toggle
                         label="マスタリング (matchering)"

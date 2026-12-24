@@ -35,6 +35,7 @@ export const geminiApi = {
         selected_title: string;
         original_analysis: string;
         style_candidates: string[];
+        mode: GenerationMode;
         options: { modelName: string; lyricsLanguage?: string };
     }): Promise<any> => {
         return apiClient.post('/gemini/generate-from-selected-title', params);
@@ -47,15 +48,5 @@ export const geminiApi = {
         model_name?: string;
     }): Promise<{ title: string }> => {
         return apiClient.post('/gemini/generate-title', params);
-    },
-
-    generateStyleFromLyrics: async (params: {
-        lyrics: string;
-        url?: string;
-        theme?: string;
-        language?: string;
-        model_name?: string;
-    }): Promise<{ style: string }> => {
-        return apiClient.post('/gemini/generate-style-from-lyrics', params);
     }
 };

@@ -77,7 +77,7 @@ export const VocalStudioProcess: React.FC<VocalStudioProcessProps> = ({
                         <div className="space-y-2">
                             <div className="flex justify-between text-sm font-medium">
                                 <span className="text-purple-300 animate-pulse">{status}</span>
-                                <span className="text-slate-400">{progress}%</span>
+                                <span className="text-slate-400">{Math.round(progress)}%</span>
                             </div>
                             <div className="h-2 w-full bg-slate-800 rounded-full overflow-hidden">
                                 <div

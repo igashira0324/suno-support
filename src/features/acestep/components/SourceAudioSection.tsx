@@ -1,6 +1,9 @@
-import React, { useRef, useState, useEffect, useMemo } from 'react';
+import React, { useRef, useState, useEffect } from 'react';
 import { Music, Upload, Link2, X, Play, Pause, Loader2, FileAudio, Activity } from 'lucide-react';
 import { AceStepState } from '../types';
+import { isAudioFile, isAudioUrl } from '../../../audioFile';
+import { useObjectUrl } from '../../../hooks/useObjectUrl';
+import { clock } from '../../../clock';
 
 interface SourceAudioSectionProps {
     state: AceStepState;
@@ -59,11 +62,12 @@ export const SourceAudioSection: React.FC<SourceAudioSectionProps> = ({
         setIsDragOver(false);
         if (e.dataTransfer.files && e.dataTransfer.files[0]) {
             const file = e.dataTransfer.files[0];
-            if (file.type.startsWith('audio/')) {
+            if (isAudioFile(file)) {
                 setState(prev => ({ 
                     ...prev, 
                     coverAudioFile: file,
-                    theme: prev.theme || file.name.replace(/\.[^/.]+$/, "")
+                    theme: prev.theme || file.name.replace(/\.[^/.]+$/, ""),
+                    error: null
                 }));
             } else {
                 setState(prev => ({ ...prev, error: "オーディオファイルのみアップロード可能です。" }));
@@ -113,26 +117,11 @@ export const SourceAudioSection: React.FC<SourceAudioSectionProps> = ({
         setCurrentTime(0);
     };
 
-    const formatTime = (time: number) => {
-        if (isNaN(time)) return "0:00";
-        const mins = Math.floor(time / 60);
-        const secs = Math.floor(time % 60);
-        return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
-    };
-
-    // Playable source URL for preview. Memoized so a new blob URL is not created on
-    // every render, and revoked on change to avoid leaking object URLs.
-    const blobUrl = useMemo(
-        () => (state.coverAudioFile ? URL.createObjectURL(state.coverAudioFile) : ''),
-        [state.coverAudioFile]
-    );
-    useEffect(() => {
-        return () => { if (blobUrl) URL.revokeObjectURL(blobUrl); };
-    }, [blobUrl]);
-
+    const blobUrl = useObjectUrl(state.coverAudioFile);
+    // 試聴できるのは音声ファイルを直接指す URL だけ (YouTube などのページは再生できない)
     const audioSource = state.coverAudioSourceType === 'upload'
         ? blobUrl
-        : (state.coverAudioUrl || '');
+        : (isAudioUrl(state.coverAudioUrl) ? state.coverAudioUrl : '');
     const hasAudio = state.coverAudioSourceType === 'upload' ? !!state.coverAudioFile : !!state.coverAudioUrl;
 
     return (
@@ -154,7 +143,7 @@ export const SourceAudioSection: React.FC<SourceAudioSectionProps> = ({
                         className={`px-3 py-1 rounded-md text-[9px] font-black uppercase tracking-wider transition-all ${
                             state.coverAudioSourceType === 'upload'
                                 ? 'bg-indigo-600 text-white shadow-md'
-                                : 'text-slate-500 hover:text-slate-300'
+                                : 'text-slate-400 hover:text-slate-300'
                         }`}
                     >
                         File Upload
@@ -164,7 +153,7 @@ export const SourceAudioSection: React.FC<SourceAudioSectionProps> = ({
                         className={`px-3 py-1 rounded-md text-[9px] font-black uppercase tracking-wider transition-all ${
                             state.coverAudioSourceType === 'url'
                                 ? 'bg-indigo-600 text-white shadow-md'
-                                : 'text-slate-500 hover:text-slate-300'
+                                : 'text-slate-400 hover:text-slate-300'
                         }`}
                     >
                         Audio URL
@@ -203,7 +192,7 @@ export const SourceAudioSection: React.FC<SourceAudioSectionProps> = ({
                                 <p className="text-xs font-bold text-slate-200 truncate max-w-[280px]">
                                     {state.coverAudioFile.name}
                                 </p>
-                                <p className="text-[9px] text-slate-500 font-bold uppercase tracking-wider">
+                                <p className="text-[9px] text-slate-400 font-bold uppercase tracking-wider">
                                     {(state.coverAudioFile.size / (1024 * 1024)).toFixed(2)} MB
                                 </p>
                             </div>
@@ -219,14 +208,14 @@ export const SourceAudioSection: React.FC<SourceAudioSectionProps> = ({
                         </div>
                     ) : (
                         <div className="text-center space-y-2 pointer-events-none">
-                            <div className="w-10 h-10 rounded-full bg-slate-800/80 flex items-center justify-center mx-auto text-slate-500">
+                            <div className="w-10 h-10 rounded-full bg-slate-800/80 flex items-center justify-center mx-auto text-slate-400">
                                 <Upload className="w-4 h-4" />
                             </div>
                             <div className="space-y-0.5">
                                 <p className="text-[10px] font-black text-slate-300 uppercase tracking-widest">
                                     {isDragOver ? 'Drop it here!' : 'Upload Audio File'}
                                 </p>
-                                <p className="text-[9px] text-slate-600 font-medium">
+                                <p className="text-[9px] text-slate-400 font-medium">
                                     Drag & drop or click to browse (MP3, WAV, FLAC, M4A)
                                 </p>
                             </div>
@@ -243,16 +232,16 @@ export const SourceAudioSection: React.FC<SourceAudioSectionProps> = ({
                             type="text"
                             value={state.coverAudioUrl}
                             onChange={(e) => setState(prev => ({ ...prev, coverAudioUrl: e.target.value }))}
-                            placeholder="Enter direct audio URL (e.g. https://example.com/song.mp3)..."
-                            className="w-full bg-slate-950/50 border border-slate-850 rounded-xl pl-10 pr-10 py-3 text-xs text-slate-200 focus:outline-none focus:ring-1 focus:ring-indigo-500/50 focus:border-indigo-500/50 transition-all placeholder:text-slate-650"
+                            placeholder="音源の URL（YouTube・Suno・mp3 など）"
+                            className="w-full bg-slate-950/50 border border-slate-800 rounded-xl pl-10 pr-10 py-3 text-xs text-slate-200 focus:outline-none focus:ring-1 focus:ring-indigo-500/50 focus:border-indigo-500/50 transition-all placeholder:text-slate-600"
                         />
-                        <div className="absolute left-3 top-3.5 text-slate-600">
+                        <div className="absolute left-3 top-3.5 text-slate-400">
                             <Link2 className="w-4 h-4" />
                         </div>
                         {state.coverAudioUrl && (
                             <button
                                 onClick={clearAudio}
-                                className="absolute right-3 top-3 text-slate-500 hover:text-red-400 transition-colors"
+                                className="absolute right-3 top-3 text-slate-400 hover:text-red-400 transition-colors"
                             >
                                 <X className="w-4 h-4" />
                             </button>
@@ -275,12 +264,12 @@ export const SourceAudioSection: React.FC<SourceAudioSectionProps> = ({
                             {state.isExtractingLyrics ? (
                                 <>
                                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                    Extracting Lyrics...
+                                    歌詞を聞き取っています…
                                 </>
                             ) : (
                                 <>
                                     <Music className="w-3.5 h-3.5" />
-                                    Extract lyrics & style from URL
+                                    URL の音源から歌詞を聞き取る
                                 </>
                             )}
                         </button>
@@ -315,7 +304,7 @@ export const SourceAudioSection: React.FC<SourceAudioSectionProps> = ({
             {(state.bpm || state.keyScale) && ['cover', 'repaint', 'complete'].includes(state.task_type) && (
                 <p className="text-[9px] text-cyan-400/80 font-mono text-center">
                     🎵 {state.bpm ? `${state.bpm} BPM` : ''}{state.bpm && state.keyScale ? ' / ' : ''}{state.keyScale}
-                    <span className="text-slate-600 ml-1">(生成時に固定されます)</span>
+                    <span className="text-slate-400 ml-1">(生成時に固定されます)</span>
                 </p>
             )}
 
@@ -329,9 +318,9 @@ export const SourceAudioSection: React.FC<SourceAudioSectionProps> = ({
                         {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 fill-current ml-0.5" />}
                     </button>
                     <div className="flex-grow min-w-0 space-y-1">
-                        <div className="flex items-center justify-between text-[9px] font-mono text-slate-500 font-bold uppercase">
-                            <span>{formatTime(currentTime)}</span>
-                            <span>{formatTime(duration)}</span>
+                        <div className="flex items-center justify-between text-[9px] font-mono text-slate-400 font-bold uppercase">
+                            <span>{clock(currentTime)}</span>
+                            <span>{clock(duration)}</span>
                         </div>
                         {/* Progress Bar */}
                         <div 

@@ -1,6 +1,7 @@
 import React from 'react';
 import { AlertTriangle, Check, Mic, Music } from 'lucide-react';
 import WaveformPlayer from '../../../../components/WaveformPlayer';
+import DownloadButton from '../../../../components/DownloadButton';
 import { VocalScoreLine, VocalStudioInfo } from '../../types';
 
 interface VocalStudioResultsProps {
@@ -77,13 +78,13 @@ export const VocalStudioResults: React.FC<VocalStudioResultsProps> = ({
                             生成されたボーカル (Dry)
                         </span>
                         <span className="flex gap-4 text-purple-400">
-                            <a href={vocalUrl} download className={`${linkClass} hover:text-purple-300 decoration-purple-400/30`}>
+                            <DownloadButton url={vocalUrl} filename="ボーカル.wav" className={`${linkClass} hover:text-purple-300 decoration-purple-400/30`}>
                                 WAV
-                            </a>
+                            </DownloadButton>
                             {midiUrl && (
-                                <a href={midiUrl} download className={`${linkClass} hover:text-purple-300 decoration-purple-400/30`}>
+                                <DownloadButton url={midiUrl} filename="歌メロ.mid" className={`${linkClass} hover:text-purple-300 decoration-purple-400/30`}>
                                     歌メロ MIDI（歌詞つき）
-                                </a>
+                                </DownloadButton>
                             )}
                         </span>
                     </div>
@@ -101,13 +102,13 @@ export const VocalStudioResults: React.FC<VocalStudioResultsProps> = ({
                             最終ミックス (Vocal + Inst)
                         </span>
                         <span className="flex gap-4 text-emerald-400">
-                            <a href={mixUrl} download className={`${linkClass} hover:text-emerald-300 decoration-emerald-400/30`}>
-                                MP3
-                            </a>
+                            <DownloadButton url={mixUrl} filename={mixUrl === mixWavUrl ? 'ミックス.wav' : 'ミックス.mp3'} className={`${linkClass} hover:text-emerald-300 decoration-emerald-400/30`}>
+                                {mixUrl === mixWavUrl ? 'WAV' : 'MP3'}
+                            </DownloadButton>
                             {mixWavUrl && mixWavUrl !== mixUrl && (
-                                <a href={mixWavUrl} download className={`${linkClass} hover:text-emerald-300 decoration-emerald-400/30`}>
+                                <DownloadButton url={mixWavUrl} filename="ミックス.wav" className={`${linkClass} hover:text-emerald-300 decoration-emerald-400/30`}>
                                     WAV
-                                </a>
+                                </DownloadButton>
                             )}
                         </span>
                     </div>
@@ -125,7 +126,7 @@ export const VocalStudioResults: React.FC<VocalStudioResultsProps> = ({
                     <ol className="px-4 pb-4 space-y-1 text-sm">
                         {score.map((line) => (
                             <li key={line.line} className="flex gap-3">
-                                <span className="font-mono text-xs text-slate-500 shrink-0 pt-0.5">
+                                <span className="font-mono text-xs text-slate-400 shrink-0 pt-0.5">
                                     {formatTime(line.start)} - {formatTime(line.end)}
                                 </span>
                                 <span className="text-slate-200">{line.text}</span>

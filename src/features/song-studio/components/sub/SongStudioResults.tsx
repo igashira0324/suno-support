@@ -1,8 +1,10 @@
 import React from 'react';
 import { Check, Music, Download, AlertTriangle } from 'lucide-react';
 import WaveformPlayer from '../../../../components/WaveformPlayer';
+import DownloadButton from '../../../../components/DownloadButton';
 import { toApiUrl } from '../../../../api/client';
 import { OverlayResult } from '../../types';
+import { minutesAndSeconds } from '../../../../clock';
 
 interface SongStudioResultsProps {
     result: OverlayResult | null;
@@ -21,8 +23,8 @@ export const SongStudioResults: React.FC<SongStudioResultsProps> = ({ result }) 
                 <Check className="w-5 h-5" />
                 <h3 className="text-lg font-bold">生成が完了しました！</h3>
             </div>
-            <p className="text-xs text-slate-500 mb-4">
-                {result.processing_time ? `処理時間 ${Math.round(result.processing_time)} 秒 / ` : ''}
+            <p className="text-xs text-slate-400 mb-4">
+                {result.processing_time ? `処理時間 ${minutesAndSeconds(result.processing_time)} / ` : ''}
                 {result.voice_conversion_applied ? '声質変換あり' : '声質変換なし（AI の歌声のまま）'}
             </p>
 
@@ -33,13 +35,13 @@ export const SongStudioResults: React.FC<SongStudioResultsProps> = ({ result }) 
                             <Music className="w-4 h-4" />
                             最終ミックス（元インスト + AI ボーカル）
                         </span>
-                        <a
-                            href={mixUrl}
-                            download
+                        <DownloadButton
+                            url={mixUrl}
+                            filename="歌付与ミックス.mp3"
                             className="text-emerald-400 hover:text-emerald-300 underline decoration-emerald-400/30 underline-offset-4"
                         >
                             ダウンロード
-                        </a>
+                        </DownloadButton>
                     </div>
                     <div className="bg-slate-950/50 rounded-xl p-4 border border-emerald-500/20 shadow-[0_0_30px_rgba(16,185,129,0.05)]">
                         <WaveformPlayer src={mixUrl} theme="emerald" subtitle="Final Mix (mp3)" />
@@ -48,14 +50,14 @@ export const SongStudioResults: React.FC<SongStudioResultsProps> = ({ result }) 
             )}
 
             {wavUrl && (
-                <a
-                    href={wavUrl}
-                    download
+                <DownloadButton
+                    url={wavUrl}
+                    filename="歌付与ミックス.wav"
                     className="mt-3 inline-flex items-center gap-1.5 text-xs text-slate-400 hover:text-white transition-colors"
                 >
                     <Download className="w-3.5 h-3.5" />
                     ロスレス (WAV) をダウンロード
-                </a>
+                </DownloadButton>
             )}
 
             {warnings.length > 0 && (

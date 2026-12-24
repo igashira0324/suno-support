@@ -46,7 +46,7 @@ const ResultSection: React.FC<ResultSectionProps> = ({
                                 onMinimaxGenerate={(t, s, c) => onMinimaxGenerate?.(t, s, c, idx)}
                             />
                             {selection.tokenUsage && (
-                                <div className="mt-2 flex items-center justify-end gap-4 text-xs text-slate-500">
+                                <div className="mt-2 flex items-center justify-end gap-4 text-xs text-slate-400">
                                     <span className="font-semibold text-slate-400">📊 Token:</span>
                                     <span>Prompt: <span className="text-amber-400 font-mono">{selection.tokenUsage.promptTokenCount.toLocaleString()}</span></span>
                                     <span>Response: <span className="text-emerald-400 font-mono">{selection.tokenUsage.candidatesTokenCount.toLocaleString()}</span></span>
@@ -63,7 +63,7 @@ const ResultSection: React.FC<ResultSectionProps> = ({
                 <div className="text-center py-12 bg-slate-900/50 border border-dashed border-slate-700 rounded-2xl">
                     <Sparkles className="w-10 h-10 text-pink-400 mx-auto mb-4 opacity-60" />
                     <p className="text-slate-400 text-lg font-medium">タイトルを選んでプロンプトを生成</p>
-                    <p className="text-slate-500 text-sm mt-2">上のタイトル候補から1つを選択してください</p>
+                    <p className="text-slate-400 text-sm mt-2">上のタイトル候補から1つを選択してください</p>
                 </div>
             )}
         </div>

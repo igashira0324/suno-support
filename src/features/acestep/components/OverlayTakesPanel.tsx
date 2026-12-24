@@ -4,6 +4,7 @@ import { OverlayResult, OverlaySection, OverlayTake } from '../types';
 import { overlayResultOf } from '../overlayResult';
 import { aceStepApi } from '../api/aceStepApi';
 import { ResingPanel } from './ResingPanel';
+import { clock } from '../../../clock';
 
 interface OverlayTakesPanelProps {
     result: OverlayResult;
@@ -13,14 +14,13 @@ interface OverlayTakesPanelProps {
 
 const percent = (value: number | null | undefined) => (value === null || value === undefined ? '—' : `${Math.round(value * 100)}%`);
 
-const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
-
 const note = (take: OverlayTake): string => {
     if (take.flags.includes('no_vocal')) return '歌が入っていない';
     if (take.flags.includes('barely_sung')) return 'ほとんど歌っていない';
     if (take.flags.includes('accompaniment')) return '伴奏も鳴らしている';
     if (take.flags.includes('cut_end')) return '区間の終わりで歌が切れる';
     if (take.flags.includes('cut_start')) return '区間の頭で歌が切れる';
+    if (take.flags.includes('extra_words')) return '歌詞に無い言葉が多い';
     return '';
 };
 
@@ -41,14 +41,14 @@ const TakeRow: React.FC<{ take: OverlayTake; isSelecting: boolean; onSelect: (ta
                     <span>基準の声との近さ <span className={`font-mono ${take.voice_similarity < 0.9 ? 'text-amber-400' : ''}`}>{percent(take.voice_similarity)}</span></span>
                 )}
                 {note(take) && <span className="text-amber-400">{note(take)}</span>}
-                <span className="text-slate-500 font-mono">seed {take.seed}</span>
+                <span className="text-slate-400 font-mono">seed {take.seed}</span>
             </div>
             {take.selected ? (
                 <span className="flex items-center gap-1 text-[10px] font-bold text-emerald-400">
                     <CheckCircle2 className="w-3 h-3" /> ミックスに使用中
                 </span>
             ) : !take.vocal_url ? (
-                <span className="text-[10px] text-slate-500">音声は残していません</span>
+                <span className="text-[10px] text-slate-400">音声は残していません</span>
             ) : (
                 <button
                     onClick={() => onSelect(take.take)}
@@ -62,7 +62,7 @@ const TakeRow: React.FC<{ take: OverlayTake; isSelecting: boolean; onSelect: (ta
         </div>
         {take.vocal_url && <audio controls preload="none" className="w-full h-8" src={take.vocal_url} />}
         {take.heard && (
-            <p className="text-[9px] text-slate-500 leading-relaxed break-all">聞き取り: {take.heard}</p>
+            <p className="text-[9px] text-slate-400 leading-relaxed break-all">聞き取り: {take.heard}</p>
         )}
     </div>
 );
@@ -82,7 +82,7 @@ const SectionBlock: React.FC<{
                 {section.in_key !== null && section.in_key !== undefined && (
                     <span>調に合う音 <span className="font-mono">{percent(section.in_key)}</span></span>
                 )}
-                <span className="text-slate-500">{takes.length} テイク</span>
+                <span className="text-slate-400">{takes.length} テイク</span>
             </summary>
             <div className="p-2 space-y-2">
                 {takes.map(take => <TakeRow key={take.take} take={take} isSelecting={isSelecting} onSelect={onSelect} />)}
@@ -110,12 +110,13 @@ export const OverlayTakesPanel: React.FC<OverlayTakesPanelProps> = ({ result, is
             <p className="text-[10px] text-slate-400 leading-relaxed">
                 歌詞の一致は、歌声を自動で書き起こして歌詞と比べた目安です。声の好みは測っていないので、歌声を聴いて別のテイクに差し替えられます（作り直しはしません）。
                 {sections && '区間ごとに差し替えられます（音声は区間ごとに上位 4 本だけ残します）。認識できた行が半分に満たない区間は開いて表示しています。'}
-                {sections && (result.sectionPlacement === 'guide'
-                    ? '区間の位置は、曲全体を一度に歌わせた下歌から決めました。'
-                    : '区間の位置は、歌詞の量から割り振りました。ずれている場合は歌詞のタグに開始時刻を書いてください（例: [Verse 2 @0:45]）。')}
+                {sections && (result.sectionPlacement === 'map' ? '区間の位置は、曲の構成（小節・和音・盛り上がり）に合わせました。'
+                    : result.sectionPlacement === 'guide' ? '区間の位置は、曲全体を一度に歌わせた下歌から決めました。'
+                    : '区間の位置は、歌詞の量から割り振りました。')}
+                {sections && 'ずれている場合は、設定の「始める前に、歌う位置を確かめる」で直してから作り直せます。'}
             </p>
 
-            <ResingPanel taskId={result.taskId} />
+            <ResingPanel taskId={result.taskId} selectedTakes={result.takes.filter(t => t.selected).map(t => t.take).join()} />
 
             <div className="space-y-2">
                 {sections

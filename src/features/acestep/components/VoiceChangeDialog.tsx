@@ -1,5 +1,5 @@
 import React from 'react';
-import { X, Mic2, Music, Check, Loader2, Upload, Sparkles, Wand2 } from 'lucide-react';
+import { AlertCircle, X, Mic2, Music, Check, Loader2, Upload, Sparkles, Wand2 } from 'lucide-react';
 import { VoiceChangeState } from '../types';
 
 interface VoiceChangeDialogProps {
@@ -7,10 +7,11 @@ interface VoiceChangeDialogProps {
     setVoiceChange: React.Dispatch<React.SetStateAction<VoiceChangeState>>;
     onClose: () => void;
     onConvert: () => void;
+    onRetry: () => void;
     onDownload: (url: string, filename: string) => void;
 }
 
-export const VoiceChangeDialog: React.FC<VoiceChangeDialogProps> = ({ voiceChange, setVoiceChange, onClose, onConvert, onDownload }) => {
+export const VoiceChangeDialog: React.FC<VoiceChangeDialogProps> = ({ voiceChange, setVoiceChange, onClose, onConvert, onRetry, onDownload }) => {
     return (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
             <div className="absolute inset-0 bg-slate-950/80 backdrop-blur-md" onClick={onClose}></div>
@@ -23,10 +24,10 @@ export const VoiceChangeDialog: React.FC<VoiceChangeDialogProps> = ({ voiceChang
                         </div>
                         <div>
                             <h3 className="text-lg font-black text-white">Voice Architect</h3>
-                            <p className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">{voiceChange.songTitle || 'Selected Track'}</p>
+                            <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">{voiceChange.songTitle || 'Selected Track'}</p>
                         </div>
                     </div>
-                    <button onClick={onClose} className="p-2 rounded-xl hover:bg-white/5 text-slate-500 hover:text-white transition-all">
+                    <button onClick={onClose} className="p-2 rounded-xl hover:bg-white/5 text-slate-400 hover:text-white transition-all">
                         <X className="w-5 h-5" />
                     </button>
                 </div>
@@ -40,20 +41,36 @@ export const VoiceChangeDialog: React.FC<VoiceChangeDialogProps> = ({ voiceChang
                             { step: 'ready', label: 'Reference Voice', icon: Mic2 },
                             { step: 'converting', label: 'Neural Fusion', icon: Sparkles }
                         ].map((s, i) => {
-                            const isDone = (voiceChange.status === 'ready' && i === 0) || (voiceChange.status === 'done');
+                            const isDone = voiceChange.status === 'done'
+                                || (i === 0 && ['ready', 'converting'].includes(voiceChange.status))
+                                || (i === 1 && voiceChange.status === 'converting');
                             const isActive = voiceChange.status === s.step;
                             return (
                                 <div key={s.step} className="relative z-10 flex flex-col items-center gap-2">
-                                    <div className={`w-8 h-8 rounded-full flex items-center justify-center transition-all duration-500 ${isDone ? 'bg-green-500 text-white' : isActive ? 'bg-indigo-600 text-white ring-4 ring-indigo-500/20 scale-110' : 'bg-slate-800 text-slate-500'}`}>
+                                    <div className={`w-8 h-8 rounded-full flex items-center justify-center transition-all duration-500 ${isDone ? 'bg-green-500 text-white' : isActive ? 'bg-indigo-600 text-white ring-4 ring-indigo-500/20 scale-110' : 'bg-slate-800 text-slate-400'}`}>
                                         {isDone ? <Check className="w-4 h-4" /> : <s.icon className="w-3.5 h-3.5" />}
                                     </div>
-                                    <span className={`text-[10px] font-black uppercase tracking-wider ${isActive ? 'text-indigo-400' : 'text-slate-500'}`}>{s.label}</span>
+                                    <span className={`text-[10px] font-black uppercase tracking-wider ${isActive ? 'text-indigo-400' : 'text-slate-400'}`}>{s.label}</span>
                                 </div>
                             );
                         })}
                     </div>
 
                     {/* Content */}
+                    {voiceChange.error && (
+                        <div role="alert" className="bg-red-500/10 border border-red-500/20 rounded-2xl p-4 flex items-center gap-3 text-red-400">
+                            <AlertCircle className="w-5 h-5 flex-shrink-0" />
+                            <p className="text-xs font-bold break-words min-w-0">{voiceChange.error}</p>
+                        </div>
+                    )}
+                    {voiceChange.status === 'failed' && (
+                        <button
+                            onClick={onRetry}
+                            className="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold transition-all"
+                        >
+                            歌と伴奏の分離をやり直す
+                        </button>
+                    )}
                     {voiceChange.status === 'separating' && (
                         <div className="py-12 flex flex-col items-center justify-center space-y-6 text-center">
                             <div className="relative">
@@ -62,7 +79,8 @@ export const VoiceChangeDialog: React.FC<VoiceChangeDialogProps> = ({ voiceChang
                             </div>
                             <div className="space-y-1">
                                 <h4 className="text-sm font-black text-white uppercase tracking-widest">Separating Vocals & Instrumental</h4>
-                                <p className="text-xs text-slate-500">Demucs v4 Neural Engine • {Math.round(voiceChange.progress * 100)}%</p>
+                                <p className="text-xs text-slate-400">歌と伴奏を分けています • {Math.round(voiceChange.progress)}%</p>
+                                <p className="text-xs text-slate-400">閉じても処理は続きます。同じ曲をもう一度開くと続きから見られます。</p>
                             </div>
                         </div>
                     )}
@@ -71,24 +89,27 @@ export const VoiceChangeDialog: React.FC<VoiceChangeDialogProps> = ({ voiceChang
                         <div className="space-y-6 animate-in slide-in-from-bottom-4 duration-500">
                             <div className="grid grid-cols-2 gap-4">
                                 <div className="p-4 bg-slate-950/50 rounded-2xl border border-white/5 space-y-2">
-                                    <label className="text-[10px] font-black uppercase tracking-widest text-slate-500">Original Vocals</label>
+                                    <label className="text-[10px] font-black uppercase tracking-widest text-slate-400">Original Vocals</label>
                                     <audio src={voiceChange.vocalsUrl!} controls className="w-full h-8 accent-indigo-500" />
                                 </div>
                                 <div className="p-4 bg-slate-950/50 rounded-2xl border border-white/5 space-y-2">
-                                    <label className="text-[10px] font-black uppercase tracking-widest text-slate-500">Instrumental</label>
+                                    <label className="text-[10px] font-black uppercase tracking-widest text-slate-400">Instrumental</label>
                                     <audio src={voiceChange.instrumentalUrl!} controls className="w-full h-8 accent-slate-500" />
                                 </div>
                             </div>
 
                             <div className="space-y-3">
-                                <label className="text-[10px] font-black uppercase tracking-widest text-slate-500 flex items-center gap-2">
+                                <label className="text-[10px] font-black uppercase tracking-widest text-slate-400 flex items-center gap-2">
                                     <Upload className="w-3 h-3" /> Reference Voice (Target Model)
                                 </label>
                                 <div className="relative group">
                                     <input
                                         type="file"
                                         accept="audio/*"
-                                        onChange={(e) => e.target.files && setVoiceChange(prev => ({ ...prev, newVocalsFile: e.target.files![0] }))}
+                                        onChange={(e) => {
+                                            const file = e.target.files?.[0];
+                                            if (file) setVoiceChange(prev => ({ ...prev, newVocalsFile: file }));
+                                        }}
                                         className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10"
                                     />
                                     <div className={`p-6 border-2 border-dashed rounded-2xl flex flex-col items-center justify-center transition-all ${voiceChange.newVocalsFile ? 'border-indigo-500/50 bg-indigo-500/5' : 'border-slate-800 group-hover:border-slate-700 bg-slate-950/30'}`}>
@@ -102,7 +123,7 @@ export const VoiceChangeDialog: React.FC<VoiceChangeDialogProps> = ({ voiceChang
                                         ) : (
                                             <div className="text-center space-y-1">
                                                 <p className="text-xs font-bold text-slate-400 uppercase tracking-widest">Select Reference Voice</p>
-                                                <p className="text-[10px] text-slate-600">Drag and drop or click to browse</p>
+                                                <p className="text-[10px] text-slate-400">Drag and drop or click to browse</p>
                                             </div>
                                         )}
                                     </div>
@@ -112,7 +133,7 @@ export const VoiceChangeDialog: React.FC<VoiceChangeDialogProps> = ({ voiceChang
                             <div className="grid grid-cols-2 gap-6 pt-4 border-t border-white/5">
                                 <div className="space-y-3">
                                     <div className="flex justify-between items-center">
-                                        <label className="text-[10px] font-black uppercase tracking-widest text-slate-500">Pitch Shift</label>
+                                        <label className="text-[10px] font-black uppercase tracking-widest text-slate-400">Pitch Shift</label>
                                         <span className="text-[10px] font-mono text-indigo-400">{voiceChange.pitchShift > 0 ? '+' : ''}{voiceChange.pitchShift} st</span>
                                     </div>
                                     <input
@@ -127,7 +148,7 @@ export const VoiceChangeDialog: React.FC<VoiceChangeDialogProps> = ({ voiceChang
                                 </div>
                                 <div className="space-y-3">
                                     <div className="flex justify-between items-center">
-                                        <label className="text-[10px] font-black uppercase tracking-widest text-slate-500">Inference Steps</label>
+                                        <label className="text-[10px] font-black uppercase tracking-widest text-slate-400">Inference Steps</label>
                                         <span className="text-[10px] font-mono text-indigo-400">{voiceChange.diffusionSteps}</span>
                                     </div>
                                     <input
@@ -150,7 +171,7 @@ export const VoiceChangeDialog: React.FC<VoiceChangeDialogProps> = ({ voiceChang
                                 {voiceChange.status === 'converting' ? (
                                     <>
                                         <Loader2 className="w-5 h-5 animate-spin" />
-                                        Converting... {Math.round(voiceChange.progress * 100)}%
+                                        Converting... {Math.round(voiceChange.progress)}%
                                     </>
                                 ) : (
                                     <>
@@ -170,7 +191,9 @@ export const VoiceChangeDialog: React.FC<VoiceChangeDialogProps> = ({ voiceChang
                                 </div>
                                 <div>
                                     <h4 className="text-xl font-black text-white">Conversion Perfected</h4>
-                                    <p className="text-xs text-slate-500 uppercase tracking-widest mt-1">Processed in {voiceChange.processingTime?.toFixed(1)}s</p>
+                                    {voiceChange.processingTime !== undefined && (
+                                        <p className="text-xs text-slate-400 uppercase tracking-widest mt-1">Processed in {voiceChange.processingTime.toFixed(1)}s</p>
+                                    )}
                                 </div>
                                 <audio src={voiceChange.mergedUrl!} controls className="w-full h-12 accent-indigo-500" autoPlay />
                                 <button
@@ -181,7 +204,7 @@ export const VoiceChangeDialog: React.FC<VoiceChangeDialogProps> = ({ voiceChang
                                 </button>
                             </div>
                             <div className="flex justify-center">
-                                <button onClick={() => setVoiceChange(prev => ({ ...prev, status: 'ready', mergedUrl: null }))} className="text-xs font-bold text-slate-500 hover:text-indigo-400 uppercase tracking-widest transition-colors">
+                                <button onClick={() => setVoiceChange(prev => ({ ...prev, status: 'ready', mergedUrl: null }))} className="text-xs font-bold text-slate-400 hover:text-indigo-400 uppercase tracking-widest transition-colors">
                                     Convert another model
                                 </button>
                             </div>

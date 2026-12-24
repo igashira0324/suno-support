@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import { useRef } from 'react';
 import { useSongStudio, estimateGenerateSeconds } from '../hooks/useSongStudio';
 import { SongStudioHeader } from './sub/SongStudioHeader';
 import { SongStudioUpload } from './sub/SongStudioUpload';
@@ -12,7 +12,7 @@ export default function SongStudioTab() {
     const {
         state, setState,
         handleInstrumentalSelect, handleReferenceSelect,
-        handleAnalyze, handleExtractLyrics, handleGenerate, handleCancel, canGenerate,
+        handleAnalyze, handleExtractLyrics, planOverlay, handleGenerate, handleCancel, canGenerate,
     } = useSongStudio();
 
     const instInputRef = useRef<HTMLInputElement>(null);
@@ -45,11 +45,12 @@ export default function SongStudioTab() {
                     />
 
                     <SongStudioSettings
+                        instrumental={state.instrumentalFile}
                         prompt={state.prompt}
                         lyrics={state.lyrics}
                         language={state.language}
                         takes={state.takes}
-                        vocalGain={state.vocalGain}
+                        vocalLevelDb={state.vocalLevelDb}
                         master={state.master}
                         inferenceSteps={state.inferenceSteps}
                         useVoiceConversion={state.useVoiceConversion}
@@ -62,13 +63,14 @@ export default function SongStudioTab() {
                         onLyricsChange={(v) => setState(p => ({ ...p, lyrics: v }))}
                         onLanguageChange={(v) => setState(p => ({ ...p, language: v }))}
                         onTakesChange={(v) => setState(p => ({ ...p, takes: v }))}
-                        onVocalGainChange={(v) => setState(p => ({ ...p, vocalGain: v }))}
+                        onVocalLevelChange={(v) => setState(p => ({ ...p, vocalLevelDb: v }))}
                         onMasterChange={(v) => setState(p => ({ ...p, master: v }))}
                         onInferenceStepsChange={(v) => setState(p => ({ ...p, inferenceSteps: v }))}
                         onUseVoiceConversionChange={(v) => setState(p => ({ ...p, useVoiceConversion: v }))}
                         onVcDiffusionStepsChange={(v) => setState(p => ({ ...p, vcDiffusionSteps: v }))}
                         onVcPitchShiftChange={(v) => setState(p => ({ ...p, vcPitchShift: v }))}
                         onExtractLyrics={handleExtractLyrics}
+                        onPlan={planOverlay}
                     />
                 </div>
 
@@ -89,7 +91,7 @@ export default function SongStudioTab() {
                         <OverlayTakesSwitcher
                             taskId={state.taskId}
                             result={state.result}
-                            onResult={(result) => setState(prev => ({ ...prev, result }))}
+                            onResult={(result) => setState(prev => (prev.result === state.result ? { ...prev, result } : prev))}
                         />
                     )}
                 </div>

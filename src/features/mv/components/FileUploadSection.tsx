@@ -25,25 +25,25 @@ export const FileUploadSection: React.FC<FileUploadSectionProps> = ({ onFileSele
                     <Upload className="w-6 h-6 text-indigo-400" />
                 </div>
                 <h3 className="text-lg font-bold text-slate-200 mb-1">Upload Audio File</h3>
-                <p className="text-slate-500 text-xs max-w-sm mx-auto">MP3, WAV, or AAC. GPU Acceleration Enabled.</p>
+                <p className="text-slate-400 text-xs max-w-sm mx-auto">MP3, WAV, or AAC. GPU Acceleration Enabled.</p>
                 <input type="file" ref={fileInputRef} onChange={handleFileChange} accept="audio/*" className="hidden" />
             </div>
 
             <div className="relative flex items-center gap-4">
                 <div className="flex-1 h-px bg-slate-800"></div>
-                <span className="text-[10px] font-black text-slate-600 uppercase tracking-[0.2em]">OR</span>
+                <span className="text-[10px] font-black text-slate-400 uppercase tracking-[0.2em]">OR</span>
                 <div className="flex-1 h-px bg-slate-800"></div>
             </div>
 
             <div className="bg-slate-950/50 border border-slate-800 rounded-2xl p-6 space-y-4">
-                <label className="text-[10px] font-black uppercase tracking-widest text-slate-500 flex items-center gap-1.5">
+                <label className="text-[10px] font-black uppercase tracking-widest text-slate-400 flex items-center gap-1.5">
                     <Globe className="w-3.5 h-3.5 text-indigo-400" />
                     Import from URL (YouTube, TikTok, Suno, etc.)
                 </label>
                 <div className="flex gap-2">
                     <div className="relative flex-1">
                         <div className="absolute inset-y-0 left-4 flex items-center pointer-events-none">
-                            <Link className="w-4 h-4 text-slate-600" />
+                            <Link className="w-4 h-4 text-slate-400" />
                         </div>
                         <input
                             type="text"

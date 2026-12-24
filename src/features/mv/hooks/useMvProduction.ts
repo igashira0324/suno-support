@@ -1,224 +1,246 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
-import { TaskState, VoiceChangeState, TrackType, AudioAnalysis, CLAPResult, CLAPPreset } from '../types';
+import { TaskState, VoiceChangeState, TrackType, AudioAnalysis, CLAPResult, CLAPPreset, SeparationResult } from '../types';
 import { mvApi } from '../api/mvApi';
-import { toApiUrl } from '../../../api/client';
+import { TaskSnapshot, isFinal, runningTask, toApiUrl, watchTask } from '../../../api/client';
+
+const RUNNING_KEY = 'mv';
+
+const initialState: TaskState = {
+    id: null,
+    status: 'idle',
+    progress: 0,
+    error: null,
+    result: null,
+};
+
+const initialVoiceChange: VoiceChangeState = {
+    status: 'idle',
+    taskId: null,
+    progress: 0,
+    newVocalsFile: null,
+    mergedUrl: null,
+    error: null,
+    diffusionSteps: 50,
+    pitchShift: 0,
+    f0Condition: true,
+    autoF0Adjust: false,
+};
+
+const reason = (e: unknown, fallback: string) => (e instanceof Error && e.message) || fallback;
+
+/** 選ばれているトラックの、サーバーに渡すパス。 */
+export const trackPath = (result: SeparationResult, track: TrackType): string | undefined =>
+    track === 'vocals' ? result.vocals_url : track === 'instrumental' ? result.instrumental_url : result.original_path;
 
 export const useMvProduction = () => {
-    const [state, setState] = useState<TaskState>({
-        id: null,
-        status: 'idle',
-        progress: 0,
-        error: null,
-        result: null
-    });
-
-    const [voiceChange, setVoiceChange] = useState<VoiceChangeState>({
-        status: 'idle',
-        taskId: null,
-        progress: 0,
-        newVocalsFile: null,
-        originalUrl: null,
-        mergedUrl: null,
-        error: null,
-        diffusionSteps: 50,
-        pitchShift: 0,
-        f0Condition: true,
-        autoF0Adjust: false
-    });
-
-    const [activeTrack, setActiveTrack] = useState<TrackType>('original');
+    const [state, setState] = useState<TaskState>(initialState);
+    const [voiceChange, setVoiceChange] = useState<VoiceChangeState>(initialVoiceChange);
+    const [activeTrack, setTrack] = useState<TrackType>('original');
     const [audioAnalysis, setAudioAnalysis] = useState<AudioAnalysis | null>(null);
+    const [analysisError, setAnalysisError] = useState<string | null>(null);
     const [isAnalyzing, setIsAnalyzing] = useState(false);
     const [clapResults, setClapResults] = useState<CLAPResult[]>([]);
+    const [clapError, setClapError] = useState<string | null>(null);
     const [clapPresets, setClapPresets] = useState<CLAPPreset[]>([]);
+    const [clapAvailable, setClapAvailable] = useState(true);
     const [isSearching, setIsSearching] = useState(false);
-    const [isCancelling, setIsCancelling] = useState(false);
 
-    const pollIntervalRef = useRef<NodeJS.Timeout | null>(null);
-    const vcPollRef = useRef<NodeJS.Timeout | null>(null);
+    const stopWatch = useRef<(() => void) | null>(null);
+    const stopVoiceWatch = useRef<(() => void) | null>(null);
+    const run = useRef(0);                 // 何回目の取り込みか。やめた回の続きを捨てる
+    const listening = useRef(0);           // 解析と検索が、どのトラックへの依頼か。切り替えた後に届いた結果を捨てる
 
-    useEffect(() => {
-        return () => {
-            if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
-            if (vcPollRef.current) clearInterval(vcPollRef.current);
-        };
+    /** 解析と検索の結果は、選んでいるトラックのもの。曲やトラックが変わったら消す。 */
+    const clearFindings = useCallback(() => {
+        listening.current += 1;
+        setAudioAnalysis(null);
+        setAnalysisError(null);
+        setIsAnalyzing(false);
+        setClapResults([]);
+        setClapError(null);
+        setIsSearching(false);
     }, []);
 
-    const startPolling = useCallback((taskId: string) => {
-        if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
-        pollIntervalRef.current = setInterval(async () => {
-            try {
-                const data = await mvApi.getTaskStatus(taskId);
-                if (data.status === 'cancelled') {
-                    if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
-                    setState(prev => ({ ...prev, status: 'cancelled' }));
-                    setTimeout(() => {
-                        setState(prev => ({ ...prev, status: 'idle', id: null, progress: 0, result: null }));
-                    }, 1000);
-                    return;
-                }
+    /** 取り込みの画面に戻す。声の調整値と参照音声は残す。 */
+    const reset = useCallback(() => {
+        run.current += 1;
+        stopWatch.current?.();
+        stopVoiceWatch.current?.();
+        runningTask.clear(RUNNING_KEY);
+        setState(initialState);
+        setTrack('original');
+        clearFindings();
+        setVoiceChange(prev => ({ ...prev, status: 'idle', taskId: null, progress: 0, mergedUrl: null, error: null }));
+    }, [clearFindings]);
 
-                setState(prev => ({
-                    ...prev,
-                    status: data.status,
-                    progress: data.status === 'completed' ? 100 : data.progress,
-                    error: data.error || null,
-                    result: data.status === 'completed' ? data.result : prev.result
-                }));
-
-                if (data.status === 'completed' || data.status === 'failed') {
-                    if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
-                }
-            } catch (err: any) {
-                if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
-                setState(prev => ({ ...prev, status: 'failed', error: err.message }));
+    const follow = useCallback((taskId: string, name?: string) => {
+        stopWatch.current?.();
+        runningTask.save(RUNNING_KEY, { taskId, name });
+        setState(prev => ({ ...prev, id: taskId, status: 'processing', originalName: name }));
+        stopWatch.current = watchTask(`/task/${taskId}`, (task: TaskSnapshot) => {
+            if (task.status === 'cancelled') {
+                reset();
+                return;
             }
-        }, 1000);
-    }, []);
+            if (isFinal(task.status)) runningTask.clear(RUNNING_KEY);
+            const done = task.status === 'completed';
+            setState(prev => ({
+                ...prev,
+                status: done ? 'completed' : isFinal(task.status) ? 'failed' : 'processing',
+                progress: done ? 100 : task.progress ?? prev.progress,
+                stage: task.stage,
+                error: task.error ?? null,
+                result: done ? (task.result as SeparationResult) : null,
+            }));
+        }, { interval: 1000 });
+    }, [reset]);
 
-    const handleFileSelect = async (file: File) => {
-        setState({ id: null, status: 'uploading', progress: 0, error: null, result: null });
-        setActiveTrack('original');
+    // ページを開き直したとき、走らせていた分離の続きを追う。画面を離れたら止める
+    useEffect(() => {
+        const job = runningTask.load<{ taskId: string; name?: string }>(RUNNING_KEY);
+        if (job?.taskId) follow(job.taskId, job.name);
+        return () => {
+            stopWatch.current?.();
+            stopVoiceWatch.current?.();
+        };
+    }, [follow]);
 
+    const start = async (status: 'uploading' | 'downloading', name: string, request: () => Promise<{ task_id: string }>) => {
+        reset();
+        const thisRun = run.current;
+        setState({ ...initialState, status, originalName: name });
         try {
-            const data = await mvApi.separate(file);
-            setState(prev => ({ ...prev, id: data.task_id, status: 'queued', originalName: file.name }));
-            startPolling(data.task_id);
-        } catch (err: any) {
-            setState(prev => ({ ...prev, status: 'failed', error: err.message }));
-        }
-    };
-
-    const handleUrlImport = async (url: string) => {
-        setState({ id: null, status: 'downloading', progress: 0, error: null, result: null });
-        setActiveTrack('original');
-
-        try {
-            const data = await mvApi.separateUrl(url);
-            const urlName = url.split(/[?#]/)[0].split('/').pop() || 'URL_Import';
-            setState(prev => ({ ...prev, id: data.task_id, status: 'downloading', originalName: urlName }));
-            startPolling(data.task_id);
-        } catch (err: any) {
-            setState(prev => ({ ...prev, status: 'failed', error: err.message }));
-        }
-    };
-
-    const handleCancel = async () => {
-        if (!state.id || isCancelling) return;
-        setIsCancelling(true);
-        try {
-            await mvApi.cancelTask(state.id);
-            if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
-            setState(prev => ({ ...prev, status: 'cancelled', progress: 0 }));
-            setTimeout(() => {
-                setState(prev => ({ ...prev, status: 'idle', id: null, progress: 0, result: null }));
-                setIsCancelling(false);
-            }, 1000);
+            const { task_id: taskId } = await request();
+            if (thisRun !== run.current) {              // 送っている間に中止された
+                await mvApi.cancelTask(taskId).catch(() => undefined);
+                return;
+            }
+            follow(taskId, name);
         } catch (e) {
-            if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
-            setState(prev => ({ ...prev, status: 'idle', id: null, progress: 0, result: null }));
-            setIsCancelling(false);
+            if (thisRun !== run.current) return;
+            setState(prev => ({ ...prev, status: 'failed', error: reason(e, '音源を取り込めませんでした') }));
         }
+    };
+
+    const handleFileSelect = (file: File) => start('uploading', file.name, () => mvApi.separate(file));
+
+    const handleUrlImport = (url: string) => {
+        const address = url.trim();
+        if (!address) return;
+        const name = address.split(/[?#]/)[0].split('/').filter(Boolean).pop() || address;
+        void start('downloading', name, () => mvApi.separateUrl(address));
+    };
+
+    const handleCancel = () => {
+        const taskId = state.id;
+        reset();
+        if (taskId) mvApi.cancelTask(taskId).catch(e => console.error('Cancel failed:', e));
+    };
+
+    const setActiveTrack = (track: TrackType) => {
+        if (track === activeTrack) return;
+        setTrack(track);
+        clearFindings();
     };
 
     const analyzeCurrentTrack = async () => {
-        if (!state.result) return;
-        const trackUrl = activeTrack === 'original'
-            ? state.result.original_path
-            : activeTrack === 'vocals'
-                ? state.result.vocals_url
-                : state.result.instrumental_url;
-
-        if (!trackUrl) return;
+        const path = state.result && trackPath(state.result, activeTrack);
+        if (!path) return;
+        const asked = ++listening.current;
         setIsAnalyzing(true);
+        setAnalysisError(null);
         try {
-            const data = await mvApi.analyzeAudio(trackUrl);
+            const data = await mvApi.analyzeAudio(path);
+            if (asked !== listening.current) return;
+            if (data.success === false) throw new Error(data.error);
             setAudioAnalysis(data);
         } catch (e) {
-            setAudioAnalysis(null);
+            if (asked === listening.current) setAnalysisError(reason(e, '解析できませんでした'));
         } finally {
-            setIsAnalyzing(false);
+            if (asked === listening.current) setIsAnalyzing(false);
         }
     };
 
     const handleClapSearch = async (query: string) => {
-        if (!state.result || !query.trim()) return;
-        const trackUrl = activeTrack === 'original'
-            ? state.result.original_path
-            : activeTrack === 'vocals'
-                ? state.result.vocals_url
-                : state.result.instrumental_url;
-
-        if (!trackUrl) return;
+        const path = state.result && trackPath(state.result, activeTrack);
+        if (!path || !query.trim() || isSearching) return;
+        const asked = listening.current;
         setIsSearching(true);
         setClapResults([]);
+        setClapError(null);
         try {
-            const data = await mvApi.clapSearch(trackUrl, query);
-            if (data.success && data.results) {
-                setClapResults(data.results);
-            }
+            const data = await mvApi.clapSearch(path, query);
+            if (asked !== listening.current) return;
+            if (!data.success) throw new Error(data.error);
+            setClapResults(data.results ?? []);
+            if (!data.results?.length) setClapError('当てはまる箇所が見つかりませんでした。');
         } catch (e) {
-            console.error(e);
+            if (asked === listening.current) setClapError(reason(e, '検索できませんでした'));
         } finally {
-            setIsSearching(false);
+            if (asked === listening.current) setIsSearching(false);
         }
     };
 
-    const presetsLoadedRef = useRef(false);
+    const presetsLoaded = useRef(false);
     const loadClapPresets = useCallback(async () => {
-        if (presetsLoadedRef.current) return;
+        if (presetsLoaded.current) return;
+        presetsLoaded.current = true;
         try {
-            presetsLoadedRef.current = true;
             const data = await mvApi.getClapPresets();
             setClapPresets(data.presets || []);
+            setClapAvailable(data.available);
         } catch (e) {
-            presetsLoadedRef.current = false;
+            presetsLoaded.current = false;
             console.error(e);
         }
     }, []);
 
-
     const handleConvertAndMerge = async () => {
-        if (!state.result?.instrumental_url || !state.result?.vocals_url || !voiceChange.newVocalsFile) return;
-        setVoiceChange(prev => ({ ...prev, status: 'converting', progress: 0, error: null }));
+        const result = state.result;
+        if (!result?.instrumental_url || !result.vocals_url || !voiceChange.newVocalsFile || voiceChange.status === 'converting') return;
+        const thisRun = run.current;
+        setVoiceChange(prev => ({ ...prev, status: 'converting', progress: 0, mergedUrl: null, error: null }));
         try {
-            const data = await mvApi.voiceConvert({
-                instrumental_url: state.result.instrumental_wav_url || state.result.instrumental_url,
-                vocals_url: state.result.vocals_wav_url || state.result.vocals_url,
-                original_url: (state.result as any)?.original_path,
+            const { task_id: taskId } = await mvApi.voiceConvert({
+                instrumental_url: result.instrumental_wav_url || result.instrumental_url,
+                vocals_url: result.vocals_wav_url || result.vocals_url,
+                original_url: result.original_path,
                 reference_audio: voiceChange.newVocalsFile,
                 diffusion_steps: voiceChange.diffusionSteps,
                 pitch_shift: voiceChange.pitchShift,
                 f0_condition: voiceChange.f0Condition,
-                auto_f0_adjust: voiceChange.autoF0Adjust
+                auto_f0_adjust: voiceChange.autoF0Adjust,
             });
-
-            setVoiceChange(prev => ({ ...prev, taskId: data.task_id }));
-
-            if (vcPollRef.current) clearInterval(vcPollRef.current);
-            vcPollRef.current = setInterval(async () => {
-                try {
-                    const statusData = await mvApi.getTaskStatus(data.task_id);
-                    setVoiceChange(prev => ({ ...prev, progress: statusData.progress || 0 }));
-
-                    if (statusData.status === 'completed') {
-                        if (vcPollRef.current) clearInterval(vcPollRef.current);
-                        setVoiceChange(prev => ({
+            if (thisRun !== run.current) {              // 送っている間に別の曲へ移った
+                await mvApi.cancelTask(taskId).catch(() => undefined);
+                return;
+            }
+            setVoiceChange(prev => ({ ...prev, taskId }));
+            stopVoiceWatch.current?.();
+            stopVoiceWatch.current = watchTask(`/task/${taskId}`, task => {
+                setVoiceChange(prev => {
+                    if (task.status === 'completed') {
+                        return {
                             ...prev,
                             status: 'done',
                             progress: 100,
-                            mergedUrl: toApiUrl(statusData.result?.merged_url),
-                            processingTime: statusData.result?.processing_time
-                        }));
-                    } else if (statusData.status === 'failed') {
-                        if (vcPollRef.current) clearInterval(vcPollRef.current);
-                        setVoiceChange(prev => ({ ...prev, status: 'failed', error: statusData.error || 'Voice Conversion failed' }));
+                            mergedUrl: toApiUrl(task.result?.merged_url),
+                            processingTime: task.result?.processing_time,
+                        };
                     }
-                } catch (e) { console.error('VC poll error', e); }
-            }, 2000);
-
-        } catch (err: any) {
-            setVoiceChange(prev => ({ ...prev, status: 'failed', error: err.message }));
+                    if (isFinal(task.status)) {
+                        return {
+                            ...prev,
+                            status: 'failed',
+                            error: task.status === 'cancelled' ? '声の変換を中止しました。' : task.error || '声を変換できませんでした。',
+                        };
+                    }
+                    return { ...prev, progress: task.progress ?? prev.progress };
+                });
+            });
+        } catch (e) {
+            if (thisRun !== run.current) return;
+            setVoiceChange(prev => ({ ...prev, status: 'failed', error: reason(e, '声の変換を始められませんでした') }));
         }
     };
 
@@ -229,17 +251,20 @@ export const useMvProduction = () => {
         activeTrack,
         setActiveTrack,
         audioAnalysis,
+        analysisError,
         isAnalyzing,
         clapResults,
+        clapError,
         clapPresets,
+        clapAvailable,
         isSearching,
-        isCancelling,
         handleFileSelect,
         handleUrlImport,
         handleCancel,
+        reset,
         analyzeCurrentTrack,
         handleClapSearch,
         loadClapPresets,
-        handleConvertAndMerge
+        handleConvertAndMerge,
     };
 };

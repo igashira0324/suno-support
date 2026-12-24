@@ -1,6 +1,6 @@
-import React, { useState, useEffect } from 'react';
+import React from 'react';
 import { Music } from 'lucide-react';
-import { MediaType, GenerationMode } from '../../../types';
+import { MediaType, GenerationMode, SearchEngine } from '../../../types';
 import { ConceptInput } from './sub/ConceptInput';
 import { UrlInput } from './sub/UrlInput';
 import { MediaUpload } from './sub/MediaUpload';
@@ -19,8 +19,8 @@ interface InputSectionProps {
     mediaFile: File | null;
     generationMode: GenerationMode;
     onModeChange: (mode: GenerationMode) => void;
-    searchEngine: string;
-    onSearchEngineChange: (engine: string) => void;
+    searchEngine: SearchEngine;
+    onSearchEngineChange: (engine: SearchEngine) => void;
     modelName: string;
     onModelChange: (model: string) => void;
     enableVideoAnalysis: boolean;
@@ -28,13 +28,6 @@ interface InputSectionProps {
     lyricsLanguage: string;
     onLyricsLanguageChange: (language: string) => void;
 }
-
-const OEMBED_PATTERNS = [
-    /youtube\.com/, /youtu\.be/,
-    /open\.spotify\.com/,
-    /soundcloud\.com/,
-    /suno\.com/, /suno\.ai/
-];
 
 const InputSection: React.FC<InputSectionProps> = ({
     inputText,
@@ -57,28 +50,7 @@ const InputSection: React.FC<InputSectionProps> = ({
     lyricsLanguage,
     onLyricsLanguageChange,
 }) => {
-    const [searchEnabled, setSearchEnabled] = useState(searchEngine !== 'none');
-
-    // oEmbed対応URLが入力されたら自動的に検索エンジンをOFFにする
-    useEffect(() => {
-        if (youtubeUrl && youtubeUrl.length > 5) {
-            const isOembedSupported = OEMBED_PATTERNS.some(p => p.test(youtubeUrl));
-            if (isOembedSupported && searchEnabled) {
-                setSearchEnabled(false);
-                onSearchEngineChange('none');
-            }
-        }
-    }, [youtubeUrl, searchEnabled, onSearchEngineChange]);
-
-    const handleSearchToggle = (enabled: boolean) => {
-        setSearchEnabled(enabled);
-        if (!enabled) {
-            onSearchEngineChange('none');
-        } else {
-            onSearchEngineChange('google-grounding');
-        }
-    };
-
+    const searchEnabled = searchEngine !== 'none';
     const isSubmitDisabled = !inputText && !youtubeUrl && !mediaFile;
 
     return (
@@ -101,9 +73,7 @@ const InputSection: React.FC<InputSectionProps> = ({
                     modelName={modelName}
                     onModelChange={onModelChange}
                     searchEnabled={searchEnabled}
-                    onSearchToggle={handleSearchToggle}
-                    searchEngine={searchEngine}
-                    onSearchEngineChange={onSearchEngineChange}
+                    onSearchToggle={enabled => onSearchEngineChange(enabled ? 'google-grounding' : 'none')}
                     enableVideoAnalysis={enableVideoAnalysis}
                     onVideoAnalysisToggle={onVideoAnalysisToggle}
                     lyricsLanguage={lyricsLanguage}

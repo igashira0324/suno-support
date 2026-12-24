@@ -17,9 +17,9 @@ export const StylePromptBlock: React.FC<StylePromptBlockProps> = ({
     return (
         <div className="mb-8">
             <div className="flex items-center justify-between mb-2">
-                <label className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Style Prompts</label>
+                <label className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Style Prompts</label>
                 <div className="flex items-center gap-2">
-                    <span className={`text-[10px] ${style.length > limit ? 'text-red-400 font-bold' : 'text-slate-500'}`}>
+                    <span className={`text-[10px] ${style.length > limit ? 'text-red-400 font-bold' : 'text-slate-400'}`}>
                         {style.length}/{limit}
                     </span>
                     <CopyButton text={style} label="Styleコピー" />

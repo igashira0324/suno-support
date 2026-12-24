@@ -1,19 +1,18 @@
 import React from 'react';
 import { Mic2, MicOff, Settings2, Download, CheckCircle2, Loader2, AlertCircle, FileAudio } from 'lucide-react';
 import { VoiceChangeState } from '../types';
+import DownloadButton from '../../../components/DownloadButton';
 
 interface VoiceChangeSectionProps {
     voiceChange: VoiceChangeState;
     onVoiceChangeStateUpdate: (update: Partial<VoiceChangeState>) => void;
     onConvert: () => void;
-    onDownloadMerged: (e: React.MouseEvent<HTMLAnchorElement>, url: string, filename: string) => void;
 }
 
 export const VoiceChangeSection: React.FC<VoiceChangeSectionProps> = ({
     voiceChange,
     onVoiceChangeStateUpdate,
-    onConvert,
-    onDownloadMerged
+    onConvert
 }) => {
     return (
         <div className="bg-slate-900/50 border border-white/5 rounded-3xl p-8 space-y-8 backdrop-blur-xl">
@@ -23,8 +22,8 @@ export const VoiceChangeSection: React.FC<VoiceChangeSectionProps> = ({
                         <Mic2 className="w-6 h-6 text-indigo-400" />
                     </div>
                     <div>
-                        <h3 className="text-xl font-bold text-white">RVC Voice Conversion</h3>
-                        <p className="text-slate-500 text-sm">Replace original vocals with an AI model & auto-merge with instrumental.</p>
+                        <h3 className="text-xl font-bold text-white">Voice Conversion (Seed-VC)</h3>
+                        <p className="text-slate-400 text-sm">Replace original vocals with an AI model & auto-merge with instrumental.</p>
                     </div>
                 </div>
                 {voiceChange.status === 'done' && (
@@ -38,9 +37,9 @@ export const VoiceChangeSection: React.FC<VoiceChangeSectionProps> = ({
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
                 {/* Reference Voice Upload */}
                 <div className="space-y-4">
-                    <label className="text-[10px] font-black uppercase tracking-widest text-slate-500 flex items-center gap-2">
+                    <label className="text-[10px] font-black uppercase tracking-widest text-slate-400 flex items-center gap-2">
                         <MicOff className="w-3.5 h-3.5 text-indigo-400" />
-                        Reference Audio (Your Voice Model)
+                        Reference Audio (the voice to sing with)
                     </label>
                     <div className="relative group">
                         <input
@@ -71,7 +70,7 @@ export const VoiceChangeSection: React.FC<VoiceChangeSectionProps> = ({
                             ) : (
                                 <>
                                     <div className="w-12 h-12 bg-slate-900 rounded-full flex items-center justify-center mb-4 group-hover:scale-110 transition-transform">
-                                        <UploadIcon className="w-5 h-5 text-slate-500" />
+                                        <UploadIcon className="w-5 h-5 text-slate-400" />
                                     </div>
                                     <span className="text-sm font-bold text-slate-400">Choose Reference Audio</span>
                                 </>
@@ -84,7 +83,7 @@ export const VoiceChangeSection: React.FC<VoiceChangeSectionProps> = ({
                 <div className="space-y-6">
                     <div className="flex items-center gap-2">
                         <Settings2 className="w-3.5 h-3.5 text-indigo-400" />
-                        <span className="text-[10px] font-black uppercase tracking-widest text-slate-500">Tuning Parameters</span>
+                        <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">Tuning Parameters</span>
                     </div>
 
                     <div className="grid grid-cols-2 gap-4">
@@ -162,14 +161,15 @@ export const VoiceChangeSection: React.FC<VoiceChangeSectionProps> = ({
                             <span className="text-[10px] font-black text-emerald-400 uppercase tracking-widest mb-1">Time Elapsed</span>
                             <span className="text-lg font-bold text-white font-mono">{voiceChange.processingTime?.toFixed(1)}s</span>
                         </div>
-                        <a
-                            href={voiceChange.mergedUrl}
-                            onClick={(e) => onDownloadMerged(e, voiceChange.mergedUrl!, 'converted_merged.mp3')}
+                        <audio controls src={voiceChange.mergedUrl} className="w-full max-w-md" />
+                        <DownloadButton
+                            url={voiceChange.mergedUrl}
+                            filename="converted_merged.mp3"
                             className="group flex items-center gap-3 px-10 py-5 bg-white text-slate-950 hover:bg-indigo-50 rounded-3xl font-black text-sm transition-all shadow-2xl shadow-indigo-500/20"
                         >
                             <Download className="w-5 h-5 group-hover:scale-110 transition-transform" />
                             DOWNLOAD MASTER MIX
-                        </a>
+                        </DownloadButton>
                         <button
                             onClick={onConvert}
                             className="px-8 py-5 bg-slate-900 text-slate-400 border border-slate-800 rounded-3xl font-bold text-sm hover:text-white hover:border-slate-700 transition-all"

@@ -38,8 +38,6 @@ export interface SongStudioState {
     instrumentalFile: File | null;
     /** ブラウザ試聴用の blob URL */
     instrumentalUrl: string;
-    /** /acestep/upload-source の戻り (サーバ側パス) */
-    instrumentalPath: string | null;
     /** /acestep/analyze-profile の戻り (= ロック値) */
     profile: MusicProfile | null;
     isAnalyzing: boolean;
@@ -47,7 +45,6 @@ export interface SongStudioState {
     // ── 入力: 参照声 (Seed-VC 声質変換) ────────────────────────────
     referenceFile: File | null;
     referenceUrl: string;
-    referencePath: string | null;
     useVoiceConversion: boolean;
     vcDiffusionSteps: number;
     vcPitchShift: number;
@@ -63,10 +60,10 @@ export interface SongStudioState {
     /** 作るテイク数 (1-8)。サーバーが採点して最良のテイクをミックスする */
     takes: number;
     /** 重ねる歌声の相対音量 */
-    vocalGain: number;
+    vocalLevelDb: number;
     /** matchering によるマスタリング (既定 off: 参照がボーカル無しのため) */
     master: boolean;
-    /** 生成ステップ数 (サーバ側で base 用に最低 32 へ引き上げられる) */
+    /** 生成ステップ数 (16 未満は、サーバ側で base 用の 32 に引き上げられる) */
     inferenceSteps: number;
 
     // ── 実行状態 ──────────────────────────────────────────────────

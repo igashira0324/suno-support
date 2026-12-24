@@ -2,191 +2,194 @@ import { useState, useRef, useEffect, useCallback } from 'react';
 import WaveSurfer from 'wavesurfer.js';
 import RegionsPlugin from 'wavesurfer.js/dist/plugins/regions.esm.js';
 import TimelinePlugin from 'wavesurfer.js/dist/plugins/timeline.esm.js';
-import { TrackType } from '../types';
+import { SeparationResult, TrackType } from '../types';
 import { toApiUrl } from '../../../api/client';
+import { trackPath } from './useMvProduction';
+import { clock } from '../../../clock';
 
+export interface TimeRange {
+    start: number;
+    end: number;
+}
+
+const COLORS: Record<TrackType, { wave: string; progress: string }> = {
+    original: { wave: '#059669', progress: '#10b981' },
+    vocals: { wave: '#4338ca', progress: '#6366f1' },
+    instrumental: { wave: '#6d28d9', progress: '#8b5cf6' },
+};
+
+const REGION_COLOR = 'rgba(255, 255, 255, 0.2)';
+const MIN_RANGE = 0.05;                     // 秒。これより短い範囲は選ばせない
+export const MAX_ZOOM = 200;                // 1 秒あたりのピクセル数。0 は曲全体を幅に収める
+
+/**
+ * 波形の表示と再生。作り直すのは曲・トラックが変わったときと、再読み込みを押したときだけ。
+ * 音量やループは作り直さずに反映する (作り直すと再生が途切れ、音源をまた読み込む)。
+ */
 export const useWaveform = (
-    result: any, 
-    activeTrack: TrackType, 
+    result: SeparationResult | null,
+    activeTrack: TrackType,
     volume: number,
-    selectedRegion: { start: number, end: number } | null,
-    setSelectedRegion: (region: { start: number, end: number } | null) => void,
-    isLooping: boolean
+    isLooping: boolean,
 ) => {
     const [isPlaying, setIsPlaying] = useState(false);
     const [duration, setDuration] = useState(0);
     const [currentTime, setCurrentTime] = useState(0);
-    const [zoom, setZoom] = useState(1);
+    const [zoom, setZoom] = useState(0);
+    const [selectedRegion, setSelectedRegion] = useState<TimeRange | null>(null);
     const [wavesurferError, setWavesurferError] = useState<string | null>(null);
+    const [reloads, setReloads] = useState(0);
 
     const waveformRef = useRef<HTMLDivElement>(null);
-    const timelineRef = useRef<HTMLDivElement>(null);
-    const wavesurferRef = useRef<WaveSurfer | null>(null);
-    const regionsPluginRef = useRef<RegionsPlugin | null>(null);
-    const wasPlayingRef = useRef(false);
-    const isLoopingRef = useRef(isLooping);
+    const wavesurfer = useRef<WaveSurfer | null>(null);
+    const regions = useRef<RegionsPlugin | null>(null);
+    const latest = useRef({ volume, isLooping, region: null as TimeRange | null });
+    const resume = useRef({ time: 0, playing: false });
+    const shown = useRef<SeparationResult | null>(null);
 
-    useEffect(() => { isLoopingRef.current = isLooping; }, [isLooping]);
+    latest.current = { volume, isLooping, region: selectedRegion };
 
-    const getTrackUrl = useCallback((type: TrackType) => {
-        if (!result) return '';
-        switch (type) {
-            case 'vocals': return toApiUrl(result.vocals_url);
-            case 'instrumental': return toApiUrl(result.instrumental_url);
-            case 'original':
-            default:
-                return toApiUrl(result.original_path);
+    useEffect(() => {
+        const container = waveformRef.current;
+        if (!result || !container) return;
+
+        if (shown.current !== result) {                         // 別の曲: 前の曲の位置と範囲を持ち込まない
+            shown.current = result;
+            resume.current = { time: 0, playing: false };
+            latest.current.region = null;
+            setSelectedRegion(null);
+            setCurrentTime(0);
+            setDuration(0);
         }
-    }, [result]);
-
-    const getTrackColor = (type: TrackType, isProgress: boolean) => {
-        switch (type) {
-            case 'vocals': return isProgress ? '#6366f1' : '#4338ca';
-            case 'instrumental': return isProgress ? '#8b5cf6' : '#6d28d9';
-            case 'original': return isProgress ? '#10b981' : '#059669';
-            default: return isProgress ? '#cbd5e1' : '#475569';
-        }
-    };
-
-    const initWaveSurfer = useCallback(() => {
-        if (!waveformRef.current || !timelineRef.current || !result) return;
-
         setWavesurferError(null);
 
-        if (wavesurferRef.current) {
-            try {
-                wavesurferRef.current.destroy();
-            } catch (e) { console.warn(e); }
-            wavesurferRef.current = null;
-        }
-
-        const regions = RegionsPlugin.create();
-        regionsPluginRef.current = regions;
-
-        const timeline = TimelinePlugin.create({
-            container: timelineRef.current,
-            height: 20,
-            timeInterval: 1,
-            primaryLabelInterval: 60,
-            secondaryLabelInterval: 10,
-            style: { color: '#94a3b8', fontSize: '10px' },
-            formatTimeCallback: (seconds: number) => {
-                const min = Math.floor(seconds / 60);
-                const sec = Math.floor(seconds % 60);
-                return `${min}:${sec.toString().padStart(2, '0')}`;
-            }
-        });
-
-        const url = getTrackUrl(activeTrack);
-        if (!url) {
-            setWavesurferError(`No URL for track: ${activeTrack}`);
+        const path = trackPath(result, activeTrack);
+        if (!path) {
+            setWavesurferError('このトラックの音源がありません。');
             return;
         }
 
-        try {
-            const ws = WaveSurfer.create({
-                container: waveformRef.current,
-                waveColor: getTrackColor(activeTrack, false),
-                progressColor: getTrackColor(activeTrack, true),
+        let ws: WaveSurfer | null = null;
+        let ready = false;
+        // 開発時は画面が 2 度続けて組み立てられる。少し待ってから作り、同じ音源を 2 回読み込まない
+        const timer = window.setTimeout(() => {
+            const marks = RegionsPlugin.create();
+            const player = WaveSurfer.create({
+                container,
+                waveColor: COLORS[activeTrack].wave,
+                progressColor: COLORS[activeTrack].progress,
                 cursorColor: '#ffffff',
                 barWidth: 2,
                 barGap: 3,
                 height: 128,
-                url: url,
-                plugins: [regions, timeline],
+                url: toApiUrl(path),
+                plugins: [
+                    marks,
+                    TimelinePlugin.create({             // 置き場所を渡すと、拡大して横に動かしたとき目盛りが付いてこない
+                        height: 20,
+                        style: { color: '#94a3b8', fontSize: '10px' },
+                        formatTimeCallback: clock,
+                    }),
+                ],
                 normalize: true,
-                minPxPerSec: 0,
                 interact: true,
             });
+            ws = player;
+            wavesurfer.current = player;
+            regions.current = marks;
 
-            ws.on('ready', () => {
-                const d = ws.getDuration();
-                setDuration(d);
-                ws.setVolume(volume);
-                if (d > 300) { ws.zoom(50); setZoom(50); } else { ws.zoom(0); setZoom(0); }
-                if (currentTime > 0) ws.setTime(currentTime);
-
-                if (selectedRegion) {
-                    regions.addRegion({
-                        start: selectedRegion.start,
-                        end: selectedRegion.end,
-                        color: 'rgba(255, 255, 255, 0.2)',
-                        drag: true,
-                        resize: true
-                    });
-                }
-
-                if (wasPlayingRef.current) {
-                    ws.play();
-                    setIsPlaying(true);
-                }
+            player.on('ready', () => {
+                if (ws !== player) return;                      // 読み込んでいる間に別のトラックへ移った
+                ready = true;
+                setDuration(player.getDuration());
+                player.setVolume(latest.current.volume);
+                setZoom(0);
+                if (resume.current.time > 0) player.setTime(Math.min(resume.current.time, player.getDuration()));
+                const range = latest.current.region;
+                const end = Math.min(range?.end ?? 0, player.getDuration());
+                if (range && end - range.start >= MIN_RANGE) marks.addRegion({ start: range.start, end, color: REGION_COLOR });
+                else setSelectedRegion(null);
+                if (resume.current.playing) player.play().catch(() => undefined);
             });
-
-            ws.on('error', (err) => {
-                setWavesurferError(`Waveform Error: ${err.message || err}`);
+            player.on('error', error => {
+                if (ws === player) setWavesurferError(`音源を読み込めませんでした: ${error?.message || error}`);
             });
+            player.on('timeupdate', setCurrentTime);
+            player.on('play', () => setIsPlaying(true));
+            player.on('pause', () => setIsPlaying(false));
+            player.on('finish', () => setIsPlaying(false));
 
-            ws.on('audioprocess', () => setCurrentTime(ws.getCurrentTime()));
-            ws.on('play', () => setIsPlaying(true));
-            ws.on('pause', () => setIsPlaying(false));
-            ws.on('finish', () => setIsPlaying(false));
-
-            regions.on('region-created', (region) => {
-                regions.getRegions().forEach(r => { if (r.id !== region.id) r.remove(); });
+            marks.on('region-created', region => {
+                marks.getRegions().forEach(other => { if (other.id !== region.id) other.remove(); });
                 setSelectedRegion({ start: region.start, end: region.end });
             });
+            marks.on('region-updated', region => setSelectedRegion({ start: region.start, end: region.end }));
+            marks.on('region-out', region => { if (latest.current.isLooping) region.play(); });
+            marks.enableDragSelection({ color: REGION_COLOR });
+        }, 50);
 
-            regions.on('region-updated', (region) => {
-                setSelectedRegion({ start: region.start, end: region.end });
-            });
-
-            regions.on('region-out', (region) => {
-                if (isLoopingRef.current) region.play();
-            });
-
-            regions.enableDragSelection({ color: 'rgba(255, 255, 255, 0.2)' });
-            wavesurferRef.current = ws;
-        } catch (e: any) {
-            setWavesurferError(`Init Error: ${e.message || e}`);
-        }
-    }, [result, activeTrack, volume, getTrackUrl, setSelectedRegion]);
-
-    useEffect(() => {
-        if (result && waveformRef.current && timelineRef.current) {
-            if (wavesurferRef.current) {
-                wasPlayingRef.current = wavesurferRef.current.isPlaying();
-                setCurrentTime(wavesurferRef.current.getCurrentTime());
-            }
-            const timer = setTimeout(() => initWaveSurfer(), 100);
-            return () => clearTimeout(timer);
-        }
-    }, [result, activeTrack, initWaveSurfer]);
-
-    useEffect(() => {
         return () => {
-            if (wavesurferRef.current) wavesurferRef.current.destroy();
+            window.clearTimeout(timer);
+            const player = ws;
+            ws = null;
+            wavesurfer.current = null;
+            regions.current = null;
+            if (!player) return;
+            if (ready) resume.current = { time: player.getCurrentTime(), playing: player.isPlaying() };
+            player.destroy();
+            setIsPlaying(false);
         };
+    }, [result, activeTrack, reloads]);
+
+    useEffect(() => {
+        wavesurfer.current?.setVolume(volume);
+    }, [volume]);
+
+    const handlePlayPause = () => { wavesurfer.current?.playPause().catch(() => undefined); };
+
+    const handleZoom = (delta: number) => {
+        if (!wavesurfer.current || !duration) return;
+        const next = Math.max(0, Math.min(MAX_ZOOM, zoom + delta * 20));
+        setZoom(next);
+        wavesurfer.current.zoom(next);
+    };
+
+    /** 選ぶ範囲を置き直す。 */
+    const selectRange = useCallback((start: number, end: number, color = REGION_COLOR) => {
+        if (!regions.current || !wavesurfer.current) return;
+        const last = wavesurfer.current.getDuration() || end;
+        const from = Math.max(0, Math.min(start, last));
+        const to = Math.max(from, Math.min(end, last));
+        if (to - from < MIN_RANGE) return;
+        regions.current.clearRegions();
+        regions.current.addRegion({ start: from, end: to, color });
     }, []);
 
-    const handlePlayPause = () => wavesurferRef.current?.playPause();
-    const handleZoom = (delta: number) => {
-        if (!wavesurferRef.current) return;
-        let newZoom = zoom === 0 ? 50 : Math.max(1, Math.min(200, zoom + delta * 10));
-        setZoom(newZoom);
-        wavesurferRef.current.zoom(newZoom);
+    const setStartHere = () => {
+        const now = wavesurfer.current?.getCurrentTime() ?? 0;
+        selectRange(now, selectedRegion && selectedRegion.end > now ? selectedRegion.end : now + 5);
     };
+
+    const setEndHere = () => {
+        const now = wavesurfer.current?.getCurrentTime() ?? 0;
+        selectRange(selectedRegion && selectedRegion.start < now ? selectedRegion.start : now - 5, now);
+    };
+
+    const reload = () => setReloads(n => n + 1);
 
     return {
         waveformRef,
-        timelineRef,
-        wavesurferRef,
-        regionsPluginRef,
         isPlaying,
         duration,
         currentTime,
         zoom,
+        selectedRegion,
         wavesurferError,
         handlePlayPause,
-        handleZoom
+        handleZoom,
+        selectRange,
+        setStartHere,
+        setEndHere,
+        reload,
     };
 };

@@ -1,71 +1,32 @@
-import { toApiUrl } from '../../../api/client';
-import { CLAPSearchResponse, AudioAnalysis } from '../types';
+import { ApiError, apiClient, errorText, toApiUrl } from '../../../api/client';
+import { CLAPPreset, CLAPSearchResponse, AudioAnalysis } from '../types';
 
 export const mvApi = {
-    separate: async (file: File) => {
+    separate: (file: File) => {
         const formData = new FormData();
         formData.append('file', file);
-        const response = await fetch(toApiUrl('/acestep/separate'), {
-            method: 'POST',
-            body: formData
-        });
-        if (!response.ok) throw new Error('Failed to upload file');
-        return response.json();
+        return apiClient.upload<{ task_id: string }>('/acestep/separate', formData);
     },
 
-    separateUrl: async (url: string) => {
-        // P0-2: Fix key name to file_url for backend compatibility
-        const response = await fetch(toApiUrl('/acestep/separate-url'), {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ file_url: url })
-        });
-        if (!response.ok) throw new Error('Failed to start URL import');
-        return response.json();
-    },
+    separateUrl: (url: string) =>
+        apiClient.post<{ task_id: string }>('/acestep/separate-url', { file_url: url }),
 
-    getTaskStatus: async (taskId: string) => {
-        const response = await fetch(toApiUrl(`/task/${taskId}?t=${Date.now()}`));
-        if (!response.ok) throw new Error('Task not found');
-        return response.json();
-    },
+    cancelTask: (taskId: string) => apiClient.post(`/task/${taskId}/cancel`, {}),
 
-    cancelTask: async (taskId: string) => {
-        return fetch(toApiUrl(`/task/${taskId}/cancel`), { method: 'POST' });
-    },
+    analyzeAudio: (filePath: string) =>
+        apiClient.post<AudioAnalysis>('/acestep/analyze', { file_path: filePath }),
 
-    analyzeAudio: async (filePath: string): Promise<AudioAnalysis> => {
-        const response = await fetch(toApiUrl('/acestep/analyze'), {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ file_path: filePath })
-        });
-        if (!response.ok) throw new Error('Analysis failed');
-        return response.json();
-    },
+    clapSearch: (filePath: string, query: string) =>
+        apiClient.post<CLAPSearchResponse>('/acestep/clap/search', {
+            file_path: filePath,
+            query,
+            window_sec: 5.0,
+            top_k: 5,
+        }),
 
-    clapSearch: async (filePath: string, query: string): Promise<CLAPSearchResponse> => {
-        const response = await fetch(toApiUrl('/acestep/clap/search'), {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                file_path: filePath,
-                query: query,
-                window_sec: 5.0,
-                top_k: 5
-            })
-        });
-        if (!response.ok) throw new Error('CLAP search failed');
-        return response.json();
-    },
+    getClapPresets: () => apiClient.get<{ presets: CLAPPreset[]; available: boolean }>('/acestep/clap/presets'),
 
-    getClapPresets: async () => {
-        const response = await fetch(toApiUrl('/acestep/clap/presets'));
-        if (!response.ok) throw new Error('Failed to load CLAP presets');
-        return response.json();
-    },
-
-    voiceConvert: async (params: {
+    voiceConvert: (params: {
         instrumental_url: string;
         vocals_url: string;
         original_url?: string;
@@ -76,36 +37,25 @@ export const mvApi = {
         auto_f0_adjust: boolean;
     }) => {
         const formData = new FormData();
-        formData.append('instrumental_url', params.instrumental_url);
-        formData.append('vocals_url', params.vocals_url);
-        if (params.original_url) {
-            formData.append('original_url', params.original_url);
+        for (const [name, value] of Object.entries(params)) {
+            if (value === undefined) continue;
+            formData.append(name, value instanceof File ? value : String(value));
         }
-        formData.append('reference_audio', params.reference_audio);
-        formData.append('diffusion_steps', params.diffusion_steps.toString());
-        formData.append('pitch_shift', params.pitch_shift.toString());
-        formData.append('f0_condition', params.f0_condition.toString());
-        formData.append('auto_f0_adjust', params.auto_f0_adjust.toString());
-
-        const response = await fetch(toApiUrl('/acestep/voice-convert'), {
-            method: 'POST',
-            body: formData
-        });
-        if (!response.ok) throw new Error('Conversion failed to start');
-        return response.json();
+        return apiClient.upload<{ task_id: string }>('/acestep/voice-convert', formData);
     },
 
-    trimAudio: async (filePath: string, start: number, end: number) => {
+    /** 選んだ範囲を MP3 で受け取る。返るのは JSON ではなく音声なので、共通の窓口は使わない。 */
+    trimAudio: async (filePath: string, start: number, end: number): Promise<Blob> => {
         const formData = new FormData();
         formData.append('file_path', filePath);
-        formData.append('start_time', start.toString());
-        formData.append('end_time', end.toString());
+        formData.append('start_time', String(start));
+        formData.append('end_time', String(end));
 
-        const response = await fetch(toApiUrl('/files/trim'), {
-            method: 'POST',
-            body: formData,
-        });
-        if (!response.ok) throw new Error('Download failed');
+        const response = await fetch(toApiUrl('/files/trim'), { method: 'POST', body: formData });
+        if (!response.ok) {
+            const body = await response.json().catch(() => null);
+            throw new ApiError(errorText(body, `切り出しに失敗しました (${response.status})`), response.status);
+        }
         return response.blob();
-    }
+    },
 };

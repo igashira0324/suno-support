@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlertCircle, Loader2, Music2, Check } from 'lucide-react';
+import DownloadButton from '../../../../../components/DownloadButton';
 
 interface MinimaxGeneratePanelProps {
     minimaxAudioUrl?: string;
@@ -48,7 +49,7 @@ export const MinimaxGeneratePanel: React.FC<MinimaxGeneratePanelProps> = ({
                             </>
                         )}
                     </button>
-                    <p className="text-[10px] text-slate-500 text-center uppercase tracking-widest font-bold">
+                    <p className="text-[10px] text-slate-400 text-center uppercase tracking-widest font-bold">
                         ※ 生成には通常 1〜3 分かかります。
                     </p>
                 </div>
@@ -56,13 +57,13 @@ export const MinimaxGeneratePanel: React.FC<MinimaxGeneratePanelProps> = ({
                 <div className="space-y-4">
                     <div className="flex items-center justify-between">
                         <span className="text-xs font-bold text-emerald-400 flex items-center gap-1.5"><Check className="w-4 h-4" />MiniMax Music 2.5 生成完了</span>
-                        <a
-                            href={minimaxAudioUrl}
-                            download={`${title}.mp3`}
+                        <DownloadButton
+                            url={minimaxAudioUrl}
+                            filename={`${title || 'minimax'}.mp3`}
                             className="text-xs text-indigo-400 hover:text-indigo-300 font-bold transition-all"
                         >
                             ファイルをダウンロード
-                        </a>
+                        </DownloadButton>
                     </div>
                     <audio controls src={minimaxAudioUrl} className="w-full h-10 filter invert hue-rotate-180 opacity-80" />
                 </div>

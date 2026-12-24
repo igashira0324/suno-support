@@ -49,7 +49,7 @@ export const SongStudioProcess: React.FC<SongStudioProcessProps> = ({
                 )}
 
                 {!isProcessing && canGenerate && (
-                    <p className="flex items-center justify-center gap-1.5 text-[11px] text-slate-500">
+                    <p className="flex items-center justify-center gap-1.5 text-[11px] text-slate-400">
                         <Clock className="w-3.5 h-3.5" />
                         想定所要時間: 約 {Math.max(1, Math.round(estimatedSeconds / 60))} 分（GPU 性能により変動）
                     </p>
@@ -60,7 +60,7 @@ export const SongStudioProcess: React.FC<SongStudioProcessProps> = ({
                         <div className="space-y-2">
                             <div className="flex justify-between text-sm font-medium">
                                 <span className="text-amber-300 animate-pulse">{stage || '処理中...'}</span>
-                                <span className="text-slate-400">{progress}%</span>
+                                <span className="text-slate-400">{Math.round(progress)}%</span>
                             </div>
                             <div className="h-2 w-full bg-slate-800 rounded-full overflow-hidden">
                                 <div

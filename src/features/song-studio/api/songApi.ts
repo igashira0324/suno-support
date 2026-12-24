@@ -21,10 +21,13 @@ export const songApi = {
     extractLyrics: (audioPath: string, language: string) =>
         aceStepApi.extractLyrics({ audio_path: audioPath, language }),
 
-    /** 元インストを完全保持したまま AI 歌声を生成してミックスする */
+    /** 歌詞の各セクションを、曲のどこで歌うか (始める前に確かめる) */
+    plan: (audioPath: string, lyrics: string) =>
+        aceStepApi.planOverlay({ instrumental_url: audioPath, lyrics, repeat_chorus: true }),
+
+    /** 元インストを完全保持したまま AI 歌声を生成してミックスする。進み具合は /task/{id} で追う */
     generateOverlay: (params: Parameters<typeof aceStepApi.generateVocalsOverlay>[0]) =>
         aceStepApi.generateVocalsOverlay(params),
 
-    /** /task/{id} をポーリングして進捗・結果を取得する */
-    getTask: (taskId: string) => aceStepApi.getTaskStatus(taskId),
+    cancel: (taskId: string) => aceStepApi.cancelTask(taskId),
 };

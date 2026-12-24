@@ -1,6 +1,7 @@
 import React from 'react';
 import { Activity, Gauge, KeyRound, Timer, Lock } from 'lucide-react';
 import { MusicProfile } from '../../types';
+import { clock } from '../../../../clock';
 
 interface SongStudioProfileProps {
     profile: MusicProfile | null;
@@ -9,20 +10,13 @@ interface SongStudioProfileProps {
     onAnalyze: () => void;
 }
 
-const fmtDuration = (seconds: number | null | undefined): string => {
-    if (!seconds) return '—';
-    const m = Math.floor(seconds / 60);
-    const s = Math.floor(seconds % 60);
-    return `${m}:${s.toString().padStart(2, '0')}`;
-};
-
 export const SongStudioProfile: React.FC<SongStudioProfileProps> = ({
     profile, isAnalyzing, canAnalyze, onAnalyze,
 }) => {
     const items = [
         { icon: <Gauge className="w-4 h-4" />, label: 'BPM', value: profile?.bpm ?? '—' },
         { icon: <KeyRound className="w-4 h-4" />, label: 'KEY', value: profile?.key_scale ?? '—' },
-        { icon: <Timer className="w-4 h-4" />, label: 'LENGTH', value: fmtDuration(profile?.duration) },
+        { icon: <Timer className="w-4 h-4" />, label: 'LENGTH', value: profile?.duration ? clock(profile.duration) : '—' },
     ];
 
     return (
@@ -50,7 +44,7 @@ export const SongStudioProfile: React.FC<SongStudioProfileProps> = ({
                     )}
                 </button>
             </div>
-            <p className="text-xs text-slate-500 mb-4">
+            <p className="text-xs text-slate-400 mb-4">
                 解析した BPM / キー / 尺は生成モデルへ渡され、歌声が元インストに追従するようロックされます。
             </p>
             <div className="grid grid-cols-3 gap-3">

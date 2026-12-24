@@ -1,5 +1,5 @@
 import React from 'react';
-import { AlertCircle, History, Sparkles, Music2 } from 'lucide-react';
+import { AlertCircle, History, Info, Sparkles } from 'lucide-react';
 import { useAceStep } from '../features/acestep/hooks/useAceStep';
 import { ImageSection } from '../features/acestep/components/ImageSection';
 import { LyricsSection } from '../features/acestep/components/LyricsSection';
@@ -8,25 +8,30 @@ import { ResultCard } from '../features/acestep/components/ResultCard';
 import { OverlayTakesPanel } from '../features/acestep/components/OverlayTakesPanel';
 import { VoiceChangeDialog } from '../features/acestep/components/VoiceChangeDialog';
 import { SourceAudioSection } from '../features/acestep/components/SourceAudioSection';
+import { HistoryPanel } from '../features/acestep/components/HistoryPanel';
+import { NEEDS_SOURCE } from '../features/acestep/models';
 
 const AceStepTab: React.FC = () => {
     const {
         state,
         setState,
-        visualProgress,
         voiceChange,
         setVoiceChange,
+        planOverlay,
         handleGenerate,
+        handleCancel,
         handleSelectOverlayTake,
+        handleOpenRun,
         handleStartVoiceChange,
         handleConvertAndMerge,
         handleExtractLyrics,
+        handleStructureLyrics,
         handleAnalyzeProfile,
         handleDownloadFile,
-        handleAnalyzeImage,
-        isDownloading
+        handleAnalyzeImage
     } = useAceStep();
 
+    const [showHistory, setShowHistory] = React.useState(false);
     const resultsRef = React.useRef<HTMLDivElement>(null);
 
     // Auto-scroll to results when new files are added
@@ -34,7 +39,7 @@ const AceStepTab: React.FC = () => {
         if (state.output_files.length > 0 && !state.isGenerating) {
             resultsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
         }
-    }, [state.output_files.length, state.isGenerating]);
+    }, [state.output_files, state.isGenerating]);
 
     return (
         <div className="relative min-h-screen bg-slate-950 text-slate-200 overflow-x-hidden">
@@ -55,22 +60,36 @@ const AceStepTab: React.FC = () => {
                                 <span className="text-[10px] font-black uppercase tracking-[0.2em] text-indigo-400">ACE-Step v1.5 Engine</span>
                             </div>
                         </div>
-                        <h1 className="text-4xl md:text-5xl font-black tracking-tight bg-clip-text text-transparent bg-gradient-to-r from-white via-white to-slate-500">
+                        <h1 className="text-4xl md:text-5xl leading-tight md:leading-tight font-black tracking-tight bg-clip-text text-transparent bg-gradient-to-r from-white via-white to-slate-500">
                             Music Architect
                         </h1>
                     </div>
                     <div className="flex gap-3">
-                        <button className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-slate-900 border border-white/5 text-xs font-bold uppercase tracking-widest hover:bg-slate-800 transition-all">
+                        <button
+                            onClick={() => setShowHistory(shown => !shown)}
+                            aria-expanded={showHistory}
+                            className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-slate-900 border border-white/5 text-xs font-bold uppercase tracking-widest hover:bg-slate-800 transition-all"
+                        >
                             <History className="w-4 h-4" /> History
                         </button>
                     </div>
                 </header>
 
+                {showHistory && (
+                    <HistoryPanel disabled={state.isGenerating} onOpen={handleOpenRun} onClose={() => setShowHistory(false)} />
+                )}
+
                 {/* Error Display */}
                 {state.error && (
-                    <div className="bg-red-500/10 border border-red-500/20 rounded-2xl p-4 flex items-center gap-3 text-red-400 animate-in slide-in-from-top-2">
+                    <div role="alert" className="bg-red-500/10 border border-red-500/20 rounded-2xl p-4 flex items-center gap-3 text-red-400 animate-in slide-in-from-top-2">
                         <AlertCircle className="w-5 h-5 flex-shrink-0" />
-                        <p className="text-xs font-bold uppercase tracking-wider">{state.error}</p>
+                        <p className="text-xs font-bold break-words min-w-0">{state.error}</p>
+                    </div>
+                )}
+                {state.notice && (
+                    <div className="bg-amber-500/10 border border-amber-500/20 rounded-2xl p-4 flex items-center gap-3 text-amber-300">
+                        <Info className="w-5 h-5 flex-shrink-0" />
+                        <p className="text-xs font-bold break-words min-w-0">{state.notice}</p>
                     </div>
                 )}
 
@@ -92,7 +111,7 @@ const AceStepTab: React.FC = () => {
                                             <h2 className="text-lg font-black text-white uppercase tracking-widest">
                                                 Generated Tracks
                                             </h2>
-                                            <p className="text-[10px] text-slate-500 font-bold uppercase tracking-wider">
+                                            <p className="text-[10px] text-slate-400 font-bold uppercase tracking-wider">
                                                 {state.output_files.length} audio file{state.output_files.length > 1 ? 's' : ''} available
                                             </p>
                                         </div>
@@ -123,7 +142,7 @@ const AceStepTab: React.FC = () => {
                         )}
 
                         {/* Source Audio Input (for Cover, Repaint, Lego, Vocal Overlay, Complete) */}
-                        {['cover', 'repaint', 'lego', 'vocal_overlay', 'complete'].includes(state.task_type) && (
+                        {NEEDS_SOURCE.includes(state.task_type) && (
                             <SourceAudioSection
                                 state={state}
                                 setState={setState}
@@ -133,7 +152,7 @@ const AceStepTab: React.FC = () => {
                         )}
 
                         {/* Editor */}
-                        <LyricsSection state={state} setState={setState} />
+                        <LyricsSection state={state} setState={setState} onStructure={handleStructureLyrics} />
                     </main>
 
                     {/* Right Column */}
@@ -141,10 +160,9 @@ const AceStepTab: React.FC = () => {
                         <SettingsSection
                             state={state}
                             setState={setState}
+                            onPlan={planOverlay}
                             onGenerate={handleGenerate}
-                            visualProgress={visualProgress}
-                            isAceStepReady={state.isAceStepReady}
-                            healthError={state.healthError}
+                            onCancel={handleCancel}
                         />
 
                         <ImageSection
@@ -164,6 +182,7 @@ const AceStepTab: React.FC = () => {
                     setVoiceChange={setVoiceChange}
                     onClose={() => setVoiceChange(prev => ({ ...prev, activeIndex: null }))}
                     onConvert={handleConvertAndMerge}
+                    onRetry={() => handleStartVoiceChange(voiceChange.source ?? '', voiceChange.activeIndex ?? 0, voiceChange.songTitle)}
                     onDownload={handleDownloadFile}
                 />
             )}

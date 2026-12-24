@@ -13,7 +13,7 @@ export const SongStudioHeader: React.FC = () => {
             <div className="inline-flex items-center justify-center p-3 bg-amber-500/10 rounded-2xl mb-4 ring-1 ring-amber-500/30">
                 <Mic className="w-8 h-8 text-amber-400" />
             </div>
-            <h1 className="text-5xl font-extrabold bg-gradient-to-br from-white via-amber-100 to-amber-400 bg-clip-text text-transparent tracking-tight">
+            <h1 className="text-5xl leading-tight font-extrabold bg-gradient-to-br from-white via-amber-100 to-amber-400 bg-clip-text text-transparent tracking-tight">
                 Song Studio
             </h1>
             <p className="text-lg text-slate-400 max-w-2xl mx-auto leading-relaxed">

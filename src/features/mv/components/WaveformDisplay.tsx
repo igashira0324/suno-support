@@ -1,12 +1,13 @@
 import React from 'react';
-import { Play, Pause, ZoomIn, ZoomOut, Volume2, Repeat, Scissors, Download, AlertCircle } from 'lucide-react';
+import { Play, Pause, ZoomIn, ZoomOut, Volume2, Repeat, Download, AlertCircle } from 'lucide-react';
 import { TrackType } from '../types';
+import { MAX_ZOOM } from '../hooks/useWaveform';
 
 interface WaveformDisplayProps {
     waveformRef: React.RefObject<HTMLDivElement | null>;
-    timelineRef: React.RefObject<HTMLDivElement | null>;
     isPlaying: boolean;
     onPlayPause: () => void;
+    zoom: number;
     onZoom: (delta: number) => void;
     volume: number;
     onVolumeChange: (val: number) => void;
@@ -14,6 +15,7 @@ interface WaveformDisplayProps {
     onToggleLoop: () => void;
     activeTrack: TrackType;
     onTrackChange: (track: TrackType) => void;
+    onReload: () => void;
     currentTime: number;
     duration: number;
     wavesurferError: string | null;
@@ -22,13 +24,14 @@ interface WaveformDisplayProps {
     onSetEndToCurrent: () => void;
     onDownloadSegment: () => void;
     isDownloading: boolean;
+    downloadError: string | null;
 }
 
 export const WaveformDisplay: React.FC<WaveformDisplayProps> = ({
     waveformRef,
-    timelineRef,
     isPlaying,
     onPlayPause,
+    zoom,
     onZoom,
     volume,
     onVolumeChange,
@@ -36,6 +39,7 @@ export const WaveformDisplay: React.FC<WaveformDisplayProps> = ({
     onToggleLoop,
     activeTrack,
     onTrackChange,
+    onReload,
     currentTime,
     duration,
     wavesurferError,
@@ -43,7 +47,8 @@ export const WaveformDisplay: React.FC<WaveformDisplayProps> = ({
     onSetStartToCurrent,
     onSetEndToCurrent,
     onDownloadSegment,
-    isDownloading
+    isDownloading,
+    downloadError
 }) => {
     const formatTime = (seconds: number) => {
         const mins = Math.floor(seconds / 60);
@@ -63,7 +68,7 @@ export const WaveformDisplay: React.FC<WaveformDisplayProps> = ({
                         className={`px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition-all ${
                             activeTrack === t 
                                 ? 'bg-indigo-500 text-white shadow-lg' 
-                                : 'text-slate-500 hover:text-slate-300'
+                                : 'text-slate-400 hover:text-slate-300'
                         }`}
                     >
                         {t}
@@ -79,7 +84,7 @@ export const WaveformDisplay: React.FC<WaveformDisplayProps> = ({
                             <AlertCircle className="w-12 h-12 text-rose-500 mx-auto" />
                             <p className="text-rose-400 text-sm font-medium">{wavesurferError}</p>
                             <button 
-                                onClick={() => onTrackChange(activeTrack)}
+                                onClick={onReload}
                                 className="px-6 py-2 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-bold transition-all"
                             >
                                 Reload Track
@@ -89,7 +94,6 @@ export const WaveformDisplay: React.FC<WaveformDisplayProps> = ({
                 )}
                 
                 <div ref={waveformRef} className="w-full" />
-                <div ref={timelineRef} className="w-full opacity-50" />
 
                 {/* Info Bar */}
                 <div className="flex items-center justify-between px-6 py-3 bg-slate-900/50 border-t border-slate-800">
@@ -132,15 +136,15 @@ export const WaveformDisplay: React.FC<WaveformDisplayProps> = ({
 
                 <div className="flex items-center gap-6">
                     <div className="flex items-center gap-2 bg-slate-900 px-4 py-3 rounded-2xl border border-slate-800">
-                        <ZoomOut className="w-4 h-4 text-slate-500 cursor-pointer hover:text-white" onClick={() => onZoom(-1)} />
+                        <ZoomOut className="w-4 h-4 text-slate-400 cursor-pointer hover:text-white" onClick={() => onZoom(-1)} />
                         <div className="w-32 h-1.5 bg-slate-800 rounded-full overflow-hidden">
-                            <div className="h-full bg-indigo-500" style={{ width: '50%' }}></div>
+                            <div className="h-full bg-indigo-500" style={{ width: `${(zoom / MAX_ZOOM) * 100}%` }}></div>
                         </div>
-                        <ZoomIn className="w-4 h-4 text-slate-500 cursor-pointer hover:text-white" onClick={() => onZoom(1)} />
+                        <ZoomIn className="w-4 h-4 text-slate-400 cursor-pointer hover:text-white" onClick={() => onZoom(1)} />
                     </div>
 
                     <div className="flex items-center gap-3 bg-slate-900 px-4 py-3 rounded-2xl border border-slate-800">
-                        <Volume2 className="w-4 h-4 text-slate-500" />
+                        <Volume2 className="w-4 h-4 text-slate-400" />
                         <input
                             type="range"
                             min="0"
@@ -176,6 +180,7 @@ export const WaveformDisplay: React.FC<WaveformDisplayProps> = ({
                     </button>
                 </div>
             </div>
+            {downloadError && <p className="text-xs text-rose-400">{downloadError}</p>}
         </div>
     );
 };

@@ -10,8 +10,9 @@ export interface SeparationResult {
 
 export interface TaskState {
     id: string | null;
-    status: 'idle' | 'uploading' | 'downloading' | 'queued' | 'processing' | 'completed' | 'failed' | 'cancelled';
+    status: 'idle' | 'uploading' | 'downloading' | 'processing' | 'completed' | 'failed';
     progress: number;
+    stage?: string;
     error: string | null;
     result: SeparationResult | null;
     originalName?: string;
@@ -22,7 +23,6 @@ export interface VoiceChangeState {
     taskId: string | null;
     progress: number;
     newVocalsFile: File | null;
-    originalUrl?: string | null;
     mergedUrl: string | null;
     error: string | null;
     processingTime?: number;
@@ -36,24 +36,21 @@ export interface VoiceChangeState {
 export type TrackType = 'original' | 'vocals' | 'instrumental';
 
 // Audio Analysis Types
-export interface IntensityPoint {
-    time: number;
-    value: number;
-}
-
 export interface AudioSegment {
     start: number;
     end: number;
-    intensity: number;
+    intensity: number;      // 0-1, 1 = as loud as the loudest section
     label: string;
+    part: string;           // sections with the same letter share their chord progression
 }
 
 export interface AudioAnalysis {
     success: boolean;
     duration?: number;
+    analyzed?: number;      // seconds that were looked at (long recordings: only the beginning)
     bpm?: number;
     key?: string;
-    intensity_curve?: IntensityPoint[];
+    key_changes?: { time: number; key: string }[];
     segments?: AudioSegment[];
     error?: string;
 }

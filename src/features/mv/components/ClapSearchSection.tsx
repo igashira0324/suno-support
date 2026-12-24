@@ -5,7 +5,9 @@ import { CLAPResult, CLAPPreset } from '../types';
 interface ClapSearchSectionProps {
     onSearch: (query: string) => void;
     results: CLAPResult[];
+    error: string | null;
     presets: CLAPPreset[];
+    available: boolean;
     isSearching: boolean;
     onResultClick: (result: CLAPResult) => void;
     onLoadPresets: () => void;
@@ -14,7 +16,9 @@ interface ClapSearchSectionProps {
 export const ClapSearchSection: React.FC<ClapSearchSectionProps> = ({
     onSearch,
     results,
+    error,
     presets,
+    available,
     isSearching,
     onResultClick,
     onLoadPresets
@@ -39,17 +43,22 @@ export const ClapSearchSection: React.FC<ClapSearchSectionProps> = ({
                     <Search className="w-5 h-5 text-indigo-400" />
                     <div>
                         <h3 className="text-sm font-bold text-white">Semantic Search (CLAP)</h3>
-                        <p className="text-[10px] text-slate-500 font-black uppercase tracking-widest">Find parts by describing them</p>
+                        <p className="text-[10px] text-slate-400 font-black uppercase tracking-widest">Find parts by describing them</p>
                     </div>
                 </div>
-                {isExpanded ? <ChevronUp className="w-4 h-4 text-slate-500" /> : <ChevronDown className="w-4 h-4 text-slate-500" />}
+                {isExpanded ? <ChevronUp className="w-4 h-4 text-slate-400" /> : <ChevronDown className="w-4 h-4 text-slate-400" />}
             </div>
 
-            {isExpanded && (
+            {isExpanded && !available && (
+                <p className="px-6 pb-6 text-xs text-slate-400">
+                    この検索に使うライブラリ (laion-clap) がサーバーに入っていないため、使えません。ほかの機能には影響しません。
+                </p>
+            )}
+            {isExpanded && available && (
                 <div className="p-6 pt-0 space-y-6 animate-in slide-in-from-top-2 duration-300">
                     <div className="flex gap-2">
                         <div className="relative flex-1">
-                            <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-600" />
+                            <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
                             <input
                                 type="text"
                                 value={query}
@@ -83,9 +92,11 @@ export const ClapSearchSection: React.FC<ClapSearchSectionProps> = ({
                         </div>
                     )}
 
+                    {error && <p className="text-xs text-rose-400">{error}</p>}
+
                     {results.length > 0 && (
                         <div className="space-y-3">
-                            <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest block">Top Matches</span>
+                            <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest block">Top Matches</span>
                             <div className="space-y-2">
                                 {results.map((res, i) => (
                                     <button

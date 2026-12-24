@@ -11,14 +11,14 @@ export enum GenerationMode {
 }
 
 export type GeminiModel =
-    | 'gemini-3-flash-preview'
-    | 'gemini-3.1-pro-preview'
     | 'gemini-2.5-flash'
-    | 'gemini-2.5-pro';
+    | 'gemini-3-flash-preview'
+    | 'gemini-4-hydrogen'
+    | 'gemini-3.1-pro-preview';
 
 export type LyricsLanguage = 'Japanese' | 'English';
 
-export type SearchEngine = 'google-grounding' | 'google-custom' | 'tavily' | 'none';
+export type SearchEngine = 'google-grounding' | 'none';
 
 export interface MVScene {
     scene_number: number;
@@ -100,51 +100,3 @@ export interface AppState {
     enableVideoAnalysis: boolean;
     lyricsLanguage: LyricsLanguage;
 }
-
-export interface AceStepState {
-    prompt: string;
-    lyrics: string;
-    thinking: boolean;
-    inference_steps: number;
-    batch_size: number;
-    duration: number;
-    language: string;
-    model: string;
-    sample_mode: boolean;
-    sample_query: string;
-    isGenerating: boolean;
-    taskId: string | null;
-    status: string;
-    progress: number;
-    output_files: any[];
-    error: string | null;
-    imageFile: File | null;
-    isAnalyzing: boolean;
-    theme: string;
-    generatedTitle?: string;
-    seed: number;
-    task_type: string;
-    coverAudioSourceType: 'upload' | 'url';
-    coverAudioUrl: string;
-    coverAudioFile: File | null;
-    audio_cover_strength: number;
-    coverLyricsMode: 'custom' | 'original';
-    isExtractingLyrics: boolean;
-    useAdg: boolean;
-    referenceAudioSourceType: 'upload' | 'url';
-    referenceAudioUrl: string;
-    referenceAudioFile: File | null;
-    isDownloadingSource: boolean;
-    repainting_start: number;
-    repainting_end: number;
-    autoTrim: boolean;
-    fadeDuration: number;
-    useRandomSeed: boolean;
-    legoTrackName: string;
-    shift: number;
-    guidance_scale: number;
-    infer_method: 'ode' | 'sde';
-    startTime?: number;
-    processingTime?: number;
-}
-

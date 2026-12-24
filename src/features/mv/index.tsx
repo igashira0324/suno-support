@@ -1,6 +1,6 @@
-import React, { useState, useEffect } from 'react';
-import { Scissors, Loader2, AlertCircle, CheckCircle2 } from 'lucide-react';
-import { useMvProduction } from './hooks/useMvProduction';
+import React, { useEffect, useState } from 'react';
+import { Scissors, AlertCircle, CheckCircle2 } from 'lucide-react';
+import { useMvProduction, trackPath } from './hooks/useMvProduction';
 import { useWaveform } from './hooks/useWaveform';
 import { FileUploadSection } from './components/FileUploadSection';
 import { WaveformDisplay } from './components/WaveformDisplay';
@@ -8,6 +8,7 @@ import { AnalysisSection } from './components/AnalysisSection';
 import { ClapSearchSection } from './components/ClapSearchSection';
 import { VoiceChangeSection } from './components/VoiceChangeSection';
 import { mvApi } from './api/mvApi';
+import { saveBlob } from '../../api/client';
 
 const MvProduction: React.FC = () => {
     const {
@@ -17,111 +18,45 @@ const MvProduction: React.FC = () => {
         activeTrack,
         setActiveTrack,
         audioAnalysis,
+        analysisError,
         isAnalyzing,
         clapResults,
+        clapError,
         clapPresets,
+        clapAvailable,
         isSearching,
-        isCancelling,
         handleFileSelect,
         handleUrlImport,
         handleCancel,
+        reset,
         analyzeCurrentTrack,
         handleClapSearch,
         loadClapPresets,
-        handleConvertAndMerge
+        handleConvertAndMerge,
     } = useMvProduction();
 
     const [volume, setVolume] = useState(1.0);
     const [isLooping, setIsLooping] = useState(false);
-    const [selectedRegion, setSelectedRegion] = useState<{ start: number, end: number } | null>(null);
-    const [isDownloading, setIsDownloading] = useState(false);
+    const [isTrimming, setIsTrimming] = useState(false);
+    const [trimError, setTrimError] = useState<string | null>(null);
+    useEffect(() => setTrimError(null), [state.result, activeTrack]);
 
-    const {
-        waveformRef,
-        timelineRef,
-        wavesurferRef,
-        regionsPluginRef,
-        isPlaying,
-        duration,
-        currentTime,
-        zoom,
-        wavesurferError,
-        handlePlayPause,
-        handleZoom
-    } = useWaveform(
-        state.result,
-        activeTrack,
-        volume,
-        selectedRegion,
-        setSelectedRegion,
-        isLooping
-    );
+    const waveform = useWaveform(state.result, activeTrack, volume, isLooping);
+    const { selectedRegion, selectRange } = waveform;
 
     const handleDownloadSegment = async () => {
-        if (!selectedRegion || !state.result || isDownloading) return;
-        setIsDownloading(true);
+        const path = state.result && trackPath(state.result, activeTrack);
+        if (!selectedRegion || !path || isTrimming) return;
+        setIsTrimming(true);
+        setTrimError(null);
         try {
-            // Get raw relative path from result for the current track
-            const trackUrl = activeTrack === 'original' 
-                ? state.result.original_path 
-                : activeTrack === 'vocals' 
-                    ? state.result.vocals_url 
-                    : state.result.instrumental_url;
-            
-            if (!trackUrl) throw new Error('No track path available');
-
-            const blob = await mvApi.trimAudio(trackUrl, selectedRegion.start, selectedRegion.end);
-            const url = window.URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = `trim_${activeTrack}_${Math.floor(selectedRegion.start)}-${Math.floor(selectedRegion.end)}.mp3`;
-            document.body.appendChild(a);
-            a.click();
-            window.URL.revokeObjectURL(url);
-            document.body.removeChild(a);
-        } catch (error: any) {
-            alert("Download failed: " + error.message);
+            const { start, end } = selectedRegion;
+            saveBlob(await mvApi.trimAudio(path, start, end), `trim_${activeTrack}_${Math.floor(start)}-${Math.floor(end)}.mp3`);
+        } catch (e) {
+            setTrimError(e instanceof Error ? e.message : '切り出しに失敗しました');
         } finally {
-            setIsDownloading(false);
+            setIsTrimming(false);
         }
-    };
-
-    const handleDownloadFile = async (e: React.MouseEvent<HTMLAnchorElement>, url: string, filename: string) => {
-        e.preventDefault();
-        setIsDownloading(true);
-        try {
-            const response = await fetch(url);
-            if (!response.ok) throw new Error('Download failed');
-            const blob = await response.blob();
-            const blobUrl = window.URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = blobUrl;
-            a.download = filename;
-            document.body.appendChild(a);
-            a.click();
-            window.URL.revokeObjectURL(blobUrl);
-            document.body.removeChild(a);
-        } catch (error: any) {
-            alert("Download failed: " + error.message);
-        } finally {
-            setIsDownloading(false);
-        }
-    };
-
-    const handleSetStartToCurrent = () => {
-        if (!regionsPluginRef.current || !wavesurferRef.current) return;
-        const current = wavesurferRef.current.getCurrentTime();
-        const end = selectedRegion ? Math.max(current + 0.1, selectedRegion.end) : current + 5;
-        regionsPluginRef.current.clearRegions();
-        regionsPluginRef.current.addRegion({ start: current, end, color: 'rgba(255, 255, 255, 0.2)' });
-    };
-
-    const handleSetEndToCurrent = () => {
-        if (!regionsPluginRef.current || !wavesurferRef.current || !selectedRegion) return;
-        const current = wavesurferRef.current.getCurrentTime();
-        const start = Math.min(current - 0.1, selectedRegion.start);
-        regionsPluginRef.current.clearRegions();
-        regionsPluginRef.current.addRegion({ start, end: current, color: 'rgba(255, 255, 255, 0.2)' });
     };
 
     return (
@@ -144,7 +79,7 @@ const MvProduction: React.FC = () => {
                     />
                 )}
 
-                {(state.status === 'queued' || state.status === 'processing' || state.status === 'downloading' || state.status === 'uploading') && (
+                {(state.status === 'processing' || state.status === 'downloading' || state.status === 'uploading') && (
                     <div className="py-20 flex flex-col items-center justify-center space-y-8 animate-in fade-in duration-700">
                         <div className="relative">
                             <div className="w-24 h-24 border-4 border-indigo-500/10 border-t-indigo-500 rounded-full animate-spin"></div>
@@ -155,19 +90,18 @@ const MvProduction: React.FC = () => {
                         <div className="text-center space-y-2">
                             <h3 className="text-xl font-bold text-white uppercase tracking-widest">
                                 {state.status === 'uploading' ? 'Sending File...' : 
-                                 state.status === 'downloading' ? 'Importing from URL...' :
-                                 state.status === 'queued' ? 'Waiting in Queue...' : 'AI Processing...'}
+                                 state.status === 'downloading' ? 'Importing from URL...' : 'AI Processing...'}
                             </h3>
-                            <p className="text-slate-500 text-sm font-medium">
-                                {state.originalName ? `Processing: ${state.originalName}` : 'Harnessing GPU Acceleration...'}
-                            </p>
+                            {state.originalName && (
+                                <p className="text-slate-400 text-sm font-medium break-all">Processing: {state.originalName}</p>
+                            )}
+                            {state.stage && <p className="text-slate-400 text-xs">{state.stage}</p>}
                         </div>
                         <button 
                             onClick={handleCancel}
-                            disabled={isCancelling}
                             className="px-6 py-2 bg-rose-500/10 text-rose-500 border border-rose-500/20 rounded-xl text-[10px] font-black uppercase tracking-widest hover:bg-rose-500/20 transition-all"
                         >
-                            {isCancelling ? 'Cancelling...' : 'Cancel Task'}
+                            Cancel Task
                         </button>
                     </div>
                 )}
@@ -182,7 +116,7 @@ const MvProduction: React.FC = () => {
                             <p className="text-rose-400/70 text-sm max-w-md mx-auto">{state.error}</p>
                         </div>
                         <button 
-                            onClick={() => window.location.reload()}
+                            onClick={reset}
                             className="px-8 py-3 bg-slate-800 hover:bg-slate-700 text-white rounded-xl font-bold transition-all"
                         >
                             Try Again
@@ -198,69 +132,58 @@ const MvProduction: React.FC = () => {
                                     <CheckCircle2 className="w-4 h-4 text-emerald-400" />
                                 </div>
                                 <div>
-                                    <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest block">Status</span>
+                                    <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest block">Status</span>
                                     <span className="text-sm font-bold text-white">Separation Complete</span>
                                 </div>
                             </div>
                             <button 
-                                onClick={() => window.location.reload()}
-                                className="text-[10px] font-black text-slate-500 uppercase tracking-widest hover:text-indigo-400 transition-colors"
+                                onClick={reset}
+                                className="text-[10px] font-black text-slate-400 uppercase tracking-widest hover:text-indigo-400 transition-colors"
                             >
                                 Process Another File
                             </button>
                         </div>
 
                         <WaveformDisplay
-                            waveformRef={waveformRef}
-                            timelineRef={timelineRef}
-                            isPlaying={isPlaying}
-                            onPlayPause={handlePlayPause}
-                            onZoom={handleZoom}
+                            waveformRef={waveform.waveformRef}
+                            isPlaying={waveform.isPlaying}
+                            onPlayPause={waveform.handlePlayPause}
+                            zoom={waveform.zoom}
+                            onZoom={waveform.handleZoom}
                             volume={volume}
                             onVolumeChange={setVolume}
                             isLooping={isLooping}
                             onToggleLoop={() => setIsLooping(!isLooping)}
                             activeTrack={activeTrack}
                             onTrackChange={setActiveTrack}
-                            currentTime={currentTime}
-                            duration={duration}
-                            wavesurferError={wavesurferError}
+                            onReload={waveform.reload}
+                            currentTime={waveform.currentTime}
+                            duration={waveform.duration}
+                            wavesurferError={waveform.wavesurferError}
                             selectedRegion={selectedRegion}
-                            onSetStartToCurrent={handleSetStartToCurrent}
-                            onSetEndToCurrent={handleSetEndToCurrent}
+                            onSetStartToCurrent={waveform.setStartHere}
+                            onSetEndToCurrent={waveform.setEndHere}
                             onDownloadSegment={handleDownloadSegment}
-                            isDownloading={isDownloading}
+                            isDownloading={isTrimming}
+                            downloadError={trimError}
                         />
 
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                             <AnalysisSection
                                 analysis={audioAnalysis}
+                                error={analysisError}
                                 isAnalyzing={isAnalyzing}
                                 onAnalyze={analyzeCurrentTrack}
-                                onSegmentClick={(seg) => {
-                                    if (!regionsPluginRef.current) return;
-                                    regionsPluginRef.current.clearRegions();
-                                    regionsPluginRef.current.addRegion({
-                                        start: seg.start,
-                                        end: seg.end,
-                                        color: 'rgba(255, 255, 255, 0.2)'
-                                    });
-                                }}
+                                onSegmentClick={seg => selectRange(seg.start, seg.end)}
                             />
                             <ClapSearchSection
                                 onSearch={handleClapSearch}
                                 results={clapResults}
+                                error={clapError}
                                 presets={clapPresets}
+                                available={clapAvailable}
                                 isSearching={isSearching}
-                                onResultClick={(res) => {
-                                    if (!regionsPluginRef.current) return;
-                                    regionsPluginRef.current.clearRegions();
-                                    regionsPluginRef.current.addRegion({
-                                        start: res.start,
-                                        end: res.end,
-                                        color: 'rgba(99, 102, 241, 0.3)'
-                                    });
-                                }}
+                                onResultClick={res => selectRange(res.start, res.end, 'rgba(99, 102, 241, 0.3)')}
                                 onLoadPresets={loadClapPresets}
                             />
                         </div>
@@ -269,7 +192,6 @@ const MvProduction: React.FC = () => {
                             voiceChange={voiceChange}
                             onVoiceChangeStateUpdate={(upd) => setVoiceChange(prev => ({ ...prev, ...upd }))}
                             onConvert={handleConvertAndMerge}
-                            onDownloadMerged={handleDownloadFile}
                         />
                     </div>
                 )}

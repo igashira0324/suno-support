@@ -17,7 +17,7 @@ export const EditableTitleBlock: React.FC<EditableTitleBlockProps> = ({
     return (
         <div className="mb-8 pb-6 border-b border-slate-800">
             <div className="flex items-center justify-between mb-2">
-                <label className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Title</label>
+                <label className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Title</label>
                 <CopyButton text={title} label="タイトルをコピー" />
             </div>
             {isEditing ? (

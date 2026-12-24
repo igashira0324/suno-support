@@ -1,13 +1,15 @@
 import { SunoResponse, GenerationMode, SearchEngine } from "../types";
 import { geminiApi } from "../api/geminiApi";
-import { aceStepApi } from "../features/acestep/api/aceStepApi";
+
+/** 画面でモデルを選ばない機能が使うモデル。使えなくなったモデルは、サーバー側で後継に切り替わる。 */
+export const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
 
 export const generateSunoPrompt = async (
     text: string,
     youtubeUrl: string,
     file: File | null,
     mode: GenerationMode = GenerationMode.AUTO,
-    options: { searchEngine: SearchEngine; modelName: string; enableVideoAnalysis?: boolean; lyricsLanguage?: string } = { searchEngine: 'google-grounding', modelName: 'gemini-3-flash-preview', enableVideoAnalysis: false, lyricsLanguage: 'Japanese' },
+    options: { searchEngine: SearchEngine; modelName: string; enableVideoAnalysis?: boolean; lyricsLanguage?: string } = { searchEngine: 'none', modelName: DEFAULT_GEMINI_MODEL, enableVideoAnalysis: false, lyricsLanguage: 'Japanese' },
     theme: string = ""
 ): Promise<SunoResponse> => {
     try {
@@ -35,13 +37,15 @@ export const generateFromSelectedTitle = async (
     selectedTitle: string,
     originalAnalysis: string,
     styleCandidates: string[],
-    options: { modelName: string; lyricsLanguage?: string } = { modelName: 'gemini-3-flash-preview', lyricsLanguage: 'Japanese' }
+    mode: GenerationMode,
+    options: { modelName: string; lyricsLanguage?: string } = { modelName: DEFAULT_GEMINI_MODEL, lyricsLanguage: 'Japanese' }
 ): Promise<{ bestSelection: any; alternativeSelection: any; tokenUsage?: any }> => {
     try {
         return await geminiApi.generateFromSelectedTitle({
             selected_title: selectedTitle,
             original_analysis: originalAnalysis,
             style_candidates: styleCandidates,
+            mode,
             options
         });
     } catch (error: any) {
@@ -54,7 +58,7 @@ export const generateTitle = async (
     lyrics: string,
     theme: string,
     prompt: string,
-    modelName: string = 'gemini-3-flash-preview'
+    modelName: string = DEFAULT_GEMINI_MODEL
 ): Promise<string> => {
     try {
         const res = await geminiApi.generateTitle({
@@ -72,10 +76,8 @@ export const generateTitle = async (
 
 export const structureLyrics = async (
     rawLyrics: string,
-    songDescription: string,
-    theme: string,
     language: string = 'ja',
-    modelName: string = 'gemini-3-flash-preview'
+    modelName: string = DEFAULT_GEMINI_MODEL
 ): Promise<string> => {
     try {
         const res = await geminiApi.structureLyrics({
@@ -87,27 +89,5 @@ export const structureLyrics = async (
     } catch (e) {
         console.error("[structureLyrics] Unexpected error:", e);
         return rawLyrics; 
-    }
-};
-
-export const generateStyleFromLyrics = async (
-    lyrics: string,
-    url: string = '',
-    theme: string = '',
-    language: string = 'ja',
-    model_name: string = 'gemini-3-flash-preview'
-): Promise<string> => {
-    try {
-        const res = await geminiApi.generateStyleFromLyrics({
-            lyrics,
-            url,
-            theme,
-            language,
-            model_name
-        });
-        return res.style;
-    } catch (e) {
-        console.error("Style generation failed:", e);
-        return "";
     }
 };

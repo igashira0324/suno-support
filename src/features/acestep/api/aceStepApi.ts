@@ -1,12 +1,16 @@
 import { apiClient } from '../../../api/client';
-import { AceStepState } from '../types';
+import { AceStepState, OverlayPlan, PastRun } from '../types';
+import { clock } from '../../../clock';
+import { modeName } from '../models';
 
 export const aceStepApi = {
   /**
    * Start ACE-Step generation task
    */
   generate: async (state: Partial<AceStepState> & { src_audio_path?: string | null, reference_audio_path?: string | null }) => {
-    // P1-1: Convert camelCase to snake_case for backend compatibility
+    // ほかのモードで触った設定は送らない (画面に出ていない値が効いてしまうため)
+    const hasSource = ['cover', 'repaint', 'lego', 'complete'].includes(state.task_type ?? '');
+    const isRepaint = state.task_type === 'repaint';
     const params = {
       prompt: state.prompt,
       lyrics: state.lyrics,
@@ -14,17 +18,16 @@ export const aceStepApi = {
       inference_steps: state.inference_steps,
       guidance_scale: state.guidance_scale,
       use_random_seed: state.useRandomSeed,
-      seed: state.seed,
+      seed: state.useRandomSeed ? -1 : state.seed,
       batch_size: state.batch_size,
-      duration: state.duration,
+      duration: hasSource ? -1 : state.duration,
       language: state.language,
       model: state.model,
       sample_mode: state.sample_mode,
       sample_query: state.sample_query,
       task_type: state.task_type,
-      audio_cover_strength: state.audio_cover_strength,
-      repainting_start: state.repainting_start,
-      repainting_end: state.repainting_end,
+      ...(state.task_type === 'cover' ? { audio_cover_strength: state.audio_cover_strength } : {}),
+      ...(isRepaint ? { repainting_start: state.repainting_start, repainting_end: state.repainting_end } : {}),
       src_audio_path: state.src_audio_path,
       use_adg: state.useAdg,
       reference_audio_path: state.reference_audio_path,
@@ -49,13 +52,6 @@ export const aceStepApi = {
   },
 
   /**
-   * Get status of an ACE-Step task
-   */
-  getStatus: async (taskId: string) => {
-    return apiClient.get<any>(`/acestep/status/${taskId}`);
-  },
-
-  /**
    * Upload source audio for ACE-Step
    */
   uploadSource: async (file: File) => {
@@ -75,7 +71,7 @@ export const aceStepApi = {
    * Extract lyrics from URL or audio path
    */
   extractLyrics: async (params: { url?: string; audio_path?: string; language?: string }) => {
-    return apiClient.post<{ lyrics: string; prompt?: string; method: string }>('/acestep/extract-lyrics', params);
+    return apiClient.post<{ lyrics: string }>('/acestep/extract-lyrics', params);
   },
 
   /**
@@ -100,6 +96,13 @@ export const aceStepApi = {
   },
 
   /**
+   * 伴奏付与: できた伴奏に、元のトラックを重ねた版を作る。返る番号は /task/{id} で追う
+   */
+  withSource: async (taskId: string) => {
+    return apiClient.post<{ task_id: string }>(`/acestep/generated/${taskId}/with-source`, {});
+  },
+
+  /**
    * Start separation (for Voice Change)
    */
   separate: async (fileUrl: string) => {
@@ -120,6 +123,7 @@ export const aceStepApi = {
    */
   generateVocalsOverlay: async (params: {
     instrumental_url: string;
+    source_name?: string;
     prompt: string;
     lyrics: string;
     language: string;
@@ -127,7 +131,7 @@ export const aceStepApi = {
     mode?: 'sections' | 'whole';
     max_takes?: number;
     guide_takes?: number;
-    vocal_gain: number;
+    vocal_level_db: number;
     master: boolean;
     inference_steps: number;
     guidance_scale: number;
@@ -140,8 +144,16 @@ export const aceStepApi = {
     vc_pitch_shift?: number;
     normalize_lyrics?: boolean;
     lyrics_script?: 'auto' | 'kana' | 'romaji';
+    repeat_chorus?: boolean;
   }) => {
     return apiClient.post<{ task_id: string }>('/acestep/generate-vocals-overlay', params);
+  },
+
+  /**
+   * Where a vocal overlay would sing each lyric section, before the long run (CPU only; about 15 s for a new song).
+   */
+  planOverlay: async (params: { instrumental_url: string; lyrics: string; repeat_chorus: boolean }) => {
+    return apiClient.post<OverlayPlan>('/acestep/vocals-overlay/plan', params);
   },
 
   /**
@@ -153,9 +165,10 @@ export const aceStepApi = {
 
   /**
    * Re-sing a finished vocal overlay with the DiffSinger voice (melody and timing from the takes).
+   * remix: only change how loud the voice is; takes seconds when the voice sung before can be used again.
    */
-  startOverlayResing: async (taskId: string, vocalLevelDb = 3) => {
-    return apiClient.post<any>(`/acestep/vocals-overlay/${taskId}/resing`, { vocal_level_db: vocalLevelDb });
+  startOverlayResing: async (taskId: string, vocalLevelDb: number, remix: boolean) => {
+    return apiClient.post<any>(`/acestep/vocals-overlay/${taskId}/resing`, { vocal_level_db: vocalLevelDb, remix });
   },
 
   getOverlayResing: async (taskId: string) => {
@@ -163,17 +176,57 @@ export const aceStepApi = {
   },
 
   /**
-   * Get generic task status
+   * Finished runs that are still on disk, newest first (歌付与 and the other modes).
    */
-  getTaskStatus: async (taskId: string) => {
-    return apiClient.get<any>(`/task/${taskId}`);
+  pastRuns: async (): Promise<PastRun[]> => {
+    const [overlays, others] = await Promise.all([
+      apiClient.get<{ runs: any[] }>('/acestep/vocals-overlay'),
+      apiClient.get<{ runs: any[] }>('/acestep/generated'),
+    ]);
+    return [
+      ...overlays.runs.map((r): PastRun => ({
+        kind: 'overlay',
+        taskId: r.task_id,
+        created: r.created,
+        title: r.source_name || r.first_line || r.task_id,
+        detail: [
+          '歌付与', r.duration ? clock(r.duration) : '',
+          r.total_lines ? `歌詞 ${r.total_lines} 行中 ${r.matched_lines ?? 0} 行を認識` : '',
+          r.resung ? '歌い直しあり' : '',
+          r.source_name ? r.first_line : '',
+        ].filter(Boolean).join('・'),
+        files: [],
+      })),
+      ...others.runs.map((r): PastRun => ({
+        kind: 'engine',
+        taskId: r.task_id,
+        created: r.created,
+        title: r.first_line || r.prompt || r.task_id,
+        detail: [r.task_type ? modeName(r.task_type) : '', r.first_line ? r.prompt : ''].filter(Boolean).join('・'),
+        files: r.files,
+      })),
+    ].sort((a, b) => b.created - a.created);
   },
-  
+
+  /**
+   * The stored result of a finished 歌付与.
+   */
+  getOverlayRun: async (taskId: string) => {
+    return apiClient.get<{ result: any; source_name?: string | null }>(`/acestep/vocals-overlay/${taskId}`);
+  },
+
+  /**
+   * Ask the backend to stop one of its own tasks (歌付与, separation, voice conversion).
+   */
+  cancelTask: async (taskId: string) => {
+    return apiClient.post<any>(`/task/${taskId}/cancel`, {});
+  },
+
   /**
    * Check ACE-Step health/readiness
    */
   health: async () => {
-    return apiClient.get<any>('/acestep/health');
+    return apiClient.get<{ models?: string[] | null }>('/acestep/health');
   }
 };
 

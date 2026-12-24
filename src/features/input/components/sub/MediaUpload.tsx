@@ -47,10 +47,10 @@ export const MediaUpload: React.FC<MediaUploadProps> = ({ mediaType, mediaFile, 
             {!mediaFile ? (
                 <div onClick={triggerFileUpload} className="group border border-dashed border-slate-700 hover:border-indigo-500/50 bg-slate-950/50 rounded-lg p-8 text-center cursor-pointer transition-all">
                     <div className="flex justify-center gap-4">
-                        <ImageIcon className="w-6 h-6 text-slate-500 group-hover:text-indigo-400" />
-                        <Video className="w-6 h-6 text-slate-500 group-hover:text-pink-400" />
+                        <ImageIcon className="w-6 h-6 text-slate-400 group-hover:text-indigo-400" />
+                        <Video className="w-6 h-6 text-slate-400 group-hover:text-pink-400" />
                     </div>
-                    <p className="text-base text-slate-500 mt-3">クリックしてアップロード</p>
+                    <p className="text-base text-slate-400 mt-3">クリックしてアップロード</p>
                 </div>
             ) : (
                 <div className="relative bg-slate-950 rounded-lg p-2 border border-slate-700 flex items-center gap-2">
@@ -63,7 +63,7 @@ export const MediaUpload: React.FC<MediaUploadProps> = ({ mediaType, mediaFile, 
                     </div>
                     <div className="flex-1 min-w-0">
                         <p className="text-xs font-medium text-white truncate">{mediaFile.name}</p>
-                        <p className="text-[10px] text-slate-500">{(mediaFile.size / 1024 / 1024).toFixed(2)} MB</p>
+                        <p className="text-[10px] text-slate-400">{(mediaFile.size / 1024 / 1024).toFixed(2)} MB</p>
                     </div>
                     <button onClick={handleClearFile} className="p-1 rounded-full bg-slate-800 hover:bg-red-500/80 transition-colors">
                         <X className="w-3 h-3 text-white" />

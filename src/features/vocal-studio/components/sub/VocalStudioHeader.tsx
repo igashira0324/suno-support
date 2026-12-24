@@ -7,7 +7,7 @@ export const VocalStudioHeader: React.FC = () => {
             <div className="inline-flex items-center justify-center p-3 bg-purple-500/10 rounded-2xl mb-4 ring-1 ring-purple-500/30">
                 <Wand2 className="w-8 h-8 text-purple-400" />
             </div>
-            <h1 className="text-5xl font-extrabold bg-gradient-to-br from-white via-purple-100 to-purple-400 bg-clip-text text-transparent tracking-tight">
+            <h1 className="text-5xl leading-tight font-extrabold bg-gradient-to-br from-white via-purple-100 to-purple-400 bg-clip-text text-transparent tracking-tight">
                 カスタムAIボーカルスタジオ
             </h1>
             <p className="text-lg text-slate-400 max-w-2xl mx-auto leading-relaxed">

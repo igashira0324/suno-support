@@ -16,7 +16,7 @@ export const TimelineBlock: React.FC<TimelineBlockProps> = ({ timeline }) => {
     return (
         <div className="mb-8">
             <div className="flex items-center justify-between mb-2">
-                <label className="text-xs font-semibold text-slate-500 uppercase tracking-wider flex items-center gap-1.5">
+                <label className="text-xs font-semibold text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
                     <Film className="w-3.5 h-3.5 text-amber-400" />
                     MV Scene Prompts (Timeline)
                 </label>

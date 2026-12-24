@@ -66,7 +66,7 @@ export const VocalStudioSettings: React.FC<VocalStudioSettingsProps> = ({
                             </div>
                             <div>
                                 <div className={`font-semibold ${melodySource === opt.id ? 'text-white' : 'text-slate-300'}`}>{opt.label}</div>
-                                <div className="text-xs text-slate-500 mt-1">{opt.desc}</div>
+                                <div className="text-xs text-slate-400 mt-1">{opt.desc}</div>
                             </div>
                         </button>
                     ))}
@@ -103,7 +103,7 @@ export const VocalStudioSettings: React.FC<VocalStudioSettingsProps> = ({
                             disabled={isProcessing}
                             className="mt-3 w-full accent-purple-500"
                         />
-                        <span className="text-xs text-slate-500">伴奏に対する歌の大きさ（標準は +4 dB）</span>
+                        <span className="text-xs text-slate-400">伴奏に対する歌の大きさ（標準は +4 dB）</span>
                     </label>
                 </div>
             </div>

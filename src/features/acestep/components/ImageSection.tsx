@@ -1,6 +1,7 @@
 import React from 'react';
 import { ImageIcon, X, Upload, Loader2, Sparkles } from 'lucide-react';
 import { AceStepState } from '../types';
+import { useObjectUrl } from '../../../hooks/useObjectUrl';
 
 interface ImageSectionProps {
     state: AceStepState;
@@ -9,10 +10,12 @@ interface ImageSectionProps {
 }
 
 export const ImageSection: React.FC<ImageSectionProps> = ({ state, setState, onAnalyze }) => {
+    const preview = useObjectUrl(state.imageFile);
+
     const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-        if (e.target.files && e.target.files[0]) {
-            setState(prev => ({ ...prev, imageFile: e.target.files![0] }));
-        }
+        const file = e.target.files?.[0];
+        e.target.value = '';                          // 同じ画像を選び直せるように
+        if (file) setState(prev => ({ ...prev, imageFile: file }));
     };
 
     const clearImage = () => setState(prev => ({ ...prev, imageFile: null }));
@@ -28,7 +31,7 @@ export const ImageSection: React.FC<ImageSectionProps> = ({ state, setState, onA
                             Image Inspiration
                         </label>
                         {state.imageFile && (
-                            <button onClick={clearImage} className="text-slate-500 hover:text-red-400 transition-colors">
+                            <button onClick={clearImage} className="text-slate-400 hover:text-red-400 transition-colors">
                                 <X className="w-4 h-4" />
                             </button>
                         )}
@@ -38,14 +41,14 @@ export const ImageSection: React.FC<ImageSectionProps> = ({ state, setState, onA
                         <input type="file" accept="image/*" onChange={handleImageUpload} className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10" />
                         {state.imageFile ? (
                             <>
-                                <img src={URL.createObjectURL(state.imageFile)} alt="Preview" className="absolute inset-0 w-full h-full object-cover opacity-60" />
+                                <img src={preview || undefined} alt="Preview" className="absolute inset-0 w-full h-full object-cover opacity-60" />
                                 <div className="relative z-20 bg-slate-900/80 px-3 py-1.5 rounded-lg text-xs font-bold text-indigo-300 backdrop-blur-sm border border-indigo-500/30">
                                     {state.imageFile.name}
                                 </div>
                             </>
                         ) : (
                             <div className="text-center space-y-1 pointer-events-none">
-                                <div className="w-8 h-8 rounded-full bg-slate-800 flex items-center justify-center mx-auto text-slate-500">
+                                <div className="w-8 h-8 rounded-full bg-slate-800 flex items-center justify-center mx-auto text-slate-400">
                                     <Upload className="w-4 h-4" />
                                 </div>
                                 <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Upload Image</p>

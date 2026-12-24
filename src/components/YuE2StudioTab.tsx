@@ -1,9 +1,12 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import {
-    Music, Upload, Wand2, Play, Pause, Download, ChevronRight, Info, Zap, Radio,
+    Music, Upload, Wand2, Download, ChevronRight, Info, Zap, Radio,
     RefreshCw, Mic, Disc, SquareSlash, AlertTriangle, CheckCircle2, XCircle, ScrollText,
 } from 'lucide-react';
-import { API_BASE_URL } from '../api/client';
+import { apiClient, isFinal, runningTask, toApiUrl, watchTask } from '../api/client';
+import DownloadButton from './DownloadButton';
+import NumberField from './NumberField';
+import { clock } from '../clock';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -133,6 +136,19 @@ type Step = 'upload' | 'lyrics' | 'score' | 'generate';
 /** How the vocal stem is placed on the instrumental (server/vocal_align.py). */
 type AlignMode = 'lyrics' | 'onset' | 'none';
 
+/** 生成を頼んだときの入力。ページを開き直したときに、欄を元どおりに埋めるために残す。 */
+interface GenerateSettings {
+    analysis: Analysis | null;
+    style: string;
+    lyrics: string;
+    cotMode: 'full' | 'melody' | 'off';
+    blendMode: 'hybrid' | 'reimagine' | 'vocal_only';
+    abcScore: string;
+    abcOffsetSeconds: number | null;
+    normalizeLyrics: boolean;
+    lyricsKana: boolean;
+}
+
 const STEPS: { key: Step; label: string; icon: React.ReactNode }[] = [
     { key: 'upload', label: 'インスト解析', icon: <Upload className="w-4 h-4" /> },
     { key: 'lyrics', label: '歌詞 & スタイル', icon: <Mic className="w-4 h-4" /> },
@@ -154,39 +170,11 @@ const DEFAULT_LYRICS = `[Verse]
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-async function readError(res: Response): Promise<string> {
-    // A 500 can return HTML, so never assume the body parses as JSON.
-    const body = await res.json().catch(() => null);
-    return (body && (body.detail || body.error)) || `HTTP ${res.status}`;
-}
+const RUNNING_KEY = 'yue2';
 
-async function postJson<T>(path: string, payload: unknown): Promise<T> {
-    const res = await fetch(`${API_BASE_URL}${path}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-    });
-    if (!res.ok) throw new Error(await readError(res));
-    return res.json();
-}
+const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-/** Fetch-then-blob download: `<a download>` is ignored cross-origin (UI :3300 → API :8100). */
-async function downloadFile(url: string, filename: string) {
-    const res = await fetch(`${API_BASE_URL}${url}`);
-    if (!res.ok) throw new Error(await readError(res));
-    const blob = await res.blob();
-    const href = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    anchor.href = href;
-    anchor.download = filename;
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-    URL.revokeObjectURL(href);
-}
-
-const secondsToClock = (value?: number | null) =>
-    value == null ? '—' : `${Math.floor(value / 60)}:${String(Math.round(value % 60)).padStart(2, '0')}`;
+const extensionOf = (url: string) => url.split('.').pop() ?? 'mp3';
 
 // ── Sub-components ───────────────────────────────────────────────────────────
 
@@ -196,7 +184,7 @@ const StepBadge: React.FC<{ step: typeof STEPS[0]; active: boolean; done: boolea
         className={`flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-bold transition-all whitespace-nowrap
             ${active ? 'bg-emerald-600 text-white shadow-lg shadow-emerald-500/25' : ''}
             ${done && !active ? 'text-emerald-400 hover:bg-emerald-900/30' : ''}
-            ${!done && !active ? 'text-slate-500 cursor-default' : ''}`}
+            ${!done && !active ? 'text-slate-400 cursor-default' : ''}`}
         disabled={!done && !active}
     >
         {done && !active ? <span className="text-emerald-400">✓</span> : step.icon}
@@ -204,68 +192,23 @@ const StepBadge: React.FC<{ step: typeof STEPS[0]; active: boolean; done: boolea
     </button>
 );
 
-// Tailwind JIT cannot see dynamically-composed class names like `bg-${color}-600`,
-// so keep full literal class strings per accent color.
-const PLAYER_COLORS = {
-    emerald: { border: 'border-emerald-500/20', button: 'bg-emerald-600 hover:bg-emerald-500', barBg: 'bg-emerald-900/50', bar: 'bg-emerald-500' },
-    teal: { border: 'border-teal-500/20', button: 'bg-teal-600 hover:bg-teal-500', barBg: 'bg-teal-900/50', bar: 'bg-teal-500' },
-} as const;
-
+/** 試聴と保存。files は保存できる形式 (試聴用の MP3、可逆の WAV など)。 */
 const AudioPlayer: React.FC<{
-    url: string; label: string; color?: keyof typeof PLAYER_COLORS; filename: string;
-}> = ({ url, label, color = 'emerald', filename }) => {
-    const c = PLAYER_COLORS[color];
-    const [playing, setPlaying] = useState(false);
-    const [progress, setProgress] = useState(0);
-    const [downloading, setDownloading] = useState(false);
-    const audioRef = useRef<HTMLAudioElement>(null);
-
-    const toggle = () => {
-        const a = audioRef.current;
-        if (!a) return;
-        if (playing) { a.pause(); setPlaying(false); }
-        else { setPlaying(true); a.play().catch(() => setPlaying(false)); }
-    };
-
-    useEffect(() => {
-        const a = audioRef.current;
-        if (!a) return;
-        const onEnded = () => { setPlaying(false); setProgress(0); };
-        const onTime = () => {
-            if (a.duration && isFinite(a.duration) && a.duration > 0) {
-                setProgress(Math.min(100, (a.currentTime / a.duration) * 100));
-            }
-        };
-        a.addEventListener('ended', onEnded);
-        a.addEventListener('timeupdate', onTime);
-        return () => {
-            a.removeEventListener('ended', onEnded);
-            a.removeEventListener('timeupdate', onTime);
-        };
-    }, []);
-
-    return (
-        <div className={`flex items-center gap-3 bg-slate-900/50 border ${c.border} rounded-xl p-3`}>
-            <button onClick={toggle} className={`w-10 h-10 rounded-full flex items-center justify-center ${c.button} text-white transition-all shadow-lg shrink-0`}>
-                {playing ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
-            </button>
-            <div className="flex-1 min-w-0">
-                <p className="text-xs font-semibold text-slate-300 truncate">{label}</p>
-                <div className={`mt-1 h-1 rounded-full ${c.barBg} overflow-hidden`}>
-                    <div className={`h-full ${c.bar} transition-all duration-300`} style={{ width: `${progress}%` }} />
-                </div>
-            </div>
-            <button
-                onClick={async () => { setDownloading(true); try { await downloadFile(url, filename); } finally { setDownloading(false); } }}
-                className="text-slate-400 hover:text-slate-200 transition-colors shrink-0"
-                title="ダウンロード"
-            >
-                {downloading ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
-            </button>
-            <audio ref={audioRef} src={`${API_BASE_URL}${url}`} preload="none" />
+    label: string; url: string; files: { url?: string | null; name: string; label: string }[];
+}> = ({ label, url, files }) => (
+    <div className="bg-slate-900/50 border border-emerald-500/20 rounded-xl p-3 space-y-2">
+        <p className="text-xs font-semibold text-slate-300">{label}</p>
+        <audio controls preload="none" src={toApiUrl(url)} className="w-full h-10" />
+        <div className="flex flex-wrap gap-2">
+            {files.filter(f => f.url).map(f => (
+                <DownloadButton key={f.url} url={f.url!} filename={`${f.name}.${extensionOf(f.url!)}`}
+                    className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-700 text-[11px] text-slate-300 hover:border-emerald-500/50 hover:text-emerald-300 transition-colors">
+                    <Download className="w-3 h-3" />{f.label}（{extensionOf(f.url!).toUpperCase()}）
+                </DownloadButton>
+            ))}
         </div>
-    );
-};
+    </div>
+);
 
 const TaskProgress: React.FC<{ label: string; progress: number; stage?: string; onCancel?: () => void }> = ({ label, progress, stage, onCancel }) => (
     <div className="p-4 bg-slate-900/60 border border-emerald-500/20 rounded-xl space-y-2">
@@ -276,7 +219,7 @@ const TaskProgress: React.FC<{ label: string; progress: number; stage?: string; 
             <div className="flex items-center gap-3">
                 <span className="text-xs font-mono text-slate-400">{progress}%</span>
                 {onCancel && (
-                    <button onClick={onCancel} className="text-[10px] text-slate-500 hover:text-red-400 underline underline-offset-2">
+                    <button onClick={onCancel} className="text-[10px] text-slate-400 hover:text-red-400 underline underline-offset-2">
                         中断
                     </button>
                 )}
@@ -285,7 +228,7 @@ const TaskProgress: React.FC<{ label: string; progress: number; stage?: string; 
         <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
             <div className="h-full bg-emerald-500 transition-all duration-500" style={{ width: `${Math.max(2, progress)}%` }} />
         </div>
-        {stage && <p className="text-[10px] text-slate-500">{stage}</p>}
+        {stage && <p className="text-[10px] text-slate-400">{stage}</p>}
     </div>
 );
 
@@ -312,7 +255,7 @@ const MixControls: React.FC<{
 }> = p => (
     <div className="space-y-3">
         <div>
-            <div className="flex justify-between text-[10px] text-slate-500 mb-1">
+            <div className="flex justify-between text-[10px] text-slate-400 mb-1">
                 <span>ボーカル音量</span><span>{(p.vocalGain * 100).toFixed(0)}%</span>
             </div>
             <input type="range" min={0} max={2} step={0.05} value={p.vocalGain}
@@ -324,7 +267,7 @@ const MixControls: React.FC<{
         </label>
         {p.autoLevel && (
             <div>
-                <div className="flex justify-between text-[10px] text-slate-500 mb-1">
+                <div className="flex justify-between text-[10px] text-slate-400 mb-1">
                     <span>目標比(インスト = 1.0)</span><span>{p.levelRatio.toFixed(2)}</span>
                 </div>
                 <input type="range" min={0.5} max={2} step={0.05} value={p.levelRatio}
@@ -332,7 +275,7 @@ const MixControls: React.FC<{
             </div>
         )}
         <div className="flex flex-wrap items-center gap-2">
-            <label className="text-[10px] text-slate-500 whitespace-nowrap">歌い出しの整列</label>
+            <label className="text-[10px] text-slate-400 whitespace-nowrap">歌い出しの整列</label>
             <select value={p.alignMode} onChange={e => p.setAlignMode(e.target.value as AlignMode)}
                 className="bg-slate-900/50 border border-slate-700 rounded-lg px-2 py-1 text-xs text-slate-200 focus:outline-none focus:border-emerald-500/60">
                 <option value="lyrics">歌詞で合わせる（Whisper で歌い出しを探し、譜面の時刻に揃える）</option>
@@ -347,11 +290,10 @@ const MixControls: React.FC<{
             )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
-            <label className="text-[10px] text-slate-500 whitespace-nowrap">歌い出しオフセット(秒)</label>
-            <input type="number" step={0.1} value={p.vocalOffset}
-                onChange={e => p.setVocalOffset(Number(e.target.value) || 0)}
+            <label className="text-[10px] text-slate-400 whitespace-nowrap">歌い出しオフセット(秒)</label>
+            <NumberField step={0.1} value={p.vocalOffset} onCommit={v => p.setVocalOffset(v ?? 0)}
                 className="w-24 bg-slate-900/50 border border-slate-700 rounded-lg px-2 py-1 text-xs font-mono text-slate-200 focus:outline-none focus:border-emerald-500/60" />
-            <span className="text-[10px] text-slate-600">整列のあとにさらにずらす。＋で遅らせ、−で早める</span>
+            <span className="text-[10px] text-slate-400">整列のあとにさらにずらす。＋で遅らせ、−で早める</span>
         </div>
         <label className="flex items-center gap-2 text-[10px] text-slate-400">
             <input type="checkbox" checked={p.master} onChange={e => p.setMaster(e.target.checked)} className="accent-emerald-500" />
@@ -369,6 +311,7 @@ const YuE2StudioTab: React.FC = () => {
     // Environment
     const [health, setHealth] = useState<Health | null>(null);
     const [healthLoading, setHealthLoading] = useState(true);
+    const [healthError, setHealthError] = useState<string | null>(null);
 
     // Upload / analysis
     const [isDragging, setIsDragging] = useState(false);
@@ -413,17 +356,18 @@ const YuE2StudioTab: React.FC = () => {
     const [transcribeTask, setTranscribeTask] = useState<TaskState<TranscribeResult> | null>(null);
     const [planTask, setPlanTask] = useState<TaskState<PlanResult> | null>(null);
     const [genTask, setGenTask] = useState<TaskState<GenerateResult> | null>(null);
+    const [genError, setGenError] = useState<string | null>(null);       // 頼むところで断られた。前の結果は残す
     const activeTaskId = useRef<string | null>(null);
-    // インストを入れ直すたびに進める世代番号。前の曲のポーリング結果を新しい曲に書き込まないため。
-    const sessionRef = useRef(0);
+    const stopWatch = useRef<(() => void) | null>(null);
+    const busy = transcribeTask?.status === 'processing' || planTask?.status === 'processing' || genTask?.status === 'processing';
 
     const refreshHealth = useCallback(async (refresh = false) => {
         setHealthLoading(true);
+        setHealthError(null);
         try {
-            const res = await fetch(`${API_BASE_URL}/api/yue2/health${refresh ? '?refresh=true' : ''}`);
-            if (res.ok) setHealth(await res.json());
+            setHealth(await apiClient.get<Health>(`/api/yue2/health${refresh ? '?refresh=true' : ''}`));
         } catch (err) {
-            console.error('[YuE2] health 取得に失敗しました:', err);
+            setHealthError(message(err));
         } finally {
             setHealthLoading(false);
         }
@@ -431,40 +375,60 @@ const YuE2StudioTab: React.FC = () => {
 
     useEffect(() => {
         refreshHealth();
-        fetch(`${API_BASE_URL}/api/yue2/presets`)
-            .then(r => r.json())
+        apiClient.get<{ presets?: Preset[] }>('/api/yue2/presets')
             .then(d => setPresets(d.presets || []))
             .catch(err => console.error('[YuE2] プリセット読み込みに失敗しました:', err));
     }, [refreshHealth]);
 
-    /** Poll `/task/{id}` until it leaves the processing state (null if a new instrumental was uploaded meanwhile). */
-    const pollTask = useCallback(async <R,>(taskId: string, onUpdate: (t: TaskState<R>) => void, session: number) => {
+    /** `/task/{id}` を、終わるまで見続ける。show は途中経過も受け取り、done は完成したときだけ呼ばれる。 */
+    const follow = useCallback(<R,>(taskId: string, show: (t: TaskState<R>) => void, done?: (result: R) => void) => {
+        stopWatch.current?.();
         activeTaskId.current = taskId;
-        // eslint-disable-next-line no-constant-condition
-        while (true) {
-            await new Promise(resolve => setTimeout(resolve, 2000));
-            if (sessionRef.current !== session) return null;
-            let snapshot: TaskState<R>;
-            try {
-                const res = await fetch(`${API_BASE_URL}/task/${taskId}`);
-                if (!res.ok) throw new Error(await readError(res));
-                snapshot = await res.json();
-            } catch (err: any) {
-                snapshot = { status: 'failed', error: err.message ?? String(err) };
-            }
-            if (sessionRef.current !== session) return null;
-            onUpdate(snapshot);
-            if (snapshot.status !== 'processing') {
-                if (activeTaskId.current === taskId) activeTaskId.current = null;
-                return snapshot;
-            }
-        }
+        stopWatch.current = watchTask<TaskState<R>>(`/task/${taskId}`, task => {
+            show(task);
+            if (!isFinal(task.status)) return;
+            activeTaskId.current = null;
+            if (task.status === 'completed' && task.result) done?.(task.result);
+        });
     }, []);
+
+    const followGeneration = useCallback((taskId: string, settings?: GenerateSettings) => {
+        setGenTaskId(taskId);
+        runningTask.save(RUNNING_KEY, { taskId, settings });
+        follow<GenerateResult>(taskId, task => {
+            setGenTask(task);
+            if (isFinal(task.status)) runningTask.clear(RUNNING_KEY);
+        });
+    }, [follow]);
+
+    // 生成は数十分かかることがある。ページを開き直したら続きを追う。画面を離れたら止める
+    useEffect(() => {
+        const job = runningTask.load<{ taskId: string; settings?: GenerateSettings }>(RUNNING_KEY);
+        if (job?.taskId) {
+            const s = job.settings;
+            if (s) {
+                setAnalysis(s.analysis);
+                setStyle(s.style);
+                setLyrics(s.lyrics);
+                setCotMode(s.cotMode);
+                setBlendMode(s.blendMode);
+                setAbcScore(s.abcScore);
+                setAbcOrigin(s.abcScore ? 'manual' : 'none');
+                setAbcOffsetSeconds(s.abcOffsetSeconds);
+                setNormalizeLyrics(s.normalizeLyrics);
+                setLyricsKana(s.lyricsKana);
+            }
+            setGenTask({ status: 'processing' });
+            setCompletedSteps(new Set(s ? ['upload', 'lyrics', 'score', 'generate'] : ['upload', 'generate']));
+            setStep('generate');
+            followGeneration(job.taskId, s);
+        }
+        return () => stopWatch.current?.();
+    }, [followGeneration]);
 
     const cancelActiveTask = useCallback(async () => {
         const taskId = activeTaskId.current;
-        if (!taskId) return;
-        await fetch(`${API_BASE_URL}/task/${taskId}/cancel`, { method: 'POST' }).catch(() => undefined);
+        if (taskId) await apiClient.post(`/task/${taskId}/cancel`, {}).catch(() => undefined);
     }, []);
 
     const advance = (from: Step, to: Step) => {
@@ -473,86 +437,88 @@ const YuE2StudioTab: React.FC = () => {
     };
 
     // ── Step 1: upload + analysis ────────────────────────────────────────────
-    const handleFile = useCallback(async (file: File) => {
-        // 前の曲のポーリングを打ち切り、ステップも最初からやり直させる
-        // (残したままだと ABC 譜なしで「生成 & ミックス」へ飛べてしまう)。
-        sessionRef.current += 1;
+    const handleFile = async (file: File) => {
+        if (isUploading) return;
+        if (busy) {
+            setUploadError('処理中です。音源を替えるときは、先に実行中の処理を中断してください。');
+            return;
+        }
+        // ステップを最初からやり直させる (残したままだと ABC 譜なしで「生成 & ミックス」へ飛べてしまう)。
         setCompletedSteps(new Set(['upload']));
         setIsUploading(true);
         setUploadError(null);
         setAnalysis(null);
         setAbcScore('');
         setAbcOrigin('none');
+        setAbcOffsetSeconds(null);
         setTranscribeTask(null);
         setPlanTask(null);
         setGenTask(null);
+        setGenError(null);
         try {
             const form = new FormData();
             form.append('audio', file);
-            const res = await fetch(`${API_BASE_URL}/api/yue2/upload`, { method: 'POST', body: form });
-            if (!res.ok) throw new Error(await readError(res));
-            setAnalysis(await res.json());
-        } catch (e: any) {
-            setUploadError(e.message ?? String(e));
+            setAnalysis(await apiClient.upload<Analysis>('/api/yue2/upload', form));
+        } catch (e) {
+            setUploadError(message(e));
         } finally {
             setIsUploading(false);
         }
-    }, []);
+    };
 
     // ── Step 3: SheetSage2 transcription ─────────────────────────────────────
     const startTranscribe = async () => {
-        if (!analysis) return;
-        const session = sessionRef.current;
+        if (!analysis || busy) return;
         setTranscribeTask({ status: 'processing', progress: 0, stage: '採譜を開始します' });
         try {
-            const { task_id } = await postJson<{ task_id: string }>('/api/yue2/transcribe', {
+            const { task_id } = await apiClient.post<{ task_id: string }>('/api/yue2/transcribe', {
                 upload_id: analysis.upload_id,
                 melody_only: cotMode !== 'full',
                 adopt_instrumental_melody: true,
                 lyrics: lyrics.trim() || null,
                 style: style.trim() || null,
             });
-            const done = await pollTask<TranscribeResult>(task_id, t => setTranscribeTask(t), session);
-            if (done?.status === 'completed' && done.result) {
-                setAbcScore(done.result.abc_score);
+            follow<TranscribeResult>(task_id, setTranscribeTask, result => {
+                setAbcScore(result.abc_score);
                 setAbcOrigin('sheetsage2');
-                setAbcOffsetSeconds(done.result.abc_offset_seconds ?? null);
-            }
-        } catch (e: any) {
-            setTranscribeTask({ status: 'failed', error: e.message ?? String(e) });
+                setAbcOffsetSeconds(result.abc_offset_seconds ?? null);
+            });
+        } catch (e) {
+            setTranscribeTask({ status: 'failed', error: message(e) });
         }
     };
 
     // ── Step 3: YuE2 planner ─────────────────────────────────────────────────
     const startPlan = async () => {
-        const session = sessionRef.current;
+        if (busy) return;
         setPlanTask({ status: 'processing', progress: 0, stage: 'プラン生成を開始します' });
         try {
-            const { task_id } = await postJson<{ task_id: string }>('/api/yue2/plan', {
+            const { task_id } = await apiClient.post<{ task_id: string }>('/api/yue2/plan', {
                 style, lyrics, cot_mode: cotMode === 'off' ? 'melody' : cotMode,
                 seed: seedText.trim() === '' ? null : Number(seedText),
                 instrumental_upload_id: analysis?.upload_id ?? null,
                 normalize_lyrics: normalizeLyrics,
                 lyrics_kana: lyricsKana,
             });
-            const done = await pollTask<PlanResult>(task_id, t => setPlanTask(t), session);
-            if (done?.status === 'completed' && done.result) {
-                setAbcScore(done.result.abc_score);
+            follow<PlanResult>(task_id, setPlanTask, result => {
+                setAbcScore(result.abc_score);
                 setAbcOrigin('planner');
                 setAbcOffsetSeconds(null);
-            }
-        } catch (e: any) {
-            setPlanTask({ status: 'failed', error: e.message ?? String(e) });
+            });
+        } catch (e) {
+            setPlanTask({ status: 'failed', error: message(e) });
         }
     };
 
     // ── Step 4: generate ─────────────────────────────────────────────────────
     /** newSeed: 「別シードで再生成」用。シード欄の値を使わず、サーバーにランダムに選ばせる。 */
     const startGenerate = async (newSeed = false) => {
-        const session = sessionRef.current;
+        if (busy) return;
+        const before = genTask;
+        setGenError(null);
         setGenTask({ status: 'processing', progress: 0, stage: 'YuE2 生成を開始します' });
         try {
-            const { task_id } = await postJson<{ task_id: string }>('/api/yue2/generate', {
+            const { task_id } = await apiClient.post<{ task_id: string }>('/api/yue2/generate', {
                 style, lyrics, cot_mode: cotMode,
                 abc_score: cotMode === 'off' ? null : (abcScore.trim() || null),
                 seed: newSeed || seedText.trim() === '' ? null : Number(seedText),
@@ -571,20 +537,21 @@ const YuE2StudioTab: React.FC = () => {
                 tempo_correction: tempoCorrection,
                 abc_offset_seconds: abcOffsetSeconds,
             });
-            setGenTaskId(task_id);
-            await pollTask<GenerateResult>(task_id, t => setGenTask(t), session);
-        } catch (e: any) {
-            setGenTask({ status: 'failed', error: e.message ?? String(e) });
+            followGeneration(task_id, { analysis, style, lyrics, cotMode, blendMode, abcScore, abcOffsetSeconds, normalizeLyrics, lyricsKana });
+        } catch (e) {
+            setGenTask(before?.status === 'completed' ? before : null);
+            setGenError(message(e));
         }
     };
 
     // ── Remix: re-overlay the existing vocal stem (CPU, seconds) ────────────
+    // 歌詞・譜面・時刻差は送らない。欄を書き換えた後でも、生成したときのものが使われる。
     const startRemix = async () => {
         if (!genTaskId) return;
         setRemixing(true);
         setRemixError(null);
         try {
-            const data = await postJson<RemixResult>('/api/yue2/remix', {
+            const data = await apiClient.post<RemixResult>('/api/yue2/remix', {
                 task_id: genTaskId,
                 vocal_gain: vocalGain,
                 vocal_offset: vocalOffset,
@@ -594,15 +561,12 @@ const YuE2StudioTab: React.FC = () => {
                 master,
                 align_mode: alignMode,
                 tempo_correction: tempoCorrection,
-                abc_offset_seconds: abcOffsetSeconds,
-                lyrics: lyrics.trim() || null,
-                abc_score: cotMode === 'off' ? null : (abcScore.trim() || null),
             });
             setGenTask(prev => (prev && prev.result)
-                ? { ...prev, result: { ...prev.result, audio_url: data.audio_url, lossless_url: data.lossless_url, sample_rate: data.sample_rate, mix: data.mix, warnings: data.warnings } }
+                ? { ...prev, result: { ...prev.result, audio_url: data.audio_url, lossless_url: data.lossless_url, aligned_vocal_url: data.aligned_vocal_url, sample_rate: data.sample_rate, mix: data.mix, warnings: data.warnings } }
                 : prev);
-        } catch (e: any) {
-            setRemixError(e.message ?? String(e));
+        } catch (e) {
+            setRemixError(message(e));
         } finally {
             setRemixing(false);
         }
@@ -611,7 +575,6 @@ const YuE2StudioTab: React.FC = () => {
     const install = health?.install;
     const yue2Ready = !!install?.yue2_ready;
     const sheetSageReady = !!install?.sheetsage2_ready;
-    const busy = transcribeTask?.status === 'processing' || planTask?.status === 'processing' || genTask?.status === 'processing';
     const genResult = genTask?.status === 'completed' ? genTask.result : undefined;
 
     // ── Render ───────────────────────────────────────────────────────────────
@@ -647,13 +610,17 @@ const YuE2StudioTab: React.FC = () => {
                         <Zap className="w-3.5 h-3.5 text-emerald-400" /> 実行環境
                     </p>
                     <button onClick={() => refreshHealth(true)} disabled={healthLoading}
-                        className="text-[10px] text-slate-500 hover:text-emerald-400 flex items-center gap-1 disabled:opacity-50">
+                        className="text-[10px] text-slate-400 hover:text-emerald-400 flex items-center gap-1 disabled:opacity-50">
                         <RefreshCw className={`w-3 h-3 ${healthLoading ? 'animate-spin' : ''}`} /> 再診断
                     </button>
                 </div>
 
+                {healthError && (
+                    <p className="text-xs text-amber-400">実行環境を確認できませんでした（{healthError}）。バックエンドが起動しているか確かめて「再診断」を押してください。</p>
+                )}
+
                 <div className="flex flex-wrap gap-2">
-                    {[
+                    {install && [
                         { label: 'YuE2-3B', ok: yue2Ready },
                         { label: 'SheetSage2 (採譜)', ok: sheetSageReady },
                     ].map(item => (
@@ -694,7 +661,7 @@ const YuE2StudioTab: React.FC = () => {
                     <React.Fragment key={s.key}>
                         <StepBadge step={s} active={step === s.key} done={completedSteps.has(s.key)}
                             onClick={() => { if (completedSteps.has(s.key)) setStep(s.key); }} />
-                        {i < STEPS.length - 1 && <ChevronRight className="w-3 h-3 text-slate-600 shrink-0" />}
+                        {i < STEPS.length - 1 && <ChevronRight className="w-3 h-3 text-slate-400 shrink-0" />}
                     </React.Fragment>
                 ))}
             </div>
@@ -716,7 +683,7 @@ const YuE2StudioTab: React.FC = () => {
                             ${isDragging ? 'border-emerald-400 bg-emerald-900/20 scale-[1.01]' : 'border-slate-700 hover:border-emerald-600/50 hover:bg-emerald-900/5'}`}
                     >
                         <input ref={fileInputRef} type="file" accept="audio/*,.mp3,.wav,.flac,.ogg,.aac,.m4a" className="hidden"
-                            onChange={e => { const f = e.target.files?.[0]; if (f) handleFile(f); }} />
+                            onChange={e => { const f = e.target.files?.[0]; e.target.value = ''; if (f) handleFile(f); }} />
                         {isUploading ? (
                             <div className="flex flex-col items-center gap-3">
                                 <RefreshCw className="w-10 h-10 text-emerald-400 animate-spin" />
@@ -724,9 +691,9 @@ const YuE2StudioTab: React.FC = () => {
                             </div>
                         ) : (
                             <div className="flex flex-col items-center gap-3">
-                                <Upload className="w-10 h-10 text-slate-500" />
+                                <Upload className="w-10 h-10 text-slate-400" />
                                 <p className="text-base font-bold text-slate-300">インスト音源をドロップ、またはクリックして選択</p>
-                                <p className="text-xs text-slate-500">MP3 / WAV / FLAC / OGG / AAC / M4A · 最大 200MB</p>
+                                <p className="text-xs text-slate-400">MP3 / WAV / FLAC / OGG / AAC / M4A · 最大 200MB</p>
                             </div>
                         )}
                     </div>
@@ -740,11 +707,11 @@ const YuE2StudioTab: React.FC = () => {
                                 {[
                                     { label: 'BPM', value: analysis.bpm.toFixed(1) },
                                     { label: 'Key', value: analysis.key },
-                                    { label: '尺', value: secondsToClock(analysis.duration) },
+                                    { label: '尺', value: clock(analysis.duration) },
                                     { label: 'Chords', value: analysis.chords.slice(0, 4).join(' / ') || '—' },
                                 ].map(kv => (
                                     <div key={kv.label} className="bg-slate-900/50 border border-emerald-500/10 rounded-xl p-3 text-center">
-                                        <p className="text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-0.5">{kv.label}</p>
+                                        <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-0.5">{kv.label}</p>
                                         <p className="text-sm font-black text-emerald-400 truncate">{kv.value}</p>
                                     </div>
                                 ))}
@@ -762,7 +729,7 @@ const YuE2StudioTab: React.FC = () => {
                             setBlendMode(m => (m === 'hybrid' ? 'reimagine' : m));
                             advance('upload', 'lyrics');
                         }}
-                            className="text-xs text-slate-500 hover:text-slate-300 underline underline-offset-2 transition-colors">
+                            className="text-xs text-slate-400 hover:text-slate-300 underline underline-offset-2 transition-colors">
                             インストなしで新曲として生成する →
                         </button>
                     </div>
@@ -782,7 +749,7 @@ const YuE2StudioTab: React.FC = () => {
                                         ? 'border-emerald-500 bg-emerald-900/20 shadow-md shadow-emerald-500/10'
                                         : 'border-slate-700/50 bg-slate-900/30 hover:border-emerald-600/40'}`}>
                                     <p className="text-xs font-bold text-slate-200">{p.name}</p>
-                                    <p className="text-[10px] text-slate-500 mt-0.5 line-clamp-2">{p.description}</p>
+                                    <p className="text-[10px] text-slate-400 mt-0.5 line-clamp-2">{p.description}</p>
                                 </button>
                             ))}
                         </div>
@@ -791,7 +758,7 @@ const YuE2StudioTab: React.FC = () => {
                     <div>
                         <label className="block text-xs font-bold text-slate-400 uppercase tracking-widest mb-1.5">
                             スタイルプロンプト <span className="text-red-400">*</span>
-                            <span className="text-slate-500 font-normal normal-case ml-2">言語・ジャンル・声質・楽器を英語で（BPM は解析値を自動付与。キーは ABC 譜の K: が優先）</span>
+                            <span className="text-slate-400 font-normal normal-case ml-2">言語・ジャンル・声質・楽器を英語で（BPM は解析値を自動付与。キーは ABC 譜の K: が優先）</span>
                         </label>
                         <input value={style} onChange={e => setStyle(e.target.value)}
                             placeholder="例: Japanese, bright female vocal, anime pop, electric piano"
@@ -800,7 +767,7 @@ const YuE2StudioTab: React.FC = () => {
 
                     <div>
                         <label className="block text-xs font-bold text-slate-400 uppercase tracking-widest mb-1.5">
-                            歌詞 <span className="text-slate-500 font-normal normal-case">[Verse] / [Chorus] などのセクションタグを付ける</span>
+                            歌詞 <span className="text-slate-400 font-normal normal-case">[Verse] / [Chorus] などのセクションタグを付ける</span>
                         </label>
                         <textarea value={lyrics} onChange={e => setLyrics(e.target.value)} rows={12}
                             className="w-full bg-slate-900/50 border border-slate-700 rounded-xl px-4 py-3 text-sm text-slate-200 focus:outline-none focus:border-emerald-500/60 transition-colors font-mono resize-y" />
@@ -831,7 +798,7 @@ const YuE2StudioTab: React.FC = () => {
                                             onChange={() => setCotMode(opt.val)} className="mt-0.5 accent-emerald-500" />
                                         <span>
                                             <span className="text-xs font-bold text-slate-200 block">cot = &quot;{opt.label}&quot;</span>
-                                            <span className="text-[10px] text-slate-500">{opt.desc}</span>
+                                            <span className="text-[10px] text-slate-400">{opt.desc}</span>
                                         </span>
                                     </label>
                                 ))}
@@ -853,7 +820,7 @@ const YuE2StudioTab: React.FC = () => {
                                             onChange={() => setBlendMode(opt.val)} className="mt-0.5 accent-emerald-500" />
                                         <span>
                                             <span className="text-xs font-bold text-slate-200 block">{opt.label}</span>
-                                            <span className="text-[10px] text-slate-500">{opt.desc}</span>
+                                            <span className="text-[10px] text-slate-400">{opt.desc}</span>
                                         </span>
                                     </label>
                                 ))}
@@ -873,7 +840,7 @@ const YuE2StudioTab: React.FC = () => {
                             )}
 
                             <div className="mt-3">
-                                <label className="block text-[10px] text-slate-500 mb-1">シード（空欄でランダム・同じ値で再現）</label>
+                                <label className="block text-[10px] text-slate-400 mb-1">シード（空欄でランダム・同じ値で再現）</label>
                                 <input value={seedText} onChange={e => setSeedText(e.target.value.replace(/[^0-9]/g, ''))}
                                     placeholder="831001"
                                     className="w-full bg-slate-900/50 border border-slate-700 rounded-lg px-3 py-1.5 text-xs font-mono text-slate-200 focus:outline-none focus:border-emerald-500/60" />
@@ -896,14 +863,14 @@ const YuE2StudioTab: React.FC = () => {
                         <p className="text-xs text-slate-400">
                             YuE2 は ABC 記譜法の譜面を土台に歌を合成します。<strong className="text-slate-300">インストのメロディを引き継ぐなら SheetSage2 で採譜</strong>、
                             新曲なら <strong className="text-slate-300">YuE2 プランナ</strong>で生成します。どちらも下のエディタで修正できます。
-                            <span className="block mt-1 text-slate-500">cot = off を選んだ場合はこのステップを飛ばせます。</span>
+                            <span className="block mt-1 text-slate-400">cot = off を選んだ場合はこのステップを飛ばせます。</span>
                         </p>
                     </div>
 
                     <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
                         <div className="bg-slate-900/40 border border-slate-700/50 rounded-xl p-4 space-y-2">
                             <p className="text-xs font-bold text-slate-300">① インストを採譜 (SheetSage2)</p>
-                            <p className="text-[10px] text-slate-500">
+                            <p className="text-[10px] text-slate-400">
                                 アップロードしたインストからメロディ譜を書き起こします。GPU を使い数分かかります。
                             </p>
                             <button onClick={startTranscribe}
@@ -929,7 +896,7 @@ const YuE2StudioTab: React.FC = () => {
 
                         <div className="bg-slate-900/40 border border-slate-700/50 rounded-xl p-4 space-y-2">
                             <p className="text-xs font-bold text-slate-300">② YuE2 プランナで譜面を生成</p>
-                            <p className="text-[10px] text-slate-500">
+                            <p className="text-[10px] text-slate-400">
                                 歌詞とスタイルから YuE2 自身がメロディ（cot=full ならコードも）を作ります。
                                 実行するとエディタの内容は新しい譜面で置き換わります。
                             </p>
@@ -956,7 +923,7 @@ const YuE2StudioTab: React.FC = () => {
                     <div>
                         <div className="flex items-center justify-between mb-1.5">
                             <label className="text-xs font-bold text-slate-400 uppercase tracking-widest">ABC スコア（編集可）</label>
-                            <span className="text-[10px] text-slate-500">
+                            <span className="text-[10px] text-slate-400">
                                 出典: {abcOrigin === 'sheetsage2' ? 'SheetSage2 採譜' : abcOrigin === 'planner' ? 'YuE2 プランナ' : abcOrigin === 'manual' ? '手動編集' : '未設定'}
                             </span>
                         </div>
@@ -987,7 +954,7 @@ const YuE2StudioTab: React.FC = () => {
                             { label: 'Key', value: analysis?.key ?? '—' },
                         ].map(kv => (
                             <div key={kv.label} className="bg-slate-900/50 border border-emerald-500/10 rounded-xl p-3 text-center">
-                                <p className="text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-0.5">{kv.label}</p>
+                                <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-0.5">{kv.label}</p>
                                 <p className="text-xs font-black text-emerald-400 truncate">{kv.value}</p>
                             </div>
                         ))}
@@ -995,7 +962,7 @@ const YuE2StudioTab: React.FC = () => {
 
                     {cotMode !== 'off' && (
                         <div className="bg-slate-950/70 border border-slate-700 rounded-xl p-4">
-                            <p className="text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-2">使用する ABC 譜</p>
+                            <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2">使用する ABC 譜</p>
                             <pre className="text-[10px] text-emerald-400/80 font-mono overflow-auto max-h-32 leading-relaxed">{abcScore.slice(0, 1200)}</pre>
                         </div>
                     )}
@@ -1018,6 +985,12 @@ const YuE2StudioTab: React.FC = () => {
                         <p className="text-sm text-slate-400 bg-slate-800/50 border border-slate-700 rounded-lg px-4 py-2">生成を中断しました。</p>
                     )}
 
+                    {genError && (
+                        <p className="p-4 bg-red-900/20 border border-red-500/30 rounded-xl text-sm text-red-400 flex items-center gap-2">
+                            <AlertTriangle className="w-4 h-4 shrink-0" />生成を始められませんでした: {genError}
+                        </p>
+                    )}
+
                     {genTask?.status === 'failed' && (
                         <div className="p-4 bg-red-900/20 border border-red-500/30 rounded-xl space-y-1">
                             <p className="text-sm text-red-400 font-semibold flex items-center gap-2"><AlertTriangle className="w-4 h-4" />生成エラー</p>
@@ -1036,13 +1009,13 @@ const YuE2StudioTab: React.FC = () => {
                                 <span className="text-[9px] font-black uppercase tracking-widest bg-emerald-600/20 border border-emerald-500/30 text-emerald-400 px-2 py-0.5 rounded-full">
                                     {genResult.engine}
                                 </span>
-                                <span className="text-[10px] font-mono text-slate-500">
-                                    seed {genResult.seed} · {genResult.sample_rate.toLocaleString()}Hz · {secondsToClock(genResult.audio_seconds)} · 所要 {genResult.processing_time}s
+                                <span className="text-[10px] font-mono text-slate-400">
+                                    seed {genResult.seed} · {genResult.sample_rate.toLocaleString()}Hz · {clock(genResult.audio_seconds)} · 所要 {genResult.processing_time}s
                                 </span>
                             </div>
 
                             <div className="p-3 bg-emerald-900/10 border border-emerald-500/20 rounded-xl space-y-2">
-                                <p className="text-[10px] text-slate-500 font-mono break-all">style: {genResult.style_used}</p>
+                                <p className="text-[10px] text-slate-400 font-mono break-all">style: {genResult.style_used}</p>
                                 <WarningList items={genResult.warnings} />
                             </div>
 
@@ -1051,7 +1024,7 @@ const YuE2StudioTab: React.FC = () => {
                                     <div className="flex flex-wrap items-center justify-between gap-2">
                                         <p className="text-xs font-bold text-slate-300">再ミックス(再生成なし・数秒)</p>
                                         {genResult.mix && (
-                                            <span className="text-[10px] font-mono text-slate-500">
+                                            <span className="text-[10px] font-mono text-slate-400">
                                                 先頭トリム {String(genResult.mix.trimmed_lead_seconds ?? 0)}s ·
                                                 歌声カバー {String(genResult.mix.vocal_coverage_seconds ?? '?')}s / {String(genResult.mix.mixed_seconds ?? '?')}s ·
                                                 gain ×{String(genResult.mix.total_gain ?? 1)}
@@ -1076,17 +1049,25 @@ const YuE2StudioTab: React.FC = () => {
                             )}
 
                             <div className="space-y-2">
-                                <AudioPlayer key={genResult.audio_url} url={genResult.audio_url} filename={`yue2_${genResult.seed}.mp3`} color="emerald"
+                                <AudioPlayer url={genResult.audio_url}
                                     label={genResult.blend_mode === 'vocal_only' ? '歌声ステム'
                                         : genResult.blend_mode === 'reimagine' ? '完成曲（YuE2 フル 48kHz）'
-                                            : '完成曲（元インスト + YuE2 ボーカル）'} />
+                                            : '完成曲（元インスト + YuE2 ボーカル）'}
+                                    files={[
+                                        { url: genResult.audio_url, name: `yue2_${genResult.seed}`, label: '保存' },
+                                        ...(genResult.lossless_url !== genResult.audio_url
+                                            ? [{ url: genResult.lossless_url, name: `yue2_${genResult.seed}`, label: '劣化なしで保存' }] : []),
+                                    ]} />
                                 {genResult.vocal_url && genResult.blend_mode !== 'vocal_only' && (
-                                    <AudioPlayer url={genResult.vocal_url} filename={`yue2_${genResult.seed}_vocal.mp3`} color="teal"
-                                        label="歌声ステム（DAW用）" />
+                                    <AudioPlayer url={genResult.vocal_url} label="歌声ステム（DAW用）"
+                                        files={[
+                                            { url: genResult.vocal_url, name: `yue2_${genResult.seed}_vocal`, label: '分離したまま' },
+                                            { url: genResult.aligned_vocal_url, name: `yue2_${genResult.seed}_vocal_aligned`, label: 'インストの位置に合わせたもの' },
+                                        ]} />
                                 )}
                                 {genResult.blend_mode !== 'reimagine' && (
-                                    <AudioPlayer url={genResult.master_url} filename={`yue2_${genResult.seed}_yue2full.flac`} color="teal"
-                                        label="YuE2 オリジナル出力（48kHz FLAC・伴奏込み）" />
+                                    <AudioPlayer url={genResult.master_url} label="YuE2 オリジナル出力（48kHz・伴奏込み）"
+                                        files={[{ url: genResult.master_url, name: `yue2_${genResult.seed}_yue2full`, label: '保存' }]} />
                                 )}
                             </div>
 

@@ -63,7 +63,7 @@ export const VocalStudioUpload: React.FC<VocalStudioUploadProps> = ({
                             <Upload className="w-8 h-8" />
                         </div>
                         <p className="text-slate-300 font-medium">インスト音源をアップロード</p>
-                        <p className="text-sm text-slate-500">MP3, WAV, M4A に対応</p>
+                        <p className="text-sm text-slate-400">MP3, WAV, M4A に対応</p>
                     </div>
                 )}
             </div>

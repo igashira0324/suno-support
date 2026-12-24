@@ -64,7 +64,7 @@ export const SongStudioUpload: React.FC<SongStudioUploadProps> = ({
                             <Upload className="w-7 h-7" />
                         </div>
                         <p className="text-slate-200 font-medium">インスト音源をアップロード</p>
-                        <p className="text-sm text-slate-500">MP3, WAV, FLAC, M4A に対応</p>
+                        <p className="text-sm text-slate-400">MP3, WAV, FLAC, M4A に対応</p>
                     </div>
                 )}
             </div>
@@ -80,7 +80,7 @@ export const SongStudioUpload: React.FC<SongStudioUploadProps> = ({
                 <h3 className="text-sm font-bold text-slate-300 mb-3 flex items-center gap-2">
                     <Mic className="w-4 h-4 text-amber-400" />
                     参照声
-                    <span className="text-[10px] font-normal text-slate-500">任意 / 声質変換 (Seed-VC)</span>
+                    <span className="text-[10px] font-normal text-slate-400">任意 / 声質変換 (Seed-VC)</span>
                 </h3>
                 <div className={dropClass(!!referenceFile)}>
                     <input
@@ -110,7 +110,7 @@ export const SongStudioUpload: React.FC<SongStudioUploadProps> = ({
                                 <Mic className="w-6 h-6" />
                             </div>
                             <p className="text-slate-300 font-medium">声質の参照音源をアップロード</p>
-                            <p className="text-xs text-slate-500">
+                            <p className="text-xs text-slate-400">
                                 {useVoiceConversion ? '声質変換 ON' : '未指定なら AI の歌声のまま'}
                             </p>
                         </div>

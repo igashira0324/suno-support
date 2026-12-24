@@ -2,7 +2,7 @@ import React from 'react';
 import { Download, Mic2, Music2, CheckCircle2 } from 'lucide-react';
 
 interface ResultCardProps {
-    file: { url: string; label: string };
+    file: { url: string; label: string; format?: string };
     index: number;
     generatedTitle?: string;
     onDownload: (url: string, filename: string) => void;
@@ -17,6 +17,8 @@ export const ResultCard: React.FC<ResultCardProps> = ({
     onStartVoiceChange
 }) => {
     const title = generatedTitle || file.label || `Generated Song ${index + 1}`;
+    // WAV を .mp3 の名前で保存すると、開けないアプリがある
+    const extension = file.format || file.url.match(/\.(mp3|wav|flac|m4a|ogg)(?=\?|$)/i)?.[1]?.toLowerCase() || 'mp3';
 
     return (
         <article className="group rounded-2xl border border-white/10 bg-slate-900/70 backdrop-blur-xl overflow-hidden hover:border-indigo-500/40 transition-all">
@@ -40,7 +42,7 @@ export const ResultCard: React.FC<ResultCardProps> = ({
 
                     <div className="flex gap-2 flex-shrink-0">
                         <button
-                            onClick={() => onDownload(file.url, `${title}_${index + 1}.mp3`)}
+                            onClick={() => onDownload(file.url, `${title}_${index + 1}.${extension}`)}
                             className="p-2 rounded-lg bg-slate-800 text-slate-400 hover:text-white hover:bg-slate-700 transition-all"
                             title="Download"
                         >

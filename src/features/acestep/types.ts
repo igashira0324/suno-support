@@ -12,11 +12,14 @@ export interface AceStepState {
     sample_mode: boolean;
     sample_query: string;
     isGenerating: boolean;
+    jobKind: 'overlay' | 'engine' | null;     // 走らせている生成の種類。画面で選んでいるモードとは限らない
     taskId: string | null;
-    status: 'idle' | 'starting' | 'queued' | 'running' | 'completed' | 'failed' | 'processing';
-    progress: number;
+    status: 'idle' | 'starting' | 'processing' | 'completed' | 'failed' | 'cancelled';
+    progress: number;                // サーバーが知らせた進み具合 (0〜100)
+    stage: string;                   // いま何をしているか (画面に出す文)
     output_files: any[];
     error: string | null;
+    notice: string | null;           // 失敗ではないが知らせておくこと (声質変換だけ失敗した、など)
     imageFile: File | null;
     isAnalyzing: boolean;
     theme: string;
@@ -29,6 +32,7 @@ export interface AceStepState {
     audio_cover_strength: number;
     coverLyricsMode: 'custom' | 'extract';
     isExtractingLyrics: boolean;
+    isStructuringLyrics: boolean;
     useAdg: boolean;
     referenceAudioSourceType: 'upload' | 'url';
     referenceAudioUrl: string;
@@ -41,7 +45,7 @@ export interface AceStepState {
     useRandomSeed: boolean;
     legoTrackName: string;
     // Vocal-overlay mode: preserve original instrumental exactly, layer AI vocals on top
-    vocalGain: number;
+    vocalLevelDb: number;
     masterOverlay: boolean;
     // Vocal-overlay voice conversion (Seed-VC): replace the AI-drafted vocal's timbre
     // with a user-supplied reference voice, keeping the AI-composed melody/pitch intact.
@@ -53,6 +57,8 @@ export interface AceStepState {
     // digits in kana; lyricsScriptOverlay chooses what the model sees (kanji as-is / all kana / romaji).
     normalizeLyricsOverlay: boolean;
     lyricsScriptOverlay: 'auto' | 'kana' | 'romaji';
+    // サビが歌詞の 2 倍の長さのとき、同じ歌詞を 2 回歌う (区間ごとに作るときだけ)
+    repeatChorusOverlay: boolean;
     // 歌付与は種で出来が大きく変わるので、複数テイクを作ってサーバーが採点し、最良のものをミックスする。
     overlayTakes: number;
     // sections: 歌詞のセクションごとに作って良いテイクをつなぐ (時間はかかるが歌詞を多く歌える)。whole: 曲全体を一度に作る。
@@ -74,6 +80,18 @@ export interface AceStepState {
     processingTime?: number;
     isAceStepReady: boolean;
     healthError: string | null;
+    // ACE-Step が読み込んでいるモデル。読み込んでいないモデルを指定しても断られず、別のモデルで生成される。null = 不明。
+    loadedModels: string[] | null;
+}
+
+// 履歴の 1 件。歌付与 (overlay) と、そのほかの生成 (engine)。
+export interface PastRun {
+    kind: 'overlay' | 'engine';
+    taskId: string;
+    created: number;                 // epoch 秒
+    title: string;
+    detail: string;
+    files: { url: string; label: string; format?: string }[];   // overlay は開くときに取りに行くので空
 }
 
 // 歌付与の 1 テイク分の採点結果 (server/take_scoring.py)。
@@ -118,19 +136,39 @@ export interface OverlaySection {
     in_key?: number | null;
 }
 
+/** 歌付与が、歌詞の各セクションを歌う位置 (始める前の下調べ)。 */
+export interface OverlayPlan {
+    placement: 'map' | 'lyrics';     // 曲の構成から / 構成が読めず歌詞の量から
+    bpm: number | null;
+    duration: number;
+    audio_url: string;
+    sections: {
+        label: string;
+        row: number | null;          // このタグが歌詞の何行目か (0 始まり)
+        start: number;
+        end: number;
+        first_line: string;
+        n_lines: number;
+        times: number;               // 歌詞を何回歌うか
+        timed: boolean;              // 時刻がタグで指定してある
+        ignored: boolean;            // 指定した時刻が前後の順番に合わず、使わなかった
+    }[];
+}
+
 export interface OverlayResult {
     taskId: string;
     takes: OverlayTake[];
     selectedTake: number | null;
     mode: 'sections' | 'whole';
     sections: OverlaySection[] | null;
-    sectionPlacement: 'guide' | 'lyrics' | null;   // 区間の位置を下歌から決めたか、歌詞の量から割り振ったか
+    sectionPlacement: 'map' | 'guide' | 'lyrics' | null;   // 区間の位置を曲の構成・下歌・歌詞の量のどれから決めたか
     matchedLines: number | null;
     totalLines: number | null;
 }
 
 export interface VoiceChangeState {
     activeIndex: number | null;
+    source: string | null;           // 分離した音源の URL。同じ音源で開き直したときは、分離をやり直さない
     status: 'idle' | 'separating' | 'ready' | 'converting' | 'done' | 'failed';
     taskId: string | null;
     progress: number;

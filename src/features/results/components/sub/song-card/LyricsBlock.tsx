@@ -22,11 +22,11 @@ export const LyricsBlock: React.FC<LyricsBlockProps> = ({
     return (
         <div className="mb-8">
             <div className="flex items-center justify-between mb-2">
-                <label className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
+                <label className="text-xs font-semibold text-slate-400 uppercase tracking-wider">
                     {instrumental ? 'Structure Metatags' : 'Lyrics & Metatags'}
                 </label>
                 <div className="flex items-center gap-2">
-                    <span className={`text-[10px] ${content.length > limit ? 'text-red-400 font-bold' : 'text-slate-500'}`}>
+                    <span className={`text-[10px] ${content.length > limit ? 'text-red-400 font-bold' : 'text-slate-400'}`}>
                         {content.length}/{limit}
                     </span>
                     <CopyButton text={formatContent(content)} label="歌詞・構成をコピー" />

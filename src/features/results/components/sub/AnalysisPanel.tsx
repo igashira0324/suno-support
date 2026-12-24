@@ -16,7 +16,7 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({ data }) => {
             <p className="text-slate-300 leading-relaxed mb-4">{data.analysis}</p>
             
             {data.tokenUsage && (
-                <div className="mt-4 pt-4 border-t border-slate-800 flex items-center gap-4 text-xs text-slate-500">
+                <div className="mt-4 pt-4 border-t border-slate-800 flex items-center gap-4 text-xs text-slate-400">
                     <span className="font-semibold text-slate-400">📊 Token Usage:</span>
                     <span>Prompt: <span className="text-amber-400 font-mono">{data.tokenUsage.promptTokenCount.toLocaleString()}</span></span>
                     <span>Response: <span className="text-emerald-400 font-mono">{data.tokenUsage.candidatesTokenCount.toLocaleString()}</span></span>
@@ -26,7 +26,7 @@ export const AnalysisPanel: React.FC<AnalysisPanelProps> = ({ data }) => {
 
             {data.sources && data.sources.length > 0 && (
                 <div className="mt-4 pt-4 border-t border-slate-800">
-                    <div className="flex items-center gap-2 mb-2 text-slate-500 text-xs font-bold uppercase tracking-widest">
+                    <div className="flex items-center gap-2 mb-2 text-slate-400 text-xs font-bold uppercase tracking-widest">
                         <ExternalLink className="w-3 h-3" />
                         参考ソース
                     </div>
