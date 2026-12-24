@@ -4,6 +4,9 @@ OpenUtau の GUI を介さず、音源フォルダの ONNX を onnxruntime で�
 
     linguistic.onnx → dur.onnx → pitch.onnx → variance.onnx → acoustic.onnx → vocoder
 
+モデルと音素表の場所は、音源の dsconfig.yaml (と dsdur / dspitch / dsvariance の dsconfig.yaml) から読む。
+linguistic が 1 つの音源 (コシラズ) でも、段ごとに分かれた多言語の音源 (CHiAKi) でも同じように歌う。
+
 入力は「絶対時刻つきの音符 + モーラ」の列 (SungNote)。楽譜どおりの時刻に歌わせるため、
 OpenUtau の DiffSinger phonemizer と同じ規約で「語」を組む:
 
@@ -15,7 +18,9 @@ OpenUtau の DiffSinger phonemizer と同じ規約で「語」を組む:
 """
 from __future__ import annotations
 
+import json
 import logging
+import os
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -50,6 +55,7 @@ PITCH_ATTEMPTS = 3
 
 # variance.onnx が予測し acoustic.onnx が受け取りうる歌唱パラメータ (音源ごとに有無が違う)。
 VARIANCE_PARAMS = ("energy", "breathiness", "voicing", "tension")
+STAGES = ("dur", "pitch", "variance")
 
 
 class DiffSingerNotInstalled(RuntimeError):
@@ -75,25 +81,61 @@ class _Word:
 
 
 class DiffSingerVoice:
-    """音源 1 つぶんの辞書と ONNX セッション。セッションは初回の合成時に読み込む。"""
+    """音源 1 つぶんの辞書と ONNX セッション。セッションは初回の合成時に読み込む。
 
-    def __init__(self, voicebank_dir: Path, vocoder_path: Path) -> None:
+    vocoder_path を省くと、音源に入っているボコーダー (dsconfig.yaml の vocoder) を使う。
+    language は多言語の音源で歌う言語、stage_steps は段ごとの拡散の段数 ({"pitch": 10} など。省いた段は render の steps)。
+    """
+
+    def __init__(self, voicebank_dir: Path, vocoder_path: Optional[Path] = None, *, language: str = "ja",
+                 stage_steps: Optional[Dict[str, int]] = None) -> None:
         self.dir = Path(voicebank_dir)
-        self.vocoder_path = Path(vocoder_path)
-        self._sessions: Dict[str, object] = {}
+        self.vocoder_path = Path(vocoder_path) if vocoder_path else None
+        self.language = language
+        self.stage_steps = dict(stage_steps or {})
+        self._sessions: Dict[Path, object] = {}
         self._lock = threading.Lock()
         self._loaded = False
 
     # ── 導入状況 ────────────────────────────────────────────────────────────
+    def _files(self) -> Dict[str, Path]:
+        """設定に書いてあるファイルの場所。linguistic と音素表は段ごとに引く (同じファイルを指していてよい)。"""
+        def read(folder: Path) -> dict:
+            path = folder / "dsconfig.yaml"
+            return (yaml.safe_load(path.read_text(encoding="utf-8")) or {}) if path.exists() else {}
+
+        def at(folder: Path, name: str) -> Path:
+            return Path(os.path.normpath(folder / name))
+        root = read(self.dir)
+        files = {"config": self.dir / "dsconfig.yaml", "acoustic": at(self.dir, root.get("acoustic", "acoustic.onnx")),
+                 "phonemes_acoustic": at(self.dir, root.get("phonemes", "phonemes.txt"))}
+        speakers = {"acoustic": (self.dir, root)}
+        for stage in STAGES:
+            folder = self.dir / f"ds{stage}"
+            config = read(folder)
+            files[f"config_{stage}"] = folder / "dsconfig.yaml"
+            files[stage] = at(folder, config.get(stage, f"{stage}.onnx"))
+            files[f"linguistic_{stage}"] = at(folder, config.get("linguistic", "linguistic.onnx"))
+            files[f"phonemes_{stage}"] = at(folder, config.get("phonemes", "phonemes.txt"))
+            speakers[stage] = (folder, config)
+        for stage, (folder, config) in speakers.items():
+            if config.get("speakers"):                          # 多話者の作りの音源。声は 1 人目を使う
+                files[f"speaker_{stage}"] = at(folder, f"{config['speakers'][0]}.emb")
+        if root.get("languages"):
+            files["languages"] = at(self.dir, root["languages"])
+        own = self.dir / "dsdur" / f"dsdict-{self.language}.yaml"
+        files["dictionary"] = own if own.exists() else self.dir / "dsdur" / "dsdict.yaml"
+        files["vocoder"] = self.vocoder_path or self._own_vocoder(root)
+        return files
+
+    def _own_vocoder(self, root: dict) -> Path:
+        folder = self.dir / str(root.get("vocoder", "dsvocoder"))
+        config = folder / "vocoder.yaml"
+        named = (yaml.safe_load(config.read_text(encoding="utf-8")) or {}).get("model") if config.exists() else None
+        return folder / (named or "vocoder.onnx")
+
     def missing_files(self) -> List[str]:
-        required = [
-            self.dir / "dsconfig.yaml", self.dir / "dsmain" / "phonemes.txt",
-            self.dir / "dsmain" / "linguistic.onnx", self.dir / "dsmain" / "acoustic.onnx",
-            self.dir / "dsdur" / "dur.onnx", self.dir / "dsdur" / "dsdict.yaml",
-            self.dir / "dspitch" / "pitch.onnx", self.dir / "dsvariance" / "variance.onnx",
-            self.vocoder_path,
-        ]
-        return [str(p) for p in required if not p.exists()]
+        return [str(p) for p in dict.fromkeys(self._files().values()) if not p.exists()]
 
     def is_ready(self) -> bool:
         return not self.missing_files()
@@ -105,7 +147,8 @@ class DiffSingerVoice:
         missing = self.missing_files()
         if missing:
             raise DiffSingerNotInstalled("DiffSinger の音源が見つかりません: " + ", ".join(missing))
-        config = yaml.safe_load((self.dir / "dsconfig.yaml").read_text(encoding="utf-8"))
+        self.files = self._files()
+        config = yaml.safe_load(self.files["config"].read_text(encoding="utf-8"))
         self.sample_rate = int(config["sample_rate"])
         self.hop_size = int(config["hop_size"])
         self.fps = self.sample_rate / self.hop_size
@@ -113,7 +156,7 @@ class DiffSingerVoice:
         # メルの対数の底。音源 (acoustic) は dsconfig の mel_base、ボコーダーは vocoder.yaml の mel_base
         # (無ければ OpenUtau と同じく 10)。底が違えば換算しないと、高域が 20-30 dB 落ちてこもった声になる
         # (2026-12-10: コシラズは e、コミュニティボコーダーは 10。自然な歌声の再合成で帯域誤差 12 dB → 0.7 dB)。
-        vocoder_yaml = self.vocoder_path.parent / "vocoder.yaml"
+        vocoder_yaml = self.files["vocoder"].parent / "vocoder.yaml"
         vocoder_config = (yaml.safe_load(vocoder_yaml.read_text(encoding="utf-8"))
                           if vocoder_yaml.exists() else {}) or {}
         acoustic_base = str(config.get("mel_base", "10"))
@@ -123,11 +166,12 @@ class DiffSingerVoice:
             self.mel_to_vocoder = float(np.log10(np.e))
         elif acoustic_base == "10" and vocoder_base == "e":
             self.mel_to_vocoder = float(np.log(10.0))
-        phonemes = [line.strip() for line in
-                    (self.dir / "dsmain" / "phonemes.txt").read_text(encoding="utf-8").splitlines()
-                    if line.strip()]
-        self.token_id = {p: i for i, p in enumerate(phonemes)}
-        dsdict = yaml.safe_load((self.dir / "dsdur" / "dsdict.yaml").read_text(encoding="utf-8"))
+        self.token_ids = {stage: self._read_phonemes(self.files[f"phonemes_{stage}"]) for stage in ("acoustic", *STAGES)}
+        self.token_id = self.token_ids["acoustic"]
+        self.language_id = (json.loads(self.files["languages"].read_text(encoding="utf-8")) if "languages" in self.files else {})
+        self.speaker = {stage: np.fromfile(self.files[f"speaker_{stage}"], dtype="<f4")
+                        for stage in ("acoustic", *STAGES) if f"speaker_{stage}" in self.files}
+        dsdict = yaml.safe_load(self.files["dictionary"].read_text(encoding="utf-8"))
         self.vowels = {str(s["symbol"]) for s in dsdict.get("symbols", [])
                        if s.get("type") == "vowel" and str(s["symbol"]) in self.token_id}
         # 書記素 → 音素。同じ書記素に複数の読みがあれば、音源が持つ音素だけで書ける最初のもの。
@@ -141,6 +185,14 @@ class DiffSingerVoice:
                 self.grapheme_phonemes[grapheme] = phones
         self._loaded = True
 
+    @staticmethod
+    def _read_phonemes(path: Path) -> Dict[str, int]:
+        """音素 → 番号。1 行に 1 つの .txt (番号は行の順) か、番号つきの .json。"""
+        text = path.read_text(encoding="utf-8")
+        if path.suffix == ".json":
+            return {str(k): int(v) for k, v in json.loads(text).items()}
+        return {p: i for i, p in enumerate(line.strip() for line in text.splitlines() if line.strip())}
+
     def phonemes_for(self, grapheme: str) -> Optional[List[str]]:
         self._load_dictionary()
         return self.grapheme_phonemes.get(grapheme)
@@ -151,31 +203,27 @@ class DiffSingerVoice:
 
     # ── ONNX ────────────────────────────────────────────────────────────────
     def _session(self, name: str):
+        path = self.files[name]
         with self._lock:
-            if name not in self._sessions:
+            if path not in self._sessions:                      # 段が同じファイルを指していれば、読み込みは 1 回
                 import onnxruntime as ort
 
-                paths = {
-                    "linguistic": self.dir / "dsmain" / "linguistic.onnx",
-                    "dur": self.dir / "dsdur" / "dur.onnx",
-                    "pitch": self.dir / "dspitch" / "pitch.onnx",
-                    "variance": self.dir / "dsvariance" / "variance.onnx",
-                    "acoustic": self.dir / "dsmain" / "acoustic.onnx",
-                    "vocoder": self.vocoder_path,
-                }
                 options = ort.SessionOptions()
                 options.log_severity_level = 3
                 # モデルは小さく CPU で足りる。GPU は YuE2 / ACE-Step に空けておく。
-                self._sessions[name] = ort.InferenceSession(
-                    str(paths[name]), options, providers=["CPUExecutionProvider"])
-            return self._sessions[name]
+                self._sessions[path] = ort.InferenceSession(
+                    str(path), options, providers=["CPUExecutionProvider"])
+            return self._sessions[path]
 
     def _run(self, name: str, feeds: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
         """モデルが宣言している入力だけを渡して実行する (音源ごとに入力の有無が違う)。"""
         session = self._session(name)
         accepted = {i.name for i in session.get_inputs()}
         if "spk_embed" in accepted:
-            raise DiffSingerNotInstalled("話者埋め込みが必要な多話者音源には対応していません。")
+            if name not in self.speaker:
+                raise DiffSingerNotInstalled(f"音源の設定に話者 (speakers) がありません: {name}")
+            length = feeds["ph_midi" if name == "dur" else "f0" if name == "acoustic" else "pitch"].shape[1]
+            feeds = {**feeds, "spk_embed": np.tile(self.speaker[name], (1, length, 1))}
         outputs = [o.name for o in session.get_outputs()]
         values = session.run(outputs, {k: v for k, v in feeds.items() if k in accepted})
         return dict(zip(outputs, values))
@@ -260,7 +308,7 @@ class DiffSingerVoice:
         worst, index, frame = 0.0, 0, 0
         for word in words:
             nucleus = int(ph_dur[index])
-            if word.pitch is not None and (word.phonemes[0] in self.vowels or word.phonemes[0] == "N"):
+            if word.pitch is not None and (word.phonemes[0] in self.vowels or word.phonemes[0].split("/")[-1] == "N"):
                 a = frame + int(0.3 * nucleus)
                 b = max(frame + int(0.9 * nucleus), a + 1)
                 worst = max(worst, abs(float(np.median(pitch[a:b])) - word.pitch))
@@ -269,10 +317,12 @@ class DiffSingerVoice:
         return worst
 
     def render_phrase(self, notes: Sequence[SungNote], *, steps: int = 20,
-                      expressiveness: float = DEFAULT_EXPRESSIVENESS) -> Tuple[np.ndarray, float]:
+                      expressiveness: float = DEFAULT_EXPRESSIVENESS, style=None) -> Tuple[np.ndarray, float]:
         """1 フレーズを歌わせ、(モノラル波形, 波形の先頭が曲のどの時刻か) を返す。
 
         expressiveness はピッチの表現量 (DEFAULT_EXPRESSIVENESS の説明を参照)。
+        style は歌い回しの設計図。曲頭からの秒の列を渡すと値を返す 3 つのメソッドを持つ:
+        pitch(times, 予測した高さ) → 高さ (MIDI)、tension(times) → 声の張りの足し分、gain(times) → 音量 (dB)。
         """
         self._load_dictionary()
         words, phrase_start = self._build_words(notes)
@@ -283,21 +333,29 @@ class DiffSingerVoice:
         word_div = [len(w.phonemes) for w in words]
         # 各音素に最低 1 フレーム。svs_melody が音符の下限を保証するので通常は効かない。
         word_dur = [max(len(w.phonemes), frame(w.end) - frame(w.start)) for w in words]
-        tokens = np.array([[self.token_id[p] for w in words for p in w.phonemes]], dtype=np.int64)
+        sung = [p for w in words for p in w.phonemes]
+        tokens = {stage: np.array([[table[p] for p in sung]], dtype=np.int64) for stage, table in self.token_ids.items()}
+        # 多言語の音源の音素は「ja/a」の形。言語の付かない音素 (SP・AP・cl) は 0
+        languages = np.array([[self.language_id.get(p.split("/")[0], 0) if "/" in p else 0 for p in sung]], dtype=np.int64)
         is_consonant = [p not in self.vowels and p != "SP" for w in words for p in w.phonemes]
         word_pitch = self._fill_rest_pitch(words)
         ph_midi = [pitch for w, pitch in zip(words, word_pitch) for _ in w.phonemes]
         total_frames = int(sum(word_dur))
-        step_count = np.array(steps, dtype=np.int64)
+        step_count = {stage: np.array(self.stage_steps.get(stage, steps), dtype=np.int64) for stage in ("acoustic", *STAGES)}
         frames_of = lambda value, dtype=np.float32: np.full((1, total_frames), value, dtype=dtype)  # noqa: E731
 
-        linguistic = self._run("linguistic", {
-            "tokens": tokens,
-            "word_div": np.array([word_div], dtype=np.int64),
-            "word_dur": np.array([word_dur], dtype=np.int64)})
-        encoder_out = linguistic["encoder_out"]
+        by_word = {"word_div": np.array([word_div], dtype=np.int64), "word_dur": np.array([word_dur], dtype=np.int64)}
+        encoded: Dict[Path, Dict[str, np.ndarray]] = {}
+
+        def encode(stage: str, more: Optional[dict] = None) -> Dict[str, np.ndarray]:
+            path = self.files[f"linguistic_{stage}"]
+            if path not in encoded:
+                encoded[path] = self._run(f"linguistic_{stage}", {"tokens": tokens[stage], "languages": languages,
+                                                                  **by_word, **(more or {})})
+            return encoded[path]
+        linguistic = encode("dur")
         predicted = self._run("dur", {
-            "encoder_out": encoder_out, "x_masks": linguistic["x_masks"],
+            "encoder_out": linguistic["encoder_out"], "x_masks": linguistic["x_masks"],
             "ph_midi": np.array([ph_midi], dtype=np.int64)})["ph_dur_pred"][0]
         ph_dur = np.array([self._scale_durations(predicted, word_div, word_dur, is_consonant)],
                           dtype=np.int64)
@@ -305,12 +363,12 @@ class DiffSingerVoice:
         # pitch.onnx / variance.onnx の pitch は MIDI 音高 (半音) 単位。Hz を渡すのは acoustic と
         # vocoder だけ (単位を取り違えてもエラーにならず、音だけが壊れる)。
         pitch_feeds = {
-            "encoder_out": encoder_out, "ph_dur": ph_dur,
+            "encoder_out": encode("pitch", {"ph_dur": ph_dur})["encoder_out"], "ph_dur": ph_dur,
             "note_midi": np.array([word_pitch], dtype=np.float32),
             "note_rest": np.array([[w.pitch is None for w in words]], dtype=bool),
             "note_dur": np.array([word_dur], dtype=np.int64),
             "pitch": frames_of(0.0), "expr": frames_of(expressiveness),
-            "retake": frames_of(True, bool), "steps": step_count}
+            "retake": frames_of(True, bool), "steps": step_count["pitch"]}
         # 予測は毎回違うので、楽譜から外れた音符があれば引き直し、最も外れの小さい回を使う。
         pitch, worst = None, float("inf")
         for attempt in range(PITCH_ATTEMPTS):
@@ -323,27 +381,35 @@ class DiffSingerVoice:
         if worst > PITCH_TOLERANCE:
             logger.info(f"Pitch prediction still {worst:.1f} semitones off the score on one note "
                         f"after {PITCH_ATTEMPTS} attempts; using the closest attempt.")
+        times = phrase_start + (np.arange(total_frames) + 0.5) / self.fps
+        if style is not None:
+            pitch = np.asarray(style.pitch(times, pitch[0]), dtype=np.float32)[None]
         f0 = (440.0 * (2.0 ** ((pitch - 69.0) / 12.0))).astype(np.float32)
 
         variance_inputs = {i.name for i in self._session("variance").get_inputs()}
         seeded = [p for p in VARIANCE_PARAMS if p in variance_inputs]
         variance = self._run("variance", {
-            "encoder_out": encoder_out, "ph_dur": ph_dur, "pitch": pitch.astype(np.float32),
+            "encoder_out": encode("variance", {"ph_dur": ph_dur})["encoder_out"], "ph_dur": ph_dur, "pitch": pitch.astype(np.float32),
             **{p: frames_of(0.0) for p in seeded},
             "retake": np.ones((1, total_frames, max(1, len(seeded))), dtype=bool),
-            "steps": step_count})
+            "steps": step_count["variance"]})
+        if style is not None and "tension_pred" in variance:
+            variance["tension_pred"] = variance["tension_pred"] + np.asarray(style.tension(times), dtype=np.float32)[None]
         mel = self._run("acoustic", {
-            "tokens": tokens, "durations": ph_dur, "f0": f0,
+            "tokens": tokens["acoustic"], "languages": languages, "durations": ph_dur, "f0": f0,
             **{name[: -len("_pred")]: value.astype(np.float32) for name, value in variance.items()
                if name.endswith("_pred")},
             "gender": frames_of(0.0), "velocity": frames_of(1.0),
-            "depth": np.array(self.max_depth, dtype=np.float32), "steps": step_count})["mel"]
+            "depth": np.array(self.max_depth, dtype=np.float32), "steps": step_count["acoustic"]})["mel"]
         mel = (mel * np.float32(self.mel_to_vocoder)).astype(np.float32)
         waveform = self._run("vocoder", {"mel": mel, "f0": f0})["waveform"][0]
+        if style is not None:
+            at = phrase_start + np.arange(len(waveform)) / self.sample_rate
+            waveform = waveform * 10 ** (np.interp(at, times, style.gain(times)) / 20)
         return waveform.astype(np.float32), phrase_start
 
     def render_song(self, phrases: Sequence[Sequence[SungNote]], total_seconds: float, *,
-                    steps: int = 20, expressiveness: float = DEFAULT_EXPRESSIVENESS,
+                    steps: int = 20, expressiveness: float = DEFAULT_EXPRESSIVENESS, style=None,
                     on_phrase: Optional[Callable[[int, int], None]] = None) -> np.ndarray:
         """全フレーズを合成し、曲の長さぶんのモノラル波形に絶対時刻で貼り付ける。"""
         self._load_dictionary()
@@ -355,7 +421,7 @@ class DiffSingerVoice:
             if not phrase:
                 continue
             waveform, phrase_start = self.render_phrase(phrase, steps=steps,
-                                                        expressiveness=expressiveness)
+                                                        expressiveness=expressiveness, style=style)
             offset = int(round(phrase_start * self.sample_rate))
             if offset < 0:  # 曲頭より前にはみ出す頭の無音は捨てる
                 waveform, offset = waveform[-offset:], 0

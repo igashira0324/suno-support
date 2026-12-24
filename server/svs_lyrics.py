@@ -24,8 +24,8 @@ PROLONG_MARKS = "ー〜～"
 IGNORED = set(" \t　、。，．,.!?！？・…‥「」『』（）()[]［］【】<>＜＞\"'’”“—―-－_/／:：;；♪♫☆★*＊~^`|")
 SMALL_TO_LARGE = dict(zip("ぁぃぅぇぉゃゅょゎ", "あいうえおやゆよわ"))
 VU_FALLBACK = {"ゔぁ": "ば", "ゔぃ": "び", "ゔぇ": "べ", "ゔぉ": "ぼ", "ゔ": "ぶ"}
-# 歌では助詞の「を」を o と歌う (音源の辞書は w o)。
-PHONEME_OVERRIDES = {"を": ["o"]}
+# 歌では助詞の「を」を「お」と歌う (コシラズの辞書は w o)。
+SUNG_AS = {"を": "お"}
 
 
 class LyricsError(ValueError):
@@ -116,7 +116,7 @@ def to_morae(kana_line: str, phonemes_for: Callable[[str], Optional[List[str]]])
             if len(chunk) < length:
                 continue
             chunk = VU_FALLBACK.get(chunk, chunk)
-            phonemes = PHONEME_OVERRIDES.get(chunk) or phonemes_for(chunk)
+            phonemes = phonemes_for(SUNG_AS.get(chunk, chunk))
             if phonemes is None and length == 1 and chunk in SMALL_TO_LARGE:
                 # 辞書に無い拗音 (うぃ 等) の小書きは、大きいかなとして 1 モーラで歌う。
                 phonemes = phonemes_for(SMALL_TO_LARGE[chunk])
