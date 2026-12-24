@@ -11,6 +11,7 @@ lego は種によって結果が大きく変わる。2026-11-15 に 40 秒のイ
 
 採点に使うもの:
     lyric_coverage   歌声ステムを Whisper で書き起こし、歌詞のかな文字のうち一致した割合 (0〜1)
+    extra_words      書き起こしのうち歌詞に無かった分の量 (歌詞の長さとの比)。点数には入れず、選ぶときに少し引く
     matched_lines    歌詞の行のうち、歌われた位置が見つかった行数
     bleed_db         生成物のうち歌以外の成分の大きさ (歌声比, dB)。lego は歌だけを出すのが正常で、
                      ここが大きいテイクは「歌トラック」ではなく曲を作り直している
@@ -40,6 +41,7 @@ BLEED_FLOOR_DB = -40.0        # 電力の引き算で測れる下限 (これ以�
 BLEED_CEIL_DB = 20.0          # 上限 (これ以上は「歌がほぼ無い」で同じ扱い)
 EDGE_SECONDS = 0.08           # ステムの端のこの長さを見て、歌が鳴ったまま切れていないか調べる
 EDGE_LOUD_DBFS = -35.0
+MANY_EXTRA_WORDS = 0.5        # 歌詞に無い言葉がこれより多い (歌詞の長さとの比) テイクには印を付ける
 NO_VOCAL_FRACTION = 0.03      # これより歌っている時間が短いテイクは「歌なし」として 0 点
 ANALYSIS_SR = 22050
 _LATIN_ONLY = re.compile(r"[^a-z0-9]")
@@ -53,12 +55,13 @@ class TakeScore:
     total_lines: Optional[int]
     bleed_db: float
     sung_fraction: float
+    extra_words: Optional[float] = None
     heard: str = ""
     flags: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)
-        for key in ("score", "lyric_coverage", "sung_fraction"):
+        for key in ("score", "lyric_coverage", "sung_fraction", "extra_words"):
             if data[key] is not None:
                 data[key] = round(float(data[key]), 3)
         data["bleed_db"] = round(float(self.bleed_db), 1)
@@ -124,15 +127,17 @@ def measure_lyrics(vocal_path: Path, lyrics: str, language: str) -> Dict[str, An
     target = "".join(_normalize(ln, japanese) for ln in lines)
     if not target:
         return {}
-    blocks = difflib.SequenceMatcher(None, target, heard, autojunk=False).get_matching_blocks()
-    coverage = sum(b.size for b in blocks) / len(target)
+    same = sum(b.size for b in difflib.SequenceMatcher(None, target, heard, autojunk=False).get_matching_blocks())
+    # 日本語の歌詞の中の英語は target に入らないが、Whisper がカタカナで書くと heard には入る。そのぶんは余計な言葉に数えない。
+    english = len(re.findall(r"[A-Za-z]", "".join(lines))) if japanese else 0
     matched: Optional[int] = None
     total: Optional[int] = None
     if japanese:
         parsed = lyric_lines(lyrics)
         total = len(parsed)
         matched = len(match_lines_global(parsed, words))
-    return {"lyric_coverage": coverage, "matched_lines": matched, "total_lines": total, "heard": heard_text[:400]}
+    return {"lyric_coverage": same / len(target), "extra_words": max(0, len(heard) - same - english) / len(target),
+            "matched_lines": matched, "total_lines": total, "heard": heard_text[:400]}
 
 
 def measure_edges(vocal_path: Path) -> List[str]:
@@ -154,7 +159,6 @@ def measure_edges(vocal_path: Path) -> List[str]:
 
 
 _SCALES = {"major": (0, 2, 4, 5, 7, 9, 11), "minor": (0, 2, 3, 5, 7, 8, 10)}
-_PITCHES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
 
 def measure_in_key(vocal_path: Path, key_scale: Optional[str]) -> Optional[float]:
@@ -165,12 +169,12 @@ def measure_in_key(vocal_path: Path, key_scale: Optional[str]) -> Optional[float
     32 秒のステムで約 5 秒かかるので、ミックスに使うテイクにだけ測る。
     """
     import librosa
+    from music_key import read_key
 
-    parts = (key_scale or "").split()
-    if len(parts) != 2 or parts[0] not in _PITCHES or parts[1].lower() not in _SCALES:
+    key = read_key(key_scale)
+    if key is None:
         return None
-    root = _PITCHES.index(parts[0])
-    allowed = {(root + step) % 12 for step in _SCALES[parts[1].lower()]}
+    allowed = {(key[0] + step) % 12 for step in _SCALES[key[1]]}
     vocal, _ = librosa.load(str(vocal_path), sr=16000, mono=True)
     f0, voiced, _ = librosa.pyin(vocal, fmin=80, fmax=1000, sr=16000, frame_length=1024)
     pitches = f0[voiced & ~np.isnan(f0)]
@@ -206,6 +210,8 @@ def score_stem(vocal_path: Path, lyrics: str, language: str, bleed_db: float) ->
         score *= 0.5
     if "no_vocal" not in flags:
         flags += measure_edges(vocal_path)
-    return TakeScore(score=score, lyric_coverage=coverage, matched_lines=lyric.get("matched_lines"),
+    if (lyric.get("extra_words") or 0.0) > MANY_EXTRA_WORDS:
+        flags.append("extra_words")
+    return TakeScore(score=score, lyric_coverage=coverage, extra_words=lyric.get("extra_words"), matched_lines=lyric.get("matched_lines"),
                      total_lines=lyric.get("total_lines"), bleed_db=bleed_db, sung_fraction=sung,
                      heard=lyric.get("heard", ""), flags=flags)

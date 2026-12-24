@@ -1,17 +1,18 @@
 from fastapi import APIRouter, HTTPException
-from core.state import tasks
+from core.jobs import find_job
+from core.state import TERMINAL_STATUSES, tasks
 
 router = APIRouter(prefix="/task", tags=["tasks"])
-
-# 終了済みのタスクを "cancelled" に書き換えると、完成した結果が UI から隠れてしまう。
-TERMINAL_STATUSES = {"completed", "success", "failed", "error", "cancelled"}
 
 @router.get("/{task_id}")
 async def get_task_status(task_id: str):
     """Retrieves the status and results of a background task."""
-    if task_id not in tasks:
+    job = find_job(task_id)
+    if job is None:
         raise HTTPException(status_code=404, detail="Task not found")
-    return tasks[task_id]
+    return job
+
+
 @router.post("/{task_id}/cancel")
 async def cancel_task(task_id: str):
     """Requests cancellation of a background task."""

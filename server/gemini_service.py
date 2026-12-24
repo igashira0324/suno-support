@@ -1,8 +1,13 @@
+import asyncio
+import html
 import os
 import json
 import logging
 import requests
 import re
+import time
+from pathlib import Path
+from urllib.parse import quote
 import google.generativeai as genai
 from typing import Optional, List, Dict, Any
 from core.config import settings
@@ -161,53 +166,60 @@ def normalize_suno_response(data: dict) -> dict:
 
     return normalized
 
+# Tried in this order when the chosen model is gone or out of quota. The last one is Google's alias for
+# the current Flash release, so the app keeps working when a numbered model is retired.
+FALLBACK_MODELS = ("gemini-2.5-flash", "gemini-flash-latest")
+REQUEST_TIMEOUT = 120       # seconds; a busy model otherwise keeps the UI waiting for ten minutes
+
+# Names the app used to offer, and what they are called now.
+RENAMED_MODELS = {
+    "gemini-3-flash": "gemini-3-flash-preview",
+    "gemini-3.1-pro": "gemini-3.1-pro-preview",
+    "gemini-1.5-flash": "gemini-2.5-flash",
+    "gemini-1.5-pro": "gemini-2.5-pro",
+}
+
+
 def normalize_model_name(model_name: Optional[str]) -> str:
-    """Normalize UI model names to Gemini API supported model names."""
-    if not model_name:
-        return "gemini-2.5-flash"
+    """The API name of the model chosen in the UI. A name the API does not know falls back while generating."""
+    name = (model_name or "").strip()
+    if not name.startswith("gemini-"):
+        return FALLBACK_MODELS[0]
+    return RENAMED_MODELS.get(name, name)
 
-    model_map = {
-        # Current stable models (Recommended)
-        "gemini-2.5-flash": "gemini-2.5-flash",
-        "gemini-2.5-pro": "gemini-2.5-pro",
 
-        # Experimental Gemini 3 models
-        "gemini-3-flash": "gemini-3-flash-preview",
-        "gemini-3-flash-preview": "gemini-3-flash-preview",
-
-        "gemini-3.1-pro": "gemini-3.1-pro-preview",
-        "gemini-3.1-pro-preview": "gemini-3.1-pro-preview",
-
-        "gemini-3.1-flash-lite": "gemini-3.1-flash-lite-preview",
-        "gemini-3.1-flash-lite-preview": "gemini-3.1-flash-lite-preview",
-
-        # Legacy aliases
-        "gemini-1.5-flash": "gemini-2.5-flash",
-        "gemini-1.5-pro": "gemini-2.5-pro",
-    }
-
-    return model_map.get(model_name, "gemini-2.5-flash")
+def mode_instruction(mode: Optional[str]) -> str:
+    """歌あり / 歌なし の選択を指示にする。AUTO はモデルに任せる。"""
+    mode = (mode or "").upper()
+    if mode == "INSTRUMENTAL":
+        return ("\n[生成モード] 歌なし（インスト）です。instrumental は true にし、content には歌詞を書かず、"
+                "[Intro] [Drop] などの構成タグと楽器の指示だけを書いてください。\n")
+    if mode == "VOCAL":
+        return "\n[生成モード] 歌ありです。instrumental は false にし、content には歌詞を書いてください。\n"
+    return ""
 
 async def generate_content_with_fallback(
     model_name: str,
     prompt_parts: Any,
     generation_config: Optional[Dict] = None,
-    system_instruction: Optional[str] = None
+    system_instruction: Optional[str] = None,
+    tools: Any = None
 ) -> Any:
-    """Generates content with an automatic fallback to gemini-2.5-flash if the primary model fails."""
-    try:
-        model = genai.GenerativeModel(model_name=model_name, system_instruction=system_instruction)
-        return await model.generate_content_async(prompt_parts, generation_config=generation_config)
-    except Exception as e:
-        error_msg = str(e).lower()
-        if any(keyword in error_msg for keyword in ["404", "not found", "not supported", "permission_denied", "429", "quota"]):
-            logger.warning(f"Primary model {model_name} failed: {e}. Falling back to gemini-2.5-flash.")
-            # Ensure we don't try to use pro if flash is already being requested
-            if model_name == "gemini-2.5-flash":
-                raise e
-            model = genai.GenerativeModel(model_name="gemini-2.5-flash", system_instruction=system_instruction)
-            return await model.generate_content_async(prompt_parts, generation_config=generation_config)
-        raise e
+    """Generates content; when the model is gone or out of quota, the FALLBACK_MODELS are tried in turn."""
+    names = [model_name] + [name for name in FALLBACK_MODELS if name != model_name]
+    for position, name in enumerate(names):
+        try:
+            model = genai.GenerativeModel(model_name=name, system_instruction=system_instruction)
+            return await model.generate_content_async(prompt_parts, generation_config=generation_config, tools=tools,
+                                                      request_options={"timeout": REQUEST_TIMEOUT})
+        except Exception as e:
+            error_msg = str(e).lower()
+            another = any(keyword in error_msg for keyword in ["404", "not found", "not supported", "no longer available",
+                                                               "permission_denied", "429", "quota", "503",
+                                                               "overloaded", "deadline", "timed out"])
+            if not another or position == len(names) - 1:
+                raise
+            logger.warning(f"Model {name} failed: {e}. Falling back to {names[position + 1]}.")
 
 def ensure_gemini_configured():
     """Check if Gemini API key is configured."""
@@ -262,10 +274,41 @@ SYSTEM_INSTRUCTION = """
 }
 """
 
+VIDEO_SUFFIXES = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v", ".mpeg", ".mpg", ".wmv", ".3gp"}
+YOUTUBE_ID = re.compile(r"(?:youtu\.be/|[?&]v=|/(?:shorts|live|embed)/)([\w-]{11})")
+
+
+def _upload_video(path: str) -> Any:
+    """A video goes through Gemini's file store, because it is too large to send with the question."""
+    video = genai.upload_file(path)
+    deadline = time.monotonic() + 180
+    while video.state.name == "PROCESSING" and time.monotonic() < deadline:
+        time.sleep(1)
+        video = genai.get_file(video.name)
+    if video.state.name != "ACTIVE":
+        raise RuntimeError("動画を読み込めませんでした。短くするか、MP4 にしてからもう一度試してください。")
+    return video
+
+
+async def _research(model_name: str, subject: str) -> str:
+    """What Google finds about the music. A request of its own, because search and JSON output cannot be combined."""
+    question = ("次の楽曲・アーティスト・題材について Google で調べ、音楽づくりの参考になる事実"
+                "（ジャンル、テンポ、使われている楽器、歌声の特徴、曲の雰囲気、歌詞の主題）を日本語 8 行以内でまとめてください。"
+                "見つからなかったことは「不明」と書き、推測で補わないでください。歌詞は引用しないでください。\n\n" + subject)
+    search = genai.protos.Tool(google_search=genai.protos.Tool.GoogleSearch())
+    try:
+        return (await generate_content_with_fallback(model_name, question, tools=[search])).text.strip()
+    except Exception as e:
+        logger.warning(f"Google search failed, going on without it: {e}")
+        return ""
+
+
 OEMBED_PROVIDERS = [
-    {"name": "YouTube", "patterns": ["youtube.com", "youtu.be"], "endpoint": lambda url: f"https://www.youtube.com/oembed?url={url}&format=json"},
-    {"name": "Spotify", "patterns": ["spotify.com"], "endpoint": lambda url: f"https://open.spotify.com/oembed?url={url}"},
-    {"name": "SoundCloud", "patterns": ["soundcloud.com"], "endpoint": lambda url: f"https://soundcloud.com/oembed?url={url}&format=json"},
+    {"name": "YouTube", "patterns": ["youtube.com", "youtu.be"], "endpoint": lambda url: f"https://www.youtube.com/oembed?url={quote(url, safe='')}&format=json"},
+    {"name": "Spotify", "patterns": ["spotify.com"], "endpoint": lambda url: f"https://open.spotify.com/oembed?url={quote(url, safe='')}"},
+    {"name": "SoundCloud", "patterns": ["soundcloud.com"], "endpoint": lambda url: f"https://soundcloud.com/oembed?url={quote(url, safe='')}&format=json"},
+    {"name": "TikTok", "patterns": ["tiktok.com"], "endpoint": lambda url: f"https://www.tiktok.com/oembed?url={quote(url, safe='')}"},
+    {"name": "X", "patterns": ["//x.com/", "//www.x.com/", "twitter.com/"], "endpoint": lambda url: f"https://publish.twitter.com/oembed?omit_script=1&url={quote(url, safe='')}"},
 ]
 
 def fetch_url_metadata(url: str) -> Optional[Dict[str, Any]]:
@@ -277,7 +320,7 @@ def fetch_url_metadata(url: str) -> Optional[Dict[str, Any]]:
             # Internal call to suno analyze
             from routers.suno import analyze_suno_logic
             data = analyze_suno_logic(url)
-            if data:
+            if data and not data.get("error"):
                 return {
                     "title": data.get("title"),
                     "author": "Suno User",
@@ -293,8 +336,10 @@ def fetch_url_metadata(url: str) -> Optional[Dict[str, Any]]:
                 response = requests.get(provider["endpoint"](url), timeout=5)
                 if response.ok:
                     data = response.json()
+                    # X has no title; its embed code holds the text of the post.
+                    title = data.get("title") or html.unescape(re.sub(r"<[^>]+>", " ", data.get("html") or "")).strip()
                     return {
-                        "title": data.get("title", ""),
+                        "title": title,
                         "author": data.get("author_name", data.get("author", "")),
                         "provider": provider["name"]
                     }
@@ -318,14 +363,27 @@ async def generate_suno_prompt(
     model_name = normalize_model_name(options.get("modelName"))
 
     prompt_parts = []
-    
+    video = None
+    watched = ""        # what the model sees besides the text: "image", "video" or ""
+
     if image_path and os.path.exists(image_path):
-        import PIL.Image
-        img = PIL.Image.open(image_path)
-        prompt_parts.append(img)
-    
+        if Path(image_path).suffix.lower() in VIDEO_SUFFIXES:
+            video = await asyncio.to_thread(_upload_video, image_path)
+            prompt_parts.append(video)
+            watched = "video"
+        else:
+            import PIL.Image
+            prompt_parts.append(PIL.Image.open(image_path))
+            watched = "image"
+
+    youtube_id = YOUTUBE_ID.search(youtube_url or "")
+    if options.get("enableVideoAnalysis") and youtube_id and not video:
+        prompt_parts.append(genai.protos.Part(file_data=genai.protos.FileData(
+            file_uri=f"https://www.youtube.com/watch?v={youtube_id.group(1)}")))
+        watched = "video"
+
     meta_prompt = f"Current Generation Mode: {mode}. \n"
-    url_metadata = fetch_url_metadata(youtube_url) if youtube_url else None
+    url_metadata = await asyncio.to_thread(fetch_url_metadata, youtube_url) if youtube_url else None
 
     if url_metadata:
         meta_prompt += f"=== MEDIA INFO ===\nTitle: {url_metadata['title']}\nArtist: {url_metadata['author']}\nSource: {url_metadata['provider']}\n"
@@ -333,8 +391,18 @@ async def generate_suno_prompt(
             meta_prompt += f"Context: {url_metadata['description']}\n"
         meta_prompt += "\nINSTRUCTION: Analyze this media information to determine the musical style, genre, and lyrical themes. \n"
 
-    if image_path:
+    if options.get("searchEngine", "none") != "none":
+        subject = "\n".join(filter(None, [
+            youtube_url, url_metadata and f"{url_metadata['title']} / {url_metadata['author']}", theme, text]))
+        found = await _research(model_name, subject) if subject else ""
+        if found:
+            meta_prompt += f"\n=== GOOGLE SEARCH RESULT ===\n{found}\n"
+
+    if watched == "image":
         meta_prompt += "\nINSTRUCTION: Analyze the uploaded image. Focus on the **visual mood, atmosphere, and lighting** to determine the musical style.\n"
+    elif watched == "video":
+        meta_prompt += ("\nINSTRUCTION: Watch and listen to the video. Base the genre, tempo, instruments, voice and mood on what is "
+                        "**actually heard and seen in it**. Do not transcribe or quote its lyrics.\n")
 
     if theme:
         meta_prompt += f"\nUser Provided Theme/Concept: \"{theme}\"\nIMPORTANT: Incorporate this theme into the lyrics and style analysis.\n"
@@ -346,6 +414,7 @@ async def generate_suno_prompt(
         meta_prompt += "\n[言語指定] 歌詞はすべて「英語（English）」で記述してください。日本語は使用しないでください。\n"
     else:
         meta_prompt += "\n[言語指定] 歌詞のベースは「日本語」としてください。\n"
+    meta_prompt += mode_instruction(mode)
 
     prompt_parts.append(meta_prompt)
 
@@ -354,33 +423,39 @@ async def generate_suno_prompt(
         "response_mime_type": "application/json"
     }
 
-    import asyncio
-    max_retries = 3
-    for attempt in range(max_retries):
-        try:
-            response = await generate_content_with_fallback(
-                model_name=model_name,
-                prompt_parts=prompt_parts,
-                generation_config=generation_config,
-                system_instruction=SYSTEM_INSTRUCTION
-            )
-            parsed = parse_gemini_json_text(response.text)
-            return normalize_suno_response(parsed)
-        except (json.JSONDecodeError, ValueError) as e:
-            logger.warning(f"JSON parse/normalization error on attempt {attempt + 1}: {e}. Retrying...")
-            if attempt == max_retries - 1:
-                logger.error(f"Failed to parse Gemini response after {max_retries} attempts")
-                return {"error": f"Failed to parse AI response: {str(e)}", "raw": response.text if 'response' in locals() else ""}
-            await asyncio.sleep(1)
-        except Exception as e:
-            logger.error(f"Gemini API error on attempt {attempt + 1}: {e}")
-            if attempt == max_retries - 1:
-                error_msg = str(e)
-                if "429" in error_msg or "quota" in error_msg.lower():
-                    return {"error": "Gemini API の無料利用枠に達しました。しばらく待ってから再試行するか、Gemini 2.5 Flash に切り替えてください。"}
-                return {"error": f"Gemini API error: {error_msg}"}
-            await asyncio.sleep(2)
-    
+    try:
+        max_retries = 3
+        for attempt in range(max_retries):
+            try:
+                response = await generate_content_with_fallback(
+                    model_name=model_name,
+                    prompt_parts=prompt_parts,
+                    generation_config=generation_config,
+                    system_instruction=SYSTEM_INSTRUCTION
+                )
+                parsed = parse_gemini_json_text(response.text)
+                return normalize_suno_response(parsed)
+            except (json.JSONDecodeError, ValueError) as e:
+                logger.warning(f"JSON parse/normalization error on attempt {attempt + 1}: {e}. Retrying...")
+                if attempt == max_retries - 1:
+                    logger.error(f"Failed to parse Gemini response after {max_retries} attempts")
+                    return {"error": f"Failed to parse AI response: {str(e)}", "raw": response.text if 'response' in locals() else ""}
+                await asyncio.sleep(1)
+            except Exception as e:
+                logger.error(f"Gemini API error on attempt {attempt + 1}: {e}")
+                if attempt == max_retries - 1:
+                    error_msg = str(e)
+                    if "429" in error_msg or "quota" in error_msg.lower():
+                        return {"error": "Gemini API の無料利用枠に達しました。しばらく待ってから再試行するか、Gemini 2.5 Flash に切り替えてください。"}
+                    return {"error": f"Gemini API error: {error_msg}"}
+                await asyncio.sleep(2)
+    finally:
+        if video is not None:
+            try:
+                await asyncio.to_thread(video.delete)
+            except Exception as e:
+                logger.warning(f"Could not delete the uploaded video: {e}")
+
     return {"error": "Failed after max retries"}
 
 async def structure_lyrics(
@@ -402,7 +477,8 @@ async def generate_from_selected_title(
     selected_title: str,
     original_analysis: str,
     style_candidates: List[str],
-    options: Dict[str, Any] = None
+    options: Dict[str, Any] = None,
+    mode: str = "auto"
 ) -> Dict[str, Any]:
     ensure_gemini_configured()
     if options is None:
@@ -434,13 +510,13 @@ async def generate_from_selected_title(
         prompt += "\n[言語指定] 歌詞はすべて「英語（English）」で記述してください。日本語は使用しないでください。\n"
     else:
         prompt += "\n[言語指定] 歌詞のベースは「日本語」としてください。\n"
+    prompt += mode_instruction(mode)
 
     generation_config = {
         "temperature": 0.4,
         "response_mime_type": "application/json"
     }
 
-    import asyncio
     max_retries = 3
     for attempt in range(max_retries):
         try:

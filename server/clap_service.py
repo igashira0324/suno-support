@@ -3,9 +3,9 @@ CLAP (Contrastive Language-Audio Pretraining) Service
 Enables natural language search for audio segments
 """
 
+import importlib.util
 import logging
 import numpy as np
-from pathlib import Path
 from typing import List, Dict, Any, Optional
 import librosa
 
@@ -14,6 +14,11 @@ logger = logging.getLogger("CLAPService")
 # Global model instance (lazy loaded)
 _clap_model = None
 _model_loading = False
+
+def installed() -> bool:
+    """検索に使うライブラリ (laion-clap) が入っているか。"""
+    return importlib.util.find_spec("laion_clap") is not None
+
 
 def get_clap_model():
     """Lazy load CLAP model to avoid startup delays"""
@@ -72,7 +77,8 @@ class CLAPService:
         try:
             model = get_clap_model()
             if model is None:
-                return {"success": False, "error": "CLAP model not available"}
+                return {"success": False, "error": "検索用のモデル (CLAP) を読み込めませんでした。" if installed()
+                        else "この検索に使うライブラリ (laion-clap) がサーバーに入っていません。"}
             
             # Load audio
             y, sr = librosa.load(audio_path, sr=self.sr)

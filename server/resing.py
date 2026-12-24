@@ -23,6 +23,10 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from beats import track
+from mix_utils import VOICE_LEVEL_DB as DEFAULT_LEVEL_DB, limit_true_peak, place_voice
+from music_key import KeyRegion, key_regions, region_at, region_between, steps_between
+
 logger = logging.getLogger(__name__)
 
 SR = 22050                # 解析用
@@ -43,11 +47,10 @@ PHRASE_GAP = 0.25         # これ以上あいたら別のフレーズとして�
 LEGATO_MAX_GAP = 1.6      # 語の途中の空きは、ここまでなら前の音を伸ばしてつなぐ
 WORD_BREATH = 0.35        # 文節の切れ目でこれ以上あいていれば、伸ばさずに息継ぎにする
 RANGE_MARGIN = 5          # 音源の得意な声域から、これだけはみ出してよい (半音)
+REPEAT_REACH = 6          # 同じ歌詞の区間の旋律を写すとき、伴奏の繰り返しを前後何拍まで探すか
+NOTES_VERSION = 1         # segment_notes の結果が変わる直しをしたら増やす (保存した音符を使い回さない)
+ENGINE_VERSION = 2        # 同じテイクから違う歌ができる直しをしたら増やす (UI が「作り直せます」と知らせる)
 CONTENT_POS = ("名詞", "動詞", "形容詞", "副詞", "連体詞", "接続詞", "感動詞", "接頭詞")
-DEFAULT_LEVEL_DB = 3.0    # 歌っている区間で、歌を伴奏よりどれだけ上に置くか
-
-MAJ = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88])
-MIN = np.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17])
 
 
 class ResingError(RuntimeError):
@@ -117,32 +120,62 @@ def _kana(text: str) -> str:
 
 
 # ── 調・拍・和音 ───────────────────────────────────────────────────────
-def estimate_key(y: np.ndarray) -> Tuple[int, str]:
-    import librosa
-    chroma = librosa.feature.chroma_cqt(y=y, sr=SR).mean(1)
-    best = max([(np.corrcoef(np.roll(MAJ, k), chroma)[0, 1], k, "major") for k in range(12)]
-               + [(np.corrcoef(np.roll(MIN, k), chroma)[0, 1], k, "minor") for k in range(12)])
-    return best[1], best[2]
-
-
-def scale_pcs(tonic: int, mode: str) -> List[int]:
-    steps = [0, 2, 4, 5, 7, 9, 11] if mode == "major" else [0, 2, 3, 5, 7, 8, 10]
-    return sorted((tonic + s) % 12 for s in steps)
-
-
-def to_scale(midi: float, pcs: List[int]) -> int:
+def to_scale(midi: float, pcs) -> int:
+    """音階の中でいちばん近い高さ。"""
     cands = [c for c in (int(np.floor(midi)) + d for d in range(-2, 3)) if c % 12 in pcs]
     return min(cands, key=lambda c: abs(c - midi))
 
 
-def sixteenth_grid(beats: np.ndarray, duration: float) -> np.ndarray:
+def fold(pitch: int, low: int, high: int) -> int:
+    """歌える高さに入るまでオクターブ単位で動かす。"""
+    while pitch < low:
+        pitch += 12
+    while pitch > high:
+        pitch -= 12
+    return pitch
+
+
+def extend_beats(beats: np.ndarray, duration: float) -> np.ndarray:
+    """拍を、同じ間隔で曲の頭より前と終わりより後まで延ばす。"""
     gap = float(np.median(np.diff(beats)))
     head = int(np.ceil(beats[0] / gap)) + 2
-    tail = int(np.ceil((duration - beats[-1]) / gap)) + 2      # 拍検出は曲末より手前で止まる
-    ext = np.concatenate([[beats[0] - gap * k for k in range(head, 0, -1)], beats,
-                          [beats[-1] + gap * k for k in range(1, tail + 1)]])
+    tail = int(np.ceil((duration - beats[-1]) / gap)) + 2
+    return np.concatenate([[beats[0] - gap * k for k in range(head, 0, -1)], beats,
+                           [beats[-1] + gap * k for k in range(1, tail + 1)]])
+
+
+def sixteenth_grid(beats: np.ndarray, duration: float) -> np.ndarray:
+    ext = extend_beats(beats, duration)
     grid = [a + (b - a) * q / 4 for a, b in zip(ext, ext[1:]) for q in range(4)]
     return np.array([g for g in grid if -0.5 <= g <= duration + 0.5])
+
+
+def repeat_lags(chroma: np.ndarray, ext: np.ndarray, start: float, end: float, nominal: float,
+                step: int, reach: int = REPEAT_REACH) -> List[Tuple[float, int]]:
+    """start〜end 秒の伴奏が、だいたい nominal 秒後に繰り返されるとき、何拍後かの候補を (一致度, 拍数) の良い順に返す。
+
+    区間の境目は歌詞の位置から決めているので、同じ歌詞の区間どうしでも拍単位でずれる。和音の流れで合わせ直さないと、
+    旋律が小節の違う場所に乗る。step は転調の半音数。
+    """
+    ft = 512 / SR
+    edges = np.clip((ext / ft).astype(int), 0, chroma.shape[1])
+    beat = np.zeros((12, len(ext) - 1))
+    for k, (a, b) in enumerate(zip(edges, edges[1:])):
+        if b > a:
+            beat[:, k] = np.median(chroma[:, a:b], axis=1)
+    beat = np.nan_to_num(beat)
+    beat -= beat.mean(0)
+    beat /= np.linalg.norm(beat, axis=0) + 1e-9
+    gap = float(np.median(np.diff(ext)))
+    first, last = int(np.searchsorted(ext, start)), int(np.searchsorted(ext, end))
+    around = int(round(nominal / gap))
+    out = []
+    for lag in range(around - reach, around + reach + 1):
+        idx = np.arange(first, last)
+        idx = idx[(idx + lag >= 0) & (idx + lag < beat.shape[1]) & (idx < beat.shape[1])]
+        if len(idx) >= 8:
+            out.append((float((np.roll(beat[:, idx], step, axis=0) * beat[:, idx + lag]).sum() / len(idx)), lag))
+    return sorted(out, key=lambda x: (-round(x[0], 2), abs(x[1] - around)))
 
 
 def snap(t: float, grid: np.ndarray) -> float:
@@ -240,6 +273,28 @@ def segment_notes(stem: np.ndarray) -> List[Note]:
         elif note.end - note.start >= MIN_NOTE * 0.6:
             merged.append(note)
     return merged
+
+
+def notes_of_take(path: Path) -> List[Note]:
+    """テイクの歌声ステムの音符。音程の検出が歌い直しの準備でいちばん長いので、結果をテイクの横に残して使い回す。"""
+    import librosa
+    cache = path.with_suffix(".notes.json")
+    stat = path.stat()
+    key = [NOTES_VERSION, stat.st_size, stat.st_mtime_ns]
+    try:
+        saved = json.loads(cache.read_text(encoding="utf-8"))
+        if saved["key"] == key:
+            return [Note(*n) for n in saved["notes"]]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    stem, _ = librosa.load(str(path), sr=SR, mono=True)
+    notes = segment_notes(stem)
+    try:
+        cache.write_text(json.dumps({"key": key, "notes": [[float(n.start), float(n.end), float(n.midi)] for n in notes]}),
+                         encoding="utf-8")
+    except OSError as exc:
+        logger.info(f"Could not cache the notes of {path.name}: {exc}")
+    return notes
 
 
 # ── 歌詞 ───────────────────────────────────────────────────────────────
@@ -388,7 +443,7 @@ def align(anchors: List[Optional[float]], line_start: List[bool], wend: List[boo
     return steps, float(cost[m][best_j])
 
 
-def refine(clean: list, line_of: list, wend: list, pcs: List[int], chords, pitch_range: Tuple[int, int],
+def refine(clean: list, line_of: list, wend: list, keys: List[KeyRegion], chords, pitch_range: Tuple[int, int],
            stats: dict) -> list:
     """割り当てた音符 [start, end, pitch, kana, phonemes, mora] (時刻順) の後処理。"""
     def line(s):
@@ -435,8 +490,9 @@ def refine(clean: list, line_of: list, wend: list, pcs: List[int], chords, pitch
         c = C[:, a:b].mean(1)
         if not np.isfinite(c).all() or list(np.argsort(-c)).index(s[2] % 12) < 5:
             continue                                  # 伴奏でもよく鳴っている音名は触らない (7th・9th など)
+        scale = region_at(keys, s[0]).scale
         cands = [p for p in range(s[2] - 2, s[2] + 3)
-                 if p % 12 in tones[idx] and p % 12 in pcs and low <= p <= high]
+                 if p % 12 in tones[idx] and p % 12 in scale and low <= p <= high]
         if cands:
             s[2] = min(cands, key=lambda p: (abs(p - s[2]), -c[p % 12]))
             stats["chord_snapped"] += 1
@@ -452,6 +508,39 @@ def refine(clean: list, line_of: list, wend: list, pcs: List[int], chords, pitch
         if wend[a[5]] and last_of_mora and nxt - a[1] >= 0.3 and a[1] - a[0] < FINAL_MIN:
             a[1] = min(a[0] + FINAL_MIN, nxt - BREATH)
     return clean
+
+
+def _repeat_melody(source: List[dict], sec: Dict, by_idx: Dict[int, Dict], originals: Dict[int, List[dict]],
+                   chroma: np.ndarray, ext: np.ndarray, keys: List[KeyRegion], grid: np.ndarray,
+                   pitch_range: Tuple[int, int]) -> Optional[List[dict]]:
+    """同じ歌詞の別の区間の旋律 source を、伴奏の繰り返しに合わせて sec へ写す。置けなければ None。"""
+    k = sec["section"]
+    origin = by_idx[source[0]["line"] // 100]
+    before = max((n["end"] for j, ns in originals.items() if j < k for n in ns), default=-1.0)
+    after = min((n["start"] for j, ns in originals.items() if j > k for n in ns), default=float("inf"))
+    old = region_between(keys, source[0]["start"], source[-1]["end"])
+    new = region_between(keys, sec["start"], sec["end"])
+    lags = repeat_lags(chroma, ext, source[0]["start"], source[-1]["end"], sec["start"] - origin["start"],
+                       steps_between(old, new))
+    at = np.arange(len(ext), dtype=float)
+    for _, lag in lags[:4]:
+        def move(t: float) -> float:
+            return float(np.interp(np.interp(t, ext, at) + lag, at, ext))
+        moved = []
+        for nt in source:
+            st = snap(move(nt["start"]), grid)
+            a, b = region_at(keys, nt["start"]), region_at(keys, st)
+            pitch = nt["pitch"]
+            if a.family != b.family:                      # 転調した後の繰り返し (最後のサビの半音上げなど)
+                pitch = fold(to_scale(pitch + steps_between(a, b), b.scale), *pitch_range)
+            moved.append(dict(nt, start=round(st, 4), end=round(st + move(nt["end"]) - move(nt["start"]), 4),
+                              line=k * 100 + nt["line"] % 100, pitch=int(pitch)))
+        for a, b in zip(moved, moved[1:]):
+            a["end"] = min(a["end"], b["start"])
+        if moved[0]["start"] >= before and moved[-1]["end"] <= after \
+                and all(a["start"] < b["start"] for a, b in zip(moved, moved[1:])):
+            return moved
+    return None
 
 
 # ── 楽譜を作る ─────────────────────────────────────────────────────────
@@ -476,20 +565,20 @@ def build_score(meta: Dict, voice, *, range_low: int = 60, range_high: int = 74,
 
     tell(0.02, "伴奏の調・拍・和音を解析中")
     y, _ = librosa.load(meta["instrumental_path"], sr=SR, mono=True)
-    tonic, mode = estimate_key(y)
-    pcs = scale_pcs(tonic, mode)
-    _, beats = librosa.beat.beat_track(y=y, sr=SR, units="time")
-    if len(beats) < 8:
+    pulse = track(y, SR)
+    if pulse is None:
         raise ResingError("伴奏の拍を検出できませんでした。")
+    beats = pulse.beats[(pulse.beats > 0.05) & (pulse.beats < len(y) / SR - 0.05)]
     grid = sixteenth_grid(beats, duration)
+    ext = extend_beats(beats, duration)
     chords = estimate_chords(y, beats)
+    keys = key_regions(chords[3], 512 / SR, beats)       # 転調する曲では、時刻ごとにその調の音階へ丸める
     voice._load_dictionary()
 
     per_source = []
     for n_done, src in enumerate(sources):
         tell(0.10 + 0.60 * n_done / len(sources), f"仮歌の旋律を採っています {n_done + 1}/{len(sources)}")
-        stem, _ = librosa.load(str(src.stem), sr=SR, mono=True)
-        notes = segment_notes(stem)
+        notes = notes_of_take(src.stem)
         for nt in notes:
             nt.start += src.stem_offset
             nt.end += src.stem_offset
@@ -524,12 +613,7 @@ def build_score(meta: Dict, voice, *, range_low: int = 60, range_high: int = 74,
             warnings.append(f"区間 {src.index}: 仮歌の音符が足りず、歌詞を置けませんでした（この区間は歌いません）。")
             continue
         for nt in notes:
-            p = to_scale(nt.midi + shift, pcs)
-            while p < low:
-                p += 12
-            while p > high:
-                p -= 12
-            nt.pitch = p
+            nt.pitch = fold(to_scale(nt.midi + shift, region_at(keys, (nt.start + nt.end) / 2).scale), low, high)
         sung = []
         for op in steps:
             if op[0] == "take":
@@ -558,7 +642,7 @@ def build_score(meta: Dict, voice, *, range_low: int = 60, range_high: int = 74,
             a[1] = min(max(a[1], a[0] + MIN_NOTE), b[0])
         clean[-1][1] = max(clean[-1][1], clean[-1][0] + MIN_NOTE)
         stats = {"pitch_outliers": 0, "melisma_merged": 0, "chord_snapped": 0}
-        clean = refine(clean, line_of, wend, pcs, chords, (low, high), stats)
+        clean = refine(clean, line_of, wend, keys, chords, (low, high), stats)
         mid = sum(1 for a, b in zip(clean, clean[1:])
                   if line_of[a[5]] == line_of[b[5]] and a[5] != b[5] and not wend[a[5]]
                   and (b[0] - a[0] > LONG_IOI + 0.3 or b[0] - a[1] > LONG_REST + 0.3))
@@ -592,19 +676,17 @@ def build_score(meta: Dict, voice, *, range_low: int = 60, range_high: int = 74,
             < 0.75 * (originals[best][-1]["end"] - originals[best][0]["start"])
         if per_mora[best] * 1.5 >= per_mora[k] and not cramped:
             continue
-        delta = sec["start"] - by_idx[best]["start"]
-        moved = []
-        for nt in originals[best]:
-            st = snap(nt["start"] + delta, grid)
-            moved.append(dict(nt, start=round(st, 4), end=round(st + nt["end"] - nt["start"], 4),
-                              line=k * 100 + nt["line"] % 100))
-        for a, b in zip(moved, moved[1:]):
-            a["end"] = min(a["end"], b["start"])
+        moved = _repeat_melody(originals[best], sec, by_idx, originals, chords[3], ext, keys, grid, (low, high))
+        if moved is None:                                 # 前後の区間の歌とぶつかる
+            continue
         sec["notes"] = moved
         rep_by[k]["borrowed_from"] = best
     for sec in sections:
         sec.pop("lyrics_key", None)
-    return {"key": [int(tonic), mode], "tempo_beat_gap": float(np.median(np.diff(beats))), "shift": int(shift),
+    main = region_between(keys, 0.0, duration)
+    return {"key": [int(main.tonic), main.mode],
+            "keys": [{"start": round(r.start, 2), "end": round(r.end, 2), "name": r.name} for r in keys],
+            "tempo_beat_gap": float(np.median(np.diff(beats))), "shift": int(shift),
             "duration": duration, "sections": sections, "report": report, "warnings": warnings}
 
 
@@ -632,15 +714,6 @@ def phrases_of(score: Dict) -> list:
 
 
 # ── 音作りとミックス ────────────────────────────────────────────────────
-def _band_db(x: np.ndarray, lo: float, hi: float, mask: np.ndarray) -> float:
-    import librosa
-    S = np.abs(librosa.stft(x, n_fft=2048, hop_length=512)) ** 2
-    f = librosa.fft_frequencies(sr=MIX_SR, n_fft=2048)
-    band = S[(f >= lo) & (f < hi)].sum(0)[: len(mask)]
-    picked = band[mask[: len(band)]]
-    return 10 * np.log10((picked.mean() if picked.size else 0.0) + 1e-12)
-
-
 def vocal_chain(v: np.ndarray) -> np.ndarray:
     """モノラルの歌 → ステレオの歌 (ハイパス → ディエッサー → コンプ → EQ → 短いリバーブを少し)。"""
     from pedalboard import (Compressor, HighpassFilter, HighShelfFilter, LowpassFilter, PeakFilter,
@@ -663,7 +736,6 @@ def vocal_chain(v: np.ndarray) -> np.ndarray:
 def mix_over(vocal: np.ndarray, vocal_sr: int, instrumental_path: str, level_db: float = DEFAULT_LEVEL_DB) -> Dict:
     """音作りした歌を元インストに足す。インストは加工せず、ピークを超えるときだけ全体を一律に下げる。"""
     import librosa
-    from mix_utils import limit_true_peak
     inst, _ = librosa.load(instrumental_path, sr=MIX_SR, mono=False)
     inst = np.atleast_2d(inst).astype(np.float32)
     if inst.shape[0] == 1:
@@ -671,18 +743,11 @@ def mix_over(vocal: np.ndarray, vocal_sr: int, instrumental_path: str, level_db:
     v = vocal if vocal_sr == MIX_SR else librosa.resample(vocal, orig_sr=vocal_sr, target_sr=MIX_SR)
     n = inst.shape[1]
     v = np.pad(v, (0, max(0, n - len(v))))[:n].astype(np.float32)
-    rms = librosa.feature.rms(y=v, frame_length=2048, hop_length=512)[0]
-    if rms.max() <= 0:
+    if not v.any():
         raise ResingError("歌声が無音でした。")
-    mask = 20 * np.log10(rms + 1e-9) > 20 * np.log10(rms.max()) - 30        # 歌っているフレーム
-    voc = vocal_chain(v)
-    inst_m = inst.mean(0)
-    gain_db = level_db - (_band_db(voc.mean(0), 60, 16000, mask) - _band_db(inst_m, 60, 16000, mask))
-    voc = voc * np.float32(10 ** (gain_db / 20))
+    voc, info = place_voice(vocal_chain(v), inst, MIX_SR, level_db)
     mix, g, _ = limit_true_peak(inst + voc, MIX_SR, -1.0)
-    return {"mix": mix, "vocal": voc * np.float32(g), "vocal_gain_db": round(float(gain_db), 2),
-            "overall_gain_db": round(float(20 * np.log10(g)), 2),
-            "word_band_db": round(float(_band_db(voc.mean(0), 1000, 4000, mask) - _band_db(inst_m, 1000, 4000, mask)), 2)}
+    return {"mix": mix, "vocal": voc * np.float32(g), "overall_gain_db": round(float(20 * np.log10(g)), 2), **info}
 
 
 # ── 実行 (バックグラウンド) ─────────────────────────────────────────────
@@ -690,9 +755,25 @@ JOBS: Dict[str, Dict] = {}
 _LOCK = threading.Lock()          # CPU を使い切る処理なので、同時には 1 本だけ
 
 
+def _sung(output_dir: Path, voice_name: str) -> Optional[Dict]:
+    """前に歌った声 (音作りの前) と、そのときの結果。歌の大きさだけを変えるときに使う。
+    そのあとテイクや音源を替えたり、歌い方が新しくなったりしていれば None (歌い直しが要る)。"""
+    import soundfile as sf
+    out = output_dir / "resing"
+    try:
+        result = json.loads((out / "result.json").read_text(encoding="utf-8"))
+        if outdated(result, output_dir) or result.get("voice") != voice_name:
+            return None
+        vocal, sr = sf.read(str(out / "dry.wav"), dtype="float32")
+        return {"result": result, "vocal": vocal, "sr": sr}
+    except (OSError, ValueError, sf.LibsndfileError):
+        return None
+
+
 def run(task_id: str, output_dir: Path, voice, *, voice_name: str, range_low: int, range_high: int,
-        expressiveness: float, level_db: float = DEFAULT_LEVEL_DB) -> None:
-    """歌い直しを最後まで行い、結果を JOBS[task_id] と output_dir/resing/result.json に残す。"""
+        expressiveness: float, level_db: float = DEFAULT_LEVEL_DB, remix: bool = False) -> None:
+    """歌い直しを最後まで行い、結果を JOBS[task_id] と output_dir/resing/result.json に残す。
+    remix = True は歌の大きさだけを変える。前に歌った声がそのまま使えれば、歌わずに重ね直す (数秒)。"""
     import soundfile as sf
     job = JOBS[task_id]
 
@@ -706,17 +787,30 @@ def run(task_id: str, output_dir: Path, voice, *, voice_name: str, range_low: in
             meta = json.loads((output_dir / "overlay.json").read_text(encoding="utf-8"))
             if not Path(meta["instrumental_path"]).exists():
                 raise ResingError("元のインスト音源が見つかりません。")
-            score = build_score(meta, voice, range_low=range_low, range_high=range_high,
-                                progress=lambda f, s: tell(f * 0.3, s))
-            phrases = phrases_of(score)
-            vocal = voice.render_song(
-                phrases, score["duration"], expressiveness=expressiveness,
-                on_phrase=lambda i, n: tell(0.3 + 0.6 * i / max(1, n), f"歌声を合成中 {i + 1}/{n} フレーズ"))
-            tell(0.92, "元インストに歌を重ねています")
-            mixed = mix_over(vocal, voice.sample_rate, meta["instrumental_path"], level_db)
+            if not meta.get("duration"):                  # 2026-11-15 より前の記録には無い
+                import librosa
+                meta["duration"] = librosa.get_duration(path=meta["instrumental_path"])
             out = output_dir / "resing"
             out.mkdir(parents=True, exist_ok=True)
-            (out / "score.json").write_text(json.dumps(score, ensure_ascii=False, indent=1), encoding="utf-8")
+            sung = _sung(output_dir, voice_name) if remix else None
+            if sung:
+                vocal, vocal_sr = sung["vocal"], sung["sr"]
+                info, warnings = sung["result"]["info"], sung["result"]["warnings"]
+            else:
+                score = build_score(meta, voice, range_low=range_low, range_high=range_high,
+                                    progress=lambda f, s: tell(f * 0.3, s))
+                phrases = phrases_of(score)
+                vocal, vocal_sr = voice.render_song(
+                    phrases, score["duration"], expressiveness=expressiveness,
+                    on_phrase=lambda i, n: tell(0.3 + 0.6 * i / max(1, n), f"歌声を合成中 {i + 1}/{n} フレーズ")
+                ), voice.sample_rate
+                (out / "score.json").write_text(json.dumps(score, ensure_ascii=False, indent=1), encoding="utf-8")
+                sf.write(str(out / "dry.wav"), vocal, vocal_sr, subtype="FLOAT")
+                info = {"phrases": len(phrases), "notes": sum(len(p) for p in phrases),
+                        "key": score["key"], "keys": score["keys"], "sections": score["report"]}
+                warnings = score["warnings"]
+            tell(0.92, "元インストに歌を重ねています")
+            mixed = mix_over(vocal, vocal_sr, meta["instrumental_path"], level_db)
             sf.write(str(out / "vocal.wav"), mixed["vocal"].T, MIX_SR, subtype="PCM_24")
             sf.write(str(out / "mix.wav"), mixed["mix"].T, MIX_SR, subtype="PCM_24")
             mp3_ok = False
@@ -735,12 +829,14 @@ def run(task_id: str, output_dir: Path, voice, *, voice_name: str, range_low: in
                 "score_url": f"{base}/score.json?v={stamp}",
                 "voice": voice_name,
                 "credit": f"歌: {voice_name}",
-                "info": {"phrases": len(phrases), "notes": sum(len(p) for p in phrases),
-                         "key": score["key"], "sections": score["report"],
+                "engine": ENGINE_VERSION,
+                "source_takes": taken(meta),
+                "vocal_level_db": level_db,
+                "info": {**info,
                          "vocal_gain_db": mixed["vocal_gain_db"], "overall_gain_db": mixed["overall_gain_db"],
                          "word_band_db": mixed["word_band_db"],
                          "processing_time": round(time.time() - started, 1)},
-                "warnings": score["warnings"],
+                "warnings": warnings,
             }
             (out / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
             job.update(status="completed", progress=100, stage="完了", result=result)
@@ -761,16 +857,31 @@ def start(task_id: str, output_dir: Path, voice, **options) -> Dict:
     return job
 
 
+def taken(meta: Dict) -> List[List[int]]:
+    """いま採用されているテイク ([区間, テイク番号] の一覧。区間に分けない歌付与では区間 0)。"""
+    return sorted([int(t.get("section") or 0), int(t["take"])] for t in meta["takes"] if t.get("selected"))
+
+
+def outdated(result: Dict, output_dir: Path) -> Optional[str]:
+    """歌い直しが今の状態より古い理由。"takes" = 後でテイクを差し替えた / "engine" = 作り方が新しくなった / None。"""
+    try:
+        meta = json.loads((output_dir / "overlay.json").read_text(encoding="utf-8"))
+        if "source_takes" in result and result["source_takes"] != taken(meta):
+            return "takes"
+    except (OSError, ValueError, KeyError):
+        return None
+    return None if result.get("engine") == ENGINE_VERSION else "engine"
+
+
 def status(task_id: str, output_dir: Path) -> Dict:
     """進行中・完了した歌い直しの状態。サーバーを再起動した後は、保存した結果を返す。"""
     job = JOBS.get(task_id)
-    if job:
-        return job
-    saved = output_dir / "resing" / "result.json"
-    if saved.exists():
+    if job is None:
         try:
-            return {"status": "completed", "progress": 100, "stage": "完了",
-                    "result": json.loads(saved.read_text(encoding="utf-8"))}
-        except Exception:  # noqa: BLE001
-            pass
-    return {"status": "none"}
+            saved = json.loads((output_dir / "resing" / "result.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"status": "none"}
+        job = {"status": "completed", "progress": 100, "stage": "完了", "result": saved}
+    if job.get("status") != "completed":
+        return job
+    return dict(job, outdated=outdated(job["result"], output_dir))

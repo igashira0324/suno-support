@@ -1,38 +1,18 @@
-import shutil
-import uuid
 import io
-from pathlib import Path
+from urllib.parse import quote
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException
 from fastapi.responses import StreamingResponse
 from pydub import AudioSegment
 
 from core.config import settings
-from core.utils import resolve_web_path, download_audio_from_url
+from core.utils import audio_extension, download_audio_from_url, resolve_web_path, store_upload
 
 router = APIRouter(prefix="/files", tags=["files"])
 
 @router.post("/upload")
-async def upload_file(file: UploadFile = File(...)):
+def upload_file(file: UploadFile = File(...)):
     try:
-        # P2: Handle None content_type
-        content_type = file.content_type or ""
-        # P1: Preserve original extension or guess from content type
-        orig_ext = Path(file.filename or "").suffix
-        if not orig_ext:
-            if "audio/mpeg" in content_type:
-                ext = ".mp3"
-            elif "audio/wav" in content_type or "audio/x-wav" in content_type:
-                ext = ".wav"
-            else:
-                ext = ".mp3" # Default fallback
-        else:
-            ext = orig_ext
-
-        file_id = str(uuid.uuid4())
-        filename = f"{file_id}{ext}"
-        filepath = settings.upload_dir / filename
-        with open(filepath, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+        filepath = store_upload(file.file, settings.upload_dir, audio_extension(file.filename, file.content_type))
         return {"status": "success", "path": str(filepath.resolve()), "filename": file.filename}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -43,11 +23,13 @@ async def download_from_url(url: str = Form(...)):
     try:
         final_path = await download_audio_from_url(url, settings.upload_dir)
         return {"status": "success", "path": str(final_path.resolve())}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 @router.post("/trim")
-async def trim_audio(
+def trim_audio(
     file_path: str = Form(...),
     start_time: float = Form(...),
     end_time: float = Form(...),
@@ -85,7 +67,7 @@ async def trim_audio(
         return StreamingResponse(
             output, 
             media_type="audio/mpeg", 
-            headers={"Content-Disposition": f'attachment; filename="{filename}"'}
+            headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"}
         )
 
     except HTTPException:

@@ -6,8 +6,8 @@
 区間ごとに作ると種で声が変わる (話者埋め込みの類似度 平均 0.83、最小 0.67) が、ある区間の歌声ステムを
 ACE-Step の reference_audio に渡すと 平均 0.97、最小 0.95 まで揃い、歌詞の一致は変わらなかった。
 
-区間の時刻は、歌詞のセクションの長さ (モーラ数) に比例して曲の長さを割り振る近似。前奏や間奏の
-長さは分からないので、ずれる曲ではタグに開始時刻を書ける:  [Verse 1 @0:15]  [Chorus @1:02.5]
+区間の時刻は、曲の構成 (song_map) を読んで決める。小節のはっきりしない曲では、歌詞のセクションの長さ (モーラ数) に
+比例して曲の長さを割り振る。どちらでも、ずれる所はタグに開始時刻を書ける:  [Verse 1 @0:15]  [Chorus @1:02.5]
 行の無いタグ ([Intro] [Interlude] など) は歌わない区間として時間だけ確保する。
 """
 from __future__ import annotations
@@ -20,7 +20,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from lyrics_ja import SECTION_TAG, process_line
+from beats import track
+from lyrics_ja import SECTION_TAG, process_line, section_label
+from song_map import LyricBlock, SongMap, place
 
 logger = logging.getLogger("SunoArchitect.OverlaySections")
 
@@ -35,8 +37,9 @@ GUIDE_FIRST_LEAD_SECONDS = 8.0 # 最初の区間は前奏を少し聴かせる
 EDGE_LOUD_DBFS = -35.0         # ステムの端がこれより大きければ、歌の途中で切れているとみて長めにフェードする
 LONG_FADE_SECONDS = 0.15
 BEAT_SNAP_SECONDS = 1.0        # 境界をこの範囲で最寄りの拍へ寄せる
+MIN_CONFIDENCE = 0.15          # 小節の頭がこれより曖昧な曲 (3 拍子など) は、曲の構成に合わせず歌詞の量で割り振る
 EDGE_FADE_SECONDS = 0.03
-_TIME_IN_TAG = re.compile(r"\s*@?\s*(\d{1,2}):(\d{2}(?:\.\d+)?)\s*(?=[\]］)）】]\s*$)")
+_TIME_IN_TAG = re.compile(r"\s*@?\s*(\d{1,2}):(\d{2}(?:\.\d+)?)\s*(?=[\]］)）】])")
 
 
 @dataclass
@@ -44,7 +47,7 @@ class SectionPlan:
     index: int
     start: float
     end: float
-    lyrics: str            # この区間の歌詞 (元の表記。タグの時刻指定は除いてある)
+    lyrics: str            # この区間の歌詞 (元の表記。タグの時刻の指定は除いてある)
     n_lines: int
     label: str
     timed: bool = False    # 開始時刻が歌詞のタグで指定された
@@ -78,7 +81,7 @@ def _line_weight(line: str) -> float:
 def _blocks(lyrics: str) -> List[Dict[str, Any]]:
     blocks: List[Dict[str, Any]] = []
     current: Optional[Dict[str, Any]] = None
-    for raw in lyrics.replace("\r\n", "\n").split("\n"):
+    for row, raw in enumerate(lyrics.replace("\r\n", "\n").split("\n")):
         if not raw.strip():
             continue
         tag = SECTION_TAG.match(raw)
@@ -88,7 +91,7 @@ def _blocks(lyrics: str) -> List[Dict[str, Any]]:
             if found:
                 time = int(found.group(1)) * 60 + float(found.group(2))
             clean = _TIME_IN_TAG.sub("", raw).strip()
-            current = {"tag": clean, "label": clean.strip("[]［］()（）【】").strip(), "lines": [], "time": time}
+            current = {"tag": clean, "label": section_label(SECTION_TAG.match(clean)["name"]), "lines": [], "time": time, "row": row}
             blocks.append(current)
             continue
         if current is None:
@@ -105,6 +108,16 @@ def _blocks(lyrics: str) -> List[Dict[str, Any]]:
     for b in blocks:
         b["weight"] = sum(_line_weight(ln) for ln in b["lines"]) if b["lines"] else float(EMPTY_SECTION_WEIGHT)
     return blocks
+
+
+def lyric_blocks(blocks: Sequence[Dict[str, Any]]) -> List[LyricBlock]:
+    """歌うセクションを、song_map.place で置く形にする。歌わないセクション ([Interlude] など) は、次のセクションの印として残す。"""
+    out: List[LyricBlock] = []
+    for before, b in zip([None, *blocks], blocks):
+        if b["lines"]:
+            morae = [max(1, round(_line_weight(ln) - LINE_PAUSE_MORAE)) for ln in b["lines"]]
+            out.append(LyricBlock(b["label"], b["lines"], morae, after_rest=bool(before) and not before["lines"]))
+    return out
 
 
 def _apply_guide(blocks: List[Dict[str, Any]], line_times: Dict[int, Tuple[float, float]]) -> None:
@@ -141,16 +154,21 @@ def _apply_guide(blocks: List[Dict[str, Any]], line_times: Dict[int, Tuple[float
             first_vocal = False
 
 
-def _assign_times(blocks: List[Dict[str, Any]], duration: float) -> None:
-    """各ブロックに start/end を付ける。時刻指定のあるブロックを固定点に、間を重みで比例配分する。"""
+def _drop_wrong_times(blocks: List[Dict[str, Any]], duration: float) -> None:
+    """並びに合わない時刻指定は無視する。"""
     last = -1.0
-    for b in blocks:  # 並びに合わない時刻指定は無視する
+    for b in blocks:
         t = b["time"]
         if t is not None and (t <= last or t >= duration):
             logger.warning(f"Ignoring section time {t}s of '{b['tag']}' (out of order or beyond the song)")
-            b["time"] = None
+            b["time"], b["ignored"] = None, True
         elif t is not None:
             last = t
+
+
+def _assign_times(blocks: List[Dict[str, Any]], duration: float) -> None:
+    """各ブロックに start/end を付ける。時刻指定のあるブロックを固定点に、間を重みで比例配分する。"""
+    _drop_wrong_times(blocks, duration)
     if blocks and blocks[0]["time"] is None:
         blocks[0]["time_fixed"] = 0.0
     anchors = [(i, b["time"] if b["time"] is not None else b.get("time_fixed"))
@@ -185,14 +203,16 @@ def _split_long(blocks: List[Dict[str, Any]], max_len: float) -> List[Dict[str, 
             cut = i + 1
             if acc >= half:
                 break
-        mid = b["start"] + (b["end"] - b["start"]) * sum(weights[:cut]) / sum(weights)
-        first = dict(b, lines=b["lines"][:cut], end=mid)
-        second = dict(b, lines=b["lines"][cut:], start=mid, timed=False)
+        on_bar = b.get("line_starts")                   # 曲の構成に合わせて置いたときは、行の頭の小節で分ける
+        mid = on_bar[cut] if on_bar else b["start"] + (b["end"] - b["start"]) * sum(weights[:cut]) / sum(weights)
+        first = dict(b, lines=b["lines"][:cut], end=mid, line_starts=on_bar and on_bar[:cut])
+        second = dict(b, lines=b["lines"][cut:], start=mid, timed=False, line_starts=on_bar and on_bar[cut:])
         queue[:0] = [first, second]
     return out
 
 
-def _merge_short(blocks: List[Dict[str, Any]], min_len: float, max_len: float) -> List[Dict[str, Any]]:
+def _merge_short(blocks: List[Dict[str, Any]], min_len: float, max_len: float, max_gap: float = float("inf")) -> List[Dict[str, Any]]:
+    """min_len より短い区間を隣とまとめる。間が max_gap より長く空いている (間奏のある) 隣とはまとめない。"""
     def joined(a: Dict[str, Any], b: Dict[str, Any]) -> Dict[str, Any]:
         text_a = a.get("text") or _block_text(a)
         text_b = b.get("text") or _block_text(b)
@@ -208,6 +228,10 @@ def _merge_short(blocks: List[Dict[str, Any]], min_len: float, max_len: float) -
                 continue
             nxt = out[i + 1] if i + 1 < len(out) and out[i + 1]["lines"] else None
             prv = out[i - 1] if i > 0 and out[i - 1]["lines"] else None
+            if nxt is not None and nxt["start"] - b["end"] > max_gap:
+                nxt = None
+            if prv is not None and b["start"] - prv["end"] > max_gap:
+                prv = None
             if nxt is not None and nxt["end"] - b["start"] <= max_len:
                 out[i:i + 2] = [joined(b, nxt)]
             elif prv is not None and b["end"] - prv["start"] <= max_len:
@@ -221,6 +245,95 @@ def _merge_short(blocks: List[Dict[str, Any]], min_len: float, max_len: float) -
 
 def _block_text(b: Dict[str, Any]) -> str:
     return "\n".join(([b["tag"]] if b["tag"] else []) + b["lines"])
+
+
+def set_times(parts: Sequence[LyricBlock], blocks: List[Dict[str, Any]], song: SongMap) -> None:
+    """タグの時刻を、歌うセクション (parts = lyric_blocks(blocks)) の小節の指定にする。時刻はだいたいでよく、いちばん近い小節になる。"""
+    _drop_wrong_times(blocks, song.duration)
+    waiting, part, since = iter(parts), None, 0
+    for b in blocks:
+        bar = None if b["time"] is None else int(round(song.bar_at(b["time"])))
+        if b["lines"]:
+            part = next(waiting)
+            part.at, part.within = bar, (since, part.within[1])
+        elif bar is not None:                             # 歌わないセクション: 前はそこまでに歌い終え、次はそこから後で歌い出す
+            since = bar
+            if part:
+                part.within = (part.within[0], bar)
+
+
+def _placed(lyrics: str, song: SongMap, repeat_chorus: bool) -> List[Dict[str, Any]]:
+    """歌うセクションを、曲の構成 (song_map) に合わせて置いたもの。start と end は、歌う最初と最後の小節線。うまく置けないときは空。
+
+    タグに時刻のあるセクションはそこから歌い、残りはその間に置く。
+    """
+    blocks = _blocks(lyrics)
+    sung = [b for b in blocks if b["lines"]]
+    if not sung or song.confidence < MIN_CONFIDENCE:
+        return []
+    parts = lyric_blocks(blocks)
+    set_times(parts, blocks, song)
+    found = place(song, parts, repeat_chorus)
+    if found is None:
+        return []
+    for p, b in zip(found[0], sung):
+        b["times"], b["timed"] = p.times, b["time"] is not None
+        b["lines"] = b["lines"] * p.times
+        b["line_starts"] = [song.time(p.bar + k * p.bars_per_line) for k in range(len(b["lines"]))]
+        b["start"], b["end"] = song.time(p.bar), song.time(p.bar + p.bars)
+    return sung
+
+
+def preview(lyrics: str, song: Optional[SongMap], duration: float, repeat_chorus: bool = True) -> Dict[str, Any]:
+    """始める前に見せる、歌うセクションの位置。row は、そのタグが歌詞の何行目か (0 始まり。タグが無ければ None)。
+    ignored は、タグの時刻が前後の順番に合わず、使わなかったもの。
+
+    placement = "lyrics" は、曲の構成に合わせて置けず、歌詞の量で割り振ったもの (歌付与では、下歌を作って置き直す)。
+    """
+    placed = _placed(lyrics, song, repeat_chorus) if song else []
+    placement = "map" if placed else "lyrics"
+    if not placed:
+        blocks = _blocks(lyrics)
+        _assign_times(blocks, duration)
+        placed = [b for b in blocks if b["lines"]]
+    return {"placement": placement, "sections": [
+        {"label": b["label"] or f"区間 {k}", "row": b.get("row"), "start": round(b["start"], 2), "end": round(b["end"], 2),
+         "first_line": b["lines"][0], "n_lines": len(b["lines"]) // b.get("times", 1), "times": b.get("times", 1),
+         "timed": bool(b.get("timed")), "ignored": bool(b.get("ignored"))} for k, b in enumerate(placed, 1)]}
+
+
+def plan_on_map(lyrics: str, song: SongMap, repeat_chorus: bool = True, max_len: float = MAX_SECTION_SECONDS,
+                min_len: float = MIN_SECTION_SECONDS) -> List[SectionPlan]:
+    """曲の構成 (song_map) に合わせて置いた区間の一覧。うまく置けないときは空。
+
+    歌わない間奏は、どの区間にも入れない。区間の前後には、歌い出しと語尾のために最大 1 小節の余白を取る。
+    """
+    sung = _placed(lyrics, song, repeat_chorus)
+    if not sung:
+        return []
+    for a, b in zip([None] + sung, sung + [None]):
+        gap = (b["start"] if b else song.duration) - (a["end"] if a else 0.0)
+        margin = max(0.0, min(240.0 / song.tempo, gap / 2 if a and b else gap))
+        if a:
+            a["end"] += margin
+        if b:
+            b["start"] -= margin
+    cut = _merge_short(_split_long(sung, max_len), min_len, max_len, max_gap=240.0 / song.tempo)
+    for before, b, after in zip([None] + cut, cut, cut[1:] + [None]):     # 短い区間は、歌の無い前後へ広げる
+        b["end"] = min(max(b["end"], b["start"] + min_len), after["start"] if after else song.duration)
+        b["start"] = max(min(b["start"], b["end"] - min_len), before["end"] if before else 0.0)
+    return _to_plans(cut)
+
+
+def _to_plans(blocks: Sequence[Dict[str, Any]]) -> List[SectionPlan]:
+    plans: List[SectionPlan] = []
+    for b in blocks:
+        if not b["lines"] or b["end"] - b["start"] < 2.0:
+            continue
+        plans.append(SectionPlan(index=len(plans), start=float(b["start"]), end=float(b["end"]),
+                                 lyrics=b.get("text") or _block_text(b), n_lines=len(b["lines"]),
+                                 label=b["label"] or f"区間 {len(plans) + 1}", timed=bool(b.get("timed"))))
+    return plans
 
 
 def plan_sections(lyrics: str, duration: float, beat_times: Optional[Sequence[float]] = None,
@@ -268,15 +381,7 @@ def plan_sections(lyrics: str, duration: float, beat_times: Optional[Sequence[fl
         if abs(nearest - t) <= BEAT_SNAP_SECONDS and blocks[i - 1]["start"] < nearest < blocks[i]["end"]:
             blocks[i]["start"] = nearest
             blocks[i - 1]["end"] = nearest
-
-    plans: List[SectionPlan] = []
-    for b in blocks:
-        if not b["lines"] or b["end"] - b["start"] < 2.0:
-            continue
-        plans.append(SectionPlan(index=len(plans), start=float(b["start"]), end=float(b["end"]),
-                                 lyrics=b.get("text") or _block_text(b), n_lines=len(b["lines"]),
-                                 label=b["label"] or f"区間 {len(plans) + 1}", timed=bool(b.get("timed"))))
-    return plans
+    return _to_plans(blocks)
 
 
 def beat_times_of(audio_path: Path) -> List[float]:
@@ -284,8 +389,8 @@ def beat_times_of(audio_path: Path) -> List[float]:
 
     try:
         y, sr = librosa.load(str(audio_path), sr=22050, mono=True)
-        _tempo, beats = librosa.beat.beat_track(y=y, sr=sr)
-        return [float(t) for t in librosa.frames_to_time(beats, sr=sr)]
+        pulse = track(y, sr)
+        return [float(t) for t in pulse.beats] if pulse else []
     except Exception as exc:  # noqa: BLE001 - 拍が取れなければ境界を寄せないだけ
         logger.warning(f"Beat tracking failed for {audio_path.name}: {exc}")
         return []

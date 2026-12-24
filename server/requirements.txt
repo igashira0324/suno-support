@@ -3,12 +3,9 @@ uvicorn
 pydub
 numpy
 librosa
-transformers
-huggingface_hub
-torch
-torchaudio
+scipy
+torch                          # on Windows pip gives the CPU build; for the GPU, see README.md
 python-multipart
-exllamav2
 requests
 beautifulsoup4
 audio-separator[gpu]>=0.48.0   # Mel-Band RoFormer vocal models (server/separation.py)
@@ -41,5 +38,10 @@ mido
 # Japanese lyric preprocessing (server/lyrics_ja.py): particle readings, numbers, mora counts,
 # and a kanji reader for Vocal Studio when pyopenjtalk is absent. Pure Python, dictionary bundled.
 janome
+# Optional: keeps the same singer through all sections of the added vocals (server/overlay_sections.py).
+# Needs a C++ compiler on Windows (webrtcvad).
+# Resemblyzer
+# Optional: "Semantic Search" on the MV Support tab (server/clap_service.py).
+# laion-clap
 # Optional: a better kanji reader for Vocal Studio (janome is used when this is missing).
 # pyopenjtalk-plus

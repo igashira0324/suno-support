@@ -33,14 +33,14 @@ def analyze_suno_logic(url: str):
         return {"error": str(e)}
 
 @router.post("/analyze")
-async def analyze_suno(url: str = Body(..., embed=True)):
+def analyze_suno(url: str = Body(..., embed=True)):
     result = analyze_suno_logic(url)
     if "error" in result:
         raise HTTPException(status_code=500, detail=result["error"])
     return result
 
 @router.get("/info/{song_id}")
-async def get_suno_info(song_id: str):
+def get_suno_info(song_id: str):
     # Try multiple API endpoints
     for api_url in [f"https://studio-api.prod.suno.com/api/feed/?ids={song_id}", f"https://studio-api.suno.ai/api/feed/?ids={song_id}"]:
         try:

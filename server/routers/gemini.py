@@ -1,6 +1,5 @@
-import os
 import logging
-from fastapi import APIRouter, HTTPException, Body, UploadFile, File, Form
+from fastapi import APIRouter, HTTPException, Body, UploadFile, File
 from typing import Optional, List, Dict, Any
 from pydantic import BaseModel
 
@@ -19,7 +18,7 @@ class PromptRequest(BaseModel):
     image_path: Optional[str] = None
 
 @router.post("/upload-image")
-async def upload_image(file: UploadFile = File(...)):
+def upload_image(file: UploadFile = File(...)):
     try:
         from core.config import settings
         import shutil
@@ -76,7 +75,7 @@ async def structure_lyrics(request: StructureRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 @router.post("/analyze-url")
-async def analyze_url(url: str = Body(..., embed=True)):
+def analyze_url(url: str = Body(..., embed=True)):
     metadata = gemini_service.fetch_url_metadata(url)
     if not metadata:
         raise HTTPException(status_code=404, detail="Could not fetch metadata")
@@ -87,6 +86,7 @@ class Phase2Request(BaseModel):
     original_analysis: str
     style_candidates: List[str]
     options: Dict[str, Any] = {}
+    mode: str = "auto"
 
 @router.post("/generate-from-selected-title")
 async def generate_from_selected_title(request: Phase2Request):
@@ -95,7 +95,8 @@ async def generate_from_selected_title(request: Phase2Request):
             selected_title=request.selected_title,
             original_analysis=request.original_analysis,
             style_candidates=request.style_candidates,
-            options=request.options
+            options=request.options,
+            mode=request.mode
         )
         if isinstance(result, dict) and result.get("error"):
             raise HTTPException(status_code=500, detail=result.get("error"))

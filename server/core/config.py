@@ -13,6 +13,9 @@ class Settings(BaseSettings):
     tavily_api_key: str | None = None
 
     # Server Settings
+    # 127.0.0.1: only this PC can reach the backend. It has no login, and it reads and writes files and starts
+    # programs; the UI itself calls http://localhost:8100, so other devices could not use it anyway.
+    backend_host: str = "127.0.0.1"
     backend_port: int = 8100
     frontend_origin: str = "http://localhost:3300"
 

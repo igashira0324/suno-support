@@ -1,11 +1,21 @@
 import requests
 import json
-import time
 import logging
 
 logger = logging.getLogger("SunoArchitect.AceStep")
 
 ACESTEP_API_URL = "http://127.0.0.1:8101"
+TIMEOUT = (3, 30)      # seconds to connect / to wait for an answer. Jobs are queued, so answers come at once.
+
+# audio_cover_strength: the share of the steps in which the model hears the source. The rest runs without it,
+# which is what a looser cover wants and nobody else: a repaint on turbo at 0.8 also changed what should have
+# stayed (likeness to the original around the range 0.70 / 0.78, at 1.0 it is 0.91 / 0.93; 3 seeds, 2026-12-24).
+WHOLE_SOURCE = 1.0
+
+def _repaint_range(kwargs):
+    """Start / end of the part to generate, in seconds. The API model sends None for "not given"."""
+    start, end = kwargs.get("repainting_start"), kwargs.get("repainting_end")
+    return {"repainting_start": 0.0 if start is None else start, "repainting_end": -1 if end is None else end}
 
 def release_task(prompt, lyrics, **kwargs):
     """
@@ -46,6 +56,8 @@ def release_task(prompt, lyrics, **kwargs):
             pass
     if kwargs.get("key_scale"):
         payload["key_scale"] = str(kwargs["key_scale"])
+    if kwargs.get("time_signature"):
+        payload["time_signature"] = str(kwargs["time_signature"])
 
     # Handle optional sampling mode
     if kwargs.get("sample_mode"):
@@ -75,11 +87,10 @@ def release_task(prompt, lyrics, **kwargs):
         src_audio = kwargs.get("src_audio_path")
         if src_audio:
             payload["src_audio_path"] = src_audio
-        track_name = kwargs.get("track_name", "vocals")
+        track_name = kwargs.get("track_name") or "vocals"
         payload["instruction"] = f"Generate the {track_name.upper()} track based on the audio context:"
-        payload["repainting_start"] = kwargs.get("repainting_start", 0.0)
-        payload["repainting_end"] = kwargs.get("repainting_end", -1)
-        payload["audio_cover_strength"] = kwargs.get("audio_cover_strength", 0.5)
+        payload.update(_repaint_range(kwargs))
+        payload["audio_cover_strength"] = WHOLE_SOURCE
         payload["instrumental"] = False
         # Timbre reference: sections of one song are generated separately and each seed sings
         # with another voice; a vocal stem passed here keeps the voice the same (speaker
@@ -113,7 +124,7 @@ def release_task(prompt, lyrics, **kwargs):
         # DiT-direct: the model must hear the source to build coordinated accompaniment
         # (thinking=True would make it cover the LM's blind plan instead).
         payload["thinking"] = bool(kwargs.get("thinking", False))
-        payload["audio_cover_strength"] = kwargs.get("audio_cover_strength", 0.8)
+        payload["audio_cover_strength"] = WHOLE_SOURCE
 
     # Log a truncated version for cleanliness
     log_payload = payload.copy()
@@ -129,9 +140,8 @@ def release_task(prompt, lyrics, **kwargs):
         src_audio = kwargs.get("src_audio_path")
         if src_audio:
             payload["src_audio_path"] = src_audio
-        payload["repainting_start"] = kwargs.get("repainting_start", 0.0)
-        payload["repainting_end"] = kwargs.get("repainting_end", -1)
-        payload["audio_cover_strength"] = kwargs.get("audio_cover_strength", 0.8)
+        payload.update(_repaint_range(kwargs))
+        payload["audio_cover_strength"] = WHOLE_SOURCE
         
         # Audio Directed Generation (ADG) for repaint
         if kwargs.get("use_adg"):
@@ -141,16 +151,53 @@ def release_task(prompt, lyrics, **kwargs):
                 payload["reference_audio_path"] = ref_audio
 
     try:
-        response = requests.post(url, json=payload)
+        response = requests.post(url, json=payload, timeout=TIMEOUT)
         response.raise_for_status()
         return response.json()
+    except requests.exceptions.ReadTimeout:
+        error_msg = f"ACE-Step が {TIMEOUT[1]} 秒たっても応答しません。少し待ってからもう一度試してください。"
+        logger.warning(error_msg)
+        return {"code": 504, "error": error_msg}
     except requests.exceptions.ConnectionError:
-        error_msg = "ACE-Step API Server (Port 8101) is currently starting up. Please wait 1-2 minutes for the model to load, then try again. / ACE-Step サーバーが起動中です。モデルのロードに1〜2分かかりますので、少々お待ちください。"
+        # The port opens only after the models are loaded, so "still loading" and "never started" look the same here.
+        error_msg = ("ACE-Step に接続できません。起動してから 1〜2 分は、モデルの読み込みで待ちます。"
+                     "起動していない場合は run.bat（歌付与などは run_base.bat）を開いてください。")
         logger.warning(error_msg)
         return {"code": 503, "error": error_msg}
     except Exception as e:
         logger.error(f"Failed to release task: {e}")
         return {"code": 500, "error": str(e)}
+
+def loaded_models():
+    """Names of the DiT models the ACE-Step server has in memory, or None when it cannot be asked.
+
+    A request for a model that is not loaded is not refused: ACE-Step runs it on whatever it has. run.bat
+    loads turbo only, and turbo does not know the lego / complete / extract tasks.
+    """
+    try:
+        response = requests.get(f"{ACESTEP_API_URL}/v1/models", timeout=3)
+        response.raise_for_status()
+        data = response.json()
+        data = data.get("data", data)
+        if isinstance(data, list):      # the route that answers first: {"data": [{"id": "acestep/acestep-v15-turbo", ...}]}
+            return [str(m["id"]).rsplit("/", 1)[-1] for m in data if m.get("id")]
+        return [m["name"] for m in data.get("models") or [] if m.get("name")]
+    except Exception as e:  # noqa: BLE001 - not being able to ask must not block a generation
+        logger.info(f"Could not list the loaded ACE-Step models: {e}")
+        return None
+
+def active_jobs():
+    """How many jobs the ACE-Step server has queued or running. 0 when the server is not there."""
+    try:
+        response = requests.get(f"{ACESTEP_API_URL}/v1/stats", timeout=(3, 5))
+        response.raise_for_status()
+        body = response.json()
+        jobs = (body.get("data") or body).get("jobs") or {}
+        return int(jobs.get("queued") or 0) + int(jobs.get("running") or 0)
+    except requests.exceptions.ReadTimeout:
+        return 1            # there, but too busy to answer
+    except Exception:  # noqa: BLE001 - closed port, or an answer in another form
+        return 0
 
 def query_result(task_id):
     """
@@ -160,7 +207,7 @@ def query_result(task_id):
     payload = {"task_id_list": [task_id]}
     
     try:
-        response = requests.post(url, json=payload)
+        response = requests.post(url, json=payload, timeout=TIMEOUT)
         
         logger.info(f"ACE-Step query_result status_code={response.status_code}, body={response.text[:2000]}")
         
@@ -190,11 +237,25 @@ def query_result(task_id):
                     task_info["stage"] = parsed[0].get("stage")
             return task_info
         return {"status": 2, "error": f"Invalid API response: {data.get('code')}"}
+    except requests.exceptions.ReadTimeout:
+        # Busy generating: the job is still running. Callers have their own overall deadline.
+        return {"status": 0, "error": None}
     except requests.exceptions.ConnectionError:
         return {"status": 2, "error": "Connection failed: ACE-Step API Server (8101) is unreachable."}
     except Exception as e:
         logger.error(f"Failed to query result: {e}")
         return {"status": 2, "error": str(e)}
+
+def failure_reason(task_info):
+    """Why a job failed, for the user. ACE-Step leaves the reason out of the result of a failed job; the last line
+    of its log is returned next to it (progress_text), and that is usually the error."""
+    if task_info.get("error"):
+        return str(task_info["error"])
+    parsed = task_info.get("result")
+    if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict) and parsed[0].get("error"):
+        return str(parsed[0]["error"])
+    last = str(task_info.get("progress_text") or "").strip()
+    return "ACE-Step の生成に失敗しました。" + (f"（ログの最後: {last[:300]}）" if last else "")
 
 def get_audio_url(path):
     """

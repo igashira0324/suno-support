@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -12,7 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from gpu_lease_holder import (  # noqa: E402
-    ACTIVE_WINDOW_SEC, BackendGpuLease, GpuActivity, gate_request, lease_paths,
+    ACTIVE_WINDOW_SEC, BackendGpuLease, GpuActivity, answered, gate_request, lease_paths,
 )
 
 T0 = datetime(2026, 12, 6, 12, 0, 0, tzinfo=timezone.utc)
@@ -78,6 +79,22 @@ class LeaseTest(unittest.TestCase):
         self.lease.release()
         self.assertFalse(self.main.exists())
 
+    def test_refresh_while_someone_reads_the_file(self) -> None:
+        self.assertTrue(self.lease.acquire("x"))
+        with open(self.main, "rb"):                      # Windows does not replace an open file
+            self.assertTrue(self.lease.refresh())
+        self.assertTrue(self.lease.held)
+        self.assertTrue(self.lease.refresh())
+
+    def test_release_while_someone_reads_the_file(self) -> None:
+        self.assertTrue(self.lease.acquire("x"))
+        reader = open(self.main, "rb")
+        closing = threading.Timer(0.2, reader.close)
+        closing.start()
+        self.lease.release()
+        closing.join()
+        self.assertFalse(self.main.exists())
+
     def test_live_other_holder_blocks_and_stale_is_taken_over(self) -> None:
         self.write_other(self.main, age_sec=30)
         self.assertFalse(self.lease.acquire("x"))
@@ -118,12 +135,64 @@ class LeaseTest(unittest.TestCase):
         self.act.tick()
         self.assertFalse(self.main.exists())
 
+    def test_lease_follows_the_gpu_not_the_task_list(self) -> None:
+        self.tasks["svs_1"] = {"status": "vocal_synthesis", "type": "svs"}      # Vocal Studio sings on the CPU
+        self.act.tick()
+        self.assertFalse(self.lease.held)
+        using = [True]                                                          # e.g. a cancelled job in its last step
+        self.act.in_use = lambda: using[0]
+        self.act.tick()
+        self.assertTrue(self.lease.held)
+        using[0] = False
+        self.act.tick()
+        self.assertFalse(self.lease.held)
+
+    def test_lease_is_given_back_when_the_step_ends(self) -> None:
+        self.assertIsNone(self.act.claim("sep_1", {}))
+        self.tasks["sep_1"] = {"status": "processing", "type": "separation"}
+        self.act.finished("sep_1")
+        self.assertTrue(self.lease.held, "the job is still at work")
+        self.tasks["sep_1"]["status"] = "completed"
+        self.act.tick()
+        self.assertFalse(self.lease.held, "no waiting for the window")
+        self.assertIsNone(self.act.claim("transcribe", {}))
+        self.act.finished("transcribe")
+        self.assertFalse(self.lease.held, "nothing else is running: at once")
+        self.assertIsNone(gate_request("POST", "/acestep/generate", self.act, env={}))
+        self.act.finished("sep_1")
+        self.assertTrue(self.lease.held, "a request made meanwhile keeps its window")
+
+    def test_a_request_that_was_turned_down_frees_the_lease(self) -> None:
+        start = ("POST", "/api/yue2/generate")
+        self.assertIsNone(gate_request(*start, self.act, env={}))
+        answered(*start, 200, self.act)
+        self.assertTrue(self.lease.held, "the job has started")
+        answered(*start, 400, self.act)
+        self.assertFalse(self.lease.held, "nothing was started")
+        self.tasks["y1"] = {"status": "processing", "type": "yue2"}
+        self.assertIsNone(gate_request(*start, self.act, env={}))
+        answered(*start, 409, self.act)
+        self.assertTrue(self.lease.held, "turned down because of a job that is still running")
+        answered("GET", "/acestep/status/x", 404, self.act)
+        self.assertTrue(self.lease.held)
+
+    def test_claim_takes_the_lease_or_says_who_has_it(self) -> None:
+        self.assertIsNone(self.act.claim("transcribe", {}))
+        self.assertEqual(self.rec()["purpose"], "transcribe")
+        self.lease.release()
+        self.write_other(self.main, 10)
+        self.assertIn("miku-x: clips", self.act.claim("transcribe", {}))
+        self.assertFalse(self.lease.held)
+        self.assertIsNone(self.act.claim("transcribe", {"SUNO_IGNORE_GPU_LEASE": "1"}))
+        self.assertEqual(self.rec()["project"], "miku-x")                       # someone else's record stays
+
     def test_gate_refuses_while_another_holder_is_live(self) -> None:
         self.write_other(self.main, age_sec=5)
         body = gate_request("POST", "/acestep/generate-vocals-overlay", self.act, env={})
         self.assertIsNotNone(body)
         self.assertEqual(body["gpuLease"]["project"], "miku-x")
-        self.assertIn("GPU is busy", body["detail"])
+        self.assertIn("GPU をほかの作業が使っています", body["detail"])
+        self.assertNotIn(str(self.main), body["detail"], "no local path in the browser")
         self.assertIsNone(gate_request("POST", "/acestep/generate", self.act, env={"SUNO_IGNORE_GPU_LEASE": "1"}))
         self.assertEqual(self.rec()["holderId"], "gpu-other", "the override does not take the lease")
         self.assertIsNone(gate_request("POST", "/gemini/generate-title", self.act, env={}), "non-GPU routes pass")

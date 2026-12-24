@@ -13,6 +13,8 @@ import asyncio
 import hashlib
 import json
 import logging
+import shutil
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -22,6 +24,8 @@ import librosa
 import soundfile as sf
 
 from core.config import settings
+from core.jobs import find_job
+from core.state import tasks
 from diffsinger_engine import DiffSingerNotInstalled, DiffSingerVoice
 from svs_lyrics import LyricsError, has_reader, parse_lyrics
 from svs_melody import MelodyError, load_sheetsage, plan_vocal_line
@@ -45,8 +49,10 @@ class SVSService:
         self.upload_dir = Path(upload_dir)
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        # Store running tasks for status API
-        self.tasks: Dict[str, Any] = {}
+        # The app-wide store, so that cancelling also reaches the transcription process
+        # (yue2_service watches it) and finished jobs survive a restart.
+        self.tasks: Dict[str, Any] = tasks
+        self._transcribing = threading.Lock()
         self.voice = DiffSingerVoice(settings.diffsinger_voicebank_dir, settings.diffsinger_vocoder_path)
 
     def health(self) -> Dict[str, Any]:
@@ -70,16 +76,33 @@ class SVSService:
         self.tasks[task_id].update({"status": status, "progress": progress, "stage": stage})
 
     # ── 採譜 (音源ごとに 1 回) ───────────────────────────────────────────────
-    def _transcription_dir(self, audio_path: Path) -> Path:
+    def _transcription_dir(self, audio_path: Path, task_id: Optional[str] = None) -> Path:
         """SheetSage2 の出力フォルダ。同じ音源は内容のハッシュで引き当てて再採譜しない
         (歌詞だけ直して作り直すとき、GPU を使う採譜を飛ばせる)。"""
         digest = hashlib.sha1()
         with open(audio_path, "rb") as handle:
             for chunk in iter(lambda: handle.read(1024 * 1024), b""):
                 digest.update(chunk)
-        directory = self.output_dir / "svs_cache" / digest.hexdigest()[:16] / "transcription"
-        if not (directory / "beat.lab").exists():
-            yue2_service.transcribe_instrumental(audio_path, directory, melody_only=True)
+        name = digest.hexdigest()[:16]
+        # 上限より長い曲は先頭だけの採譜になる。上限を変えたら作り直せるように、名前に入れておく。
+        limit = settings.yue2_sheetsage_max_seconds
+        if limit and limit > 0 and librosa.get_duration(path=str(audio_path)) > limit + 0.5:
+            name += f"_{limit:.0f}s"
+        directory = self.output_dir / "svs_cache" / name / "transcription"
+        with self._transcribing:                              # 同じ曲を 2 回押しても採譜は 1 回
+            if not (directory / "beat.lab").exists():
+                part = directory.with_name("transcription.part")
+                shutil.rmtree(part, ignore_errors=True)
+                try:
+                    yue2_service.transcribe_instrumental(audio_path, part, melody_only=True,
+                                                         task_id=task_id, progress=(10, 38))
+                except RuntimeError as exc:
+                    # ここで使うのは拍と旋律 (.lab) だけ。ABC 譜にできなかっただけなら続けられる。
+                    if not (part / "beat.lab").exists():
+                        raise
+                    logger.warning(f"No ABC score for {audio_path.name}, using the .lab files: {exc}")
+                shutil.rmtree(directory, ignore_errors=True)
+                part.replace(directory)
         return directory
 
     # ── パイプライン ────────────────────────────────────────────────────────
@@ -96,7 +119,7 @@ class SVSService:
             lines = parse_lyrics(lyrics, self.voice.phonemes_for)
 
             self._stage(task_id, "transcribing", 8, "SheetSage2 で旋律と拍を採譜中")
-            transcription = load_sheetsage(self._transcription_dir(audio_path), prefer=melody_source,
+            transcription = load_sheetsage(self._transcription_dir(audio_path, task_id), prefer=melody_source,
                                            time_offset=settings.svs_timing_offset_ms / 1000.0)
 
             self._stage(task_id, "planning", 40, "歌詞を旋律に割り当て中")
@@ -155,7 +178,7 @@ class SVSService:
             self.tasks[task_id].update({"progress": 100, "status": "completed", "stage": "完了",
                                         "result": result})
             return result
-        except _Cancelled:
+        except (_Cancelled, InterruptedError):
             logger.info(f"[{task_id}] Cancelled.")
             return {}
         except (LyricsError, MelodyError, Yue2NotInstalled, DiffSingerNotInstalled) as exc:
@@ -215,7 +238,7 @@ class SVSService:
     async def start_task(self, file_path: str, lyrics: str, **options: Any) -> str:
         """Starts the workflow in a background thread and returns the task ID."""
         task_id = f"svs_{uuid.uuid4().hex[:8]}"
-        self.tasks[task_id] = {"status": "queued", "progress": 0, "stage": "待機中"}
+        self.tasks[task_id] = {"status": "queued", "progress": 0, "stage": "待機中", "type": "svs"}
         asyncio.create_task(asyncio.to_thread(self.run_pipeline, task_id, file_path, lyrics, **options))
         return task_id
 
@@ -223,7 +246,7 @@ class SVSService:
         """
         Returns the status and progress of a background task.
         """
-        return self.tasks.get(task_id)
+        return find_job(task_id)
 
     def cancel_task(self, task_id: str) -> bool:
         """

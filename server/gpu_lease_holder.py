@@ -8,9 +8,10 @@ alongside hangs both, so this backend:
   * holds the lease itself while one of its own GPU jobs runs, refreshing heartbeatAt every 20 s,
     and gives it back when nothing is running any more.
 
-"Running" means a task in core.state.tasks that has not reached a terminal status, or a GPU request seen within
-the last ACTIVE_WINDOW_SEC (ACE-Step generation runs inside the 8101 server; the UI keeps polling
-/acestep/status/<id> while it runs, which keeps the window open).
+"Running" means a task in core.state.tasks that has not reached a terminal status, the GPU slot being taken
+(core/jobs.py: a cancelled job keeps it until the step it is in ends), a job in the ACE-Step server on 8101, or a GPU
+request seen within the last ACTIVE_WINDOW_SEC. A step that went through the GPU slot closes its own window when it
+ends, and so does a request that was turned down (bad input, slot taken), so that others need not wait for it.
 
 The record format and the rules (exclusive create, 90 s staleness, release only our own record) are the same as
 remotion/app/scripts/lib/lease.ts. Standard library only. SUNO_IGNORE_GPU_LEASE=1 lets a person run alongside anyway.
@@ -28,6 +29,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
+from core.state import TERMINAL_STATUSES
+
 logger = logging.getLogger("SunoArchitect.gpu_lease")
 
 GPU_LEASE_DIR_ENV = "AIMS_GPU_LEASE_DIR"
@@ -37,7 +40,8 @@ KIND = "gpu"
 STALE_SEC = 90
 HEARTBEAT_SEC = 20
 ACTIVE_WINDOW_SEC = 60
-TERMINAL_STATUSES = {"completed", "success", "failed", "error", "cancelled"}
+# Vocal Studio needs the GPU for its transcription only, and that step takes the GPU slot; the singing runs on the CPU.
+SLOT_ONLY_TYPES = {"svs"}
 
 # server/ -> suno-ai/ -> workspace (F:/AI-i-m-s)
 WORKSPACE = Path(__file__).resolve().parent.parent.parent
@@ -49,6 +53,8 @@ GPU_START_PATHS = (
     "/acestep/separate-url",
     "/acestep/voice-convert",
     "/acestep/generate-vocals-overlay",
+    "/api/yue2/transcribe",
+    "/api/yue2/plan",
     "/api/yue2/generate",
     "/api/yue2/remix",
     "/api/acemusic/generate",
@@ -185,8 +191,11 @@ class BackendGpuLease:
             return False
         new = self._record(rec.get("acquiredAt") or getattr(self, "_acquired_at", _iso(self.clock())))
         tmp = self.main.with_name(self.main.name + ".%d.tmp" % self.pid)
-        tmp.write_text(json.dumps(new, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, self.main)
+        try:
+            tmp.write_text(json.dumps(new, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, self.main)
+        except OSError as exc:      # someone is reading the file right now; the next heartbeat writes it
+            logger.info("GPU lease not refreshed this time: %s", exc)
         return True
 
     def refresh(self) -> bool:
@@ -199,10 +208,12 @@ class BackendGpuLease:
                 return
             rec = _read(self.main)
             if rec and rec.get("holderId") == self.holder_id:
-                try:
-                    self.main.unlink()
-                except OSError:
-                    pass
+                for _ in range(20):
+                    try:
+                        self.main.unlink(missing_ok=True)
+                        break
+                    except OSError:      # someone is reading it; a record left behind would block our own next job
+                        time.sleep(0.05)
             logger.info("GPU lease released")
             self.holder_id = None
 
@@ -210,10 +221,12 @@ class BackendGpuLease:
 class GpuActivity:
     """Decides whether this backend is using the GPU right now, and keeps the lease in step."""
 
-    def __init__(self, lease: BackendGpuLease, tasks: dict, monotonic: Callable[[], float] = time.monotonic) -> None:
+    def __init__(self, lease: BackendGpuLease, tasks: dict, monotonic: Callable[[], float] = time.monotonic,
+                 in_use: Callable[[], bool] = lambda: False) -> None:
         self.lease = lease
         self.tasks = tasks
         self.monotonic = monotonic
+        self.in_use = in_use          # is this backend, or its ACE-Step server, working on the GPU right now?
         self.last_seen = float("-inf")
         self.last_purpose = ""
         self._warned = False
@@ -221,7 +234,7 @@ class GpuActivity:
     def running_tasks(self) -> list[str]:
         out = []
         for tid, t in list(self.tasks.items()):
-            if isinstance(t, dict) and t.get("status") not in TERMINAL_STATUSES:
+            if isinstance(t, dict) and t.get("status") not in TERMINAL_STATUSES and t.get("type") not in SLOT_ONLY_TYPES:
                 out.append("%s:%s" % (t.get("type", "task"), tid))
         return out
 
@@ -230,7 +243,30 @@ class GpuActivity:
         self.last_purpose = purpose
 
     def busy(self) -> bool:
-        return bool(self.running_tasks()) or (self.monotonic() - self.last_seen) <= ACTIVE_WINDOW_SEC
+        return bool(self.running_tasks()) or (self.monotonic() - self.last_seen) <= ACTIVE_WINDOW_SEC or self.in_use()
+
+    def claim(self, purpose: str, env: Optional[dict] = None) -> Optional[str]:
+        """Take the lease for a GPU step that starts now. Returns why it cannot be had, or None."""
+        env = os.environ if env is None else env
+        other = self.lease.other_holder()
+        if other is not None and env.get(IGNORE_ENV) != "1":
+            logger.info("Refused %s: GPU is busy: %s (lease file: %s; a person can set %s=1 to run alongside)",
+                        purpose, describe(other, self.lease.clock()), self.lease.main, IGNORE_ENV)
+            return ("GPU をほかの作業が使っています（%s: %s）。GPU の処理は 1 つずつ動かすため、終わってからもう一度お試しください。"
+                    % (other.get("project"), other.get("purpose")))
+        self.mark(purpose)
+        if other is None:
+            self.lease.acquire(purpose)
+        return None
+
+    def finished(self, purpose: str) -> None:
+        """The GPU step `purpose` is over. Give the lease back now, unless something else is running."""
+        if self.last_purpose == purpose:      # a request made meanwhile keeps its window
+            self.last_seen = float("-inf")
+        try:
+            self.tick()
+        except Exception:  # noqa: BLE001 - the lease must never break the job that has just ended
+            logger.exception("Giving the GPU lease back failed")
 
     def tick(self) -> None:
         """One heartbeat: hold while busy, give back when idle."""
@@ -266,34 +302,38 @@ def start_heartbeat(activity: GpuActivity, interval: float = HEARTBEAT_SEC) -> t
     return stop
 
 
+def _purpose(path: str) -> str:
+    return path.strip("/").replace("/", "-")
+
+
 def gate_request(method: str, path: str, activity: GpuActivity, env: Optional[dict] = None) -> Optional[dict]:
     """Called for every request. Returns a JSON body to answer HTTP 423 with, or None to let the request through."""
-    env = os.environ if env is None else env
     if method == "GET" and path.startswith(GPU_POLL_PREFIXES):
         activity.mark(activity.last_purpose or "acestep-generate")
         return None
     if method != "POST" or path.rstrip("/") not in GPU_START_PATHS:
         return None
-    purpose = path.strip("/").replace("/", "-")
-    other = activity.lease.other_holder()
-    if other is not None and env.get(IGNORE_ENV) != "1":
-        now = activity.lease.clock()
-        return {"detail": "GPU is busy: %s. GPU jobs run one at a time on this machine; wait until it finishes "
-                          "(lease file: %s). To run alongside anyway a person sets %s=1 before starting the backend."
-                          % (describe(other, now), activity.lease.main, IGNORE_ENV),
-                "gpuLease": {k: other.get(k) for k in ("project", "purpose", "pid", "heartbeatAt")}}
-    activity.mark(purpose)
-    if other is None:
-        activity.lease.acquire(purpose)
-    return None
+    refused = activity.claim(_purpose(path), env)
+    if refused is None:
+        return None
+    other = activity.lease.other_holder() or {}
+    return {"detail": refused, "gpuLease": {k: other.get(k) for k in ("project", "purpose", "pid", "heartbeatAt")}}
 
 
-def install(app, tasks: dict, paths: Optional[Iterable[Path]] = None) -> GpuActivity:
+def answered(method: str, path: str, status: int, activity: GpuActivity) -> None:
+    """Called with the status of every answer. A GPU job that was turned down will not use the GPU: close its window."""
+    if status >= 400 and method == "POST" and path.rstrip("/") in GPU_START_PATHS:
+        activity.finished(_purpose(path))
+
+
+def install(app, tasks: dict, paths: Optional[Iterable[Path]] = None,
+            in_use: Callable[[], bool] = lambda: False) -> GpuActivity:
     """Wire the lease into a FastAPI app: a middleware for the gate and a heartbeat started on startup."""
-    from fastapi.responses import JSONResponse  # imported here so the tests need no FastAPI
+    from fastapi.concurrency import run_in_threadpool  # imported here so the tests need no FastAPI
+    from fastapi.responses import JSONResponse
 
     main, legacy = tuple(paths) if paths is not None else lease_paths()
-    activity = GpuActivity(BackendGpuLease(main, legacy), tasks)
+    activity = GpuActivity(BackendGpuLease(main, legacy), tasks, in_use=in_use)
     holder: dict = {}
 
     @app.middleware("http")
@@ -301,7 +341,14 @@ def install(app, tasks: dict, paths: Optional[Iterable[Path]] = None) -> GpuActi
         body = gate_request(request.method, request.url.path, activity)
         if body is not None:
             return JSONResponse(status_code=423, content=body)
-        return await call_next(request)
+        status = 500
+        try:
+            response = await call_next(request)
+            status = response.status_code
+            return response
+        finally:
+            if status >= 400:
+                await run_in_threadpool(answered, request.method, request.url.path, status, activity)
 
     @app.on_event("startup")
     async def _start_gpu_lease_heartbeat():

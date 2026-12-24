@@ -18,7 +18,12 @@ from typing import List, Optional
 
 import jaconv
 
-SECTION_TAG = re.compile(r"^\s*[\[［(（【](?P<name>[^\]］)）】]*)[\]］)）】]\s*$")
+# タグだけの行。「[Chorus (x2)]」「[Chorus] (x2)」「[Verse 1][female vocal]」もタグとみなす (name は最初の括弧の中)。
+# 「(愛してる) ずっと (愛してる)」のように、括弧の外にも文字のある行は歌う行。
+SECTION_TAG = re.compile(
+    r"^\s*(?:(?P<square>[\[［【])|[(（])(?P<name>(?(square)[^\]］】]*|[^)）]*))"
+    r"(?(square)[\]］】](?:\s*(?:[\[［【][^\]］】]*[\]］】]|[(（][^)）]*[)）]))*|[)）])\s*$")
+_REMARK = re.compile(r"\s*[(（][^)）]*[)）]")
 DIGITS = re.compile(r"^[0-9０-９]+$")
 PROLONG = "ー〜～"
 SMALL_Y = set("ゃゅょ")
@@ -279,9 +284,14 @@ class LyricSection:
         return sum(line.morae for line in self.lines)
 
 
+def section_label(name: str) -> str:
+    """タグの名前から但し書きを除く。「Chorus (x2)」→「Chorus」。"""
+    return _REMARK.sub("", name).strip() or name.strip()
+
+
 def section_key(name: str) -> str:
-    """'[Verse 1]' や '% pre-chorus' の名前部分を比較用に揃える (小文字、数字・空白・記号を除く)。"""
-    return re.sub(r"[\s\d_\-]+", "", name.strip().lower())
+    """'[Verse 1]' や '% pre-chorus' の名前部分を比較用に揃える (小文字、数字・空白・記号・但し書きを除く)。"""
+    return re.sub(r"[\s\d_\-]+", "", section_label(name).lower())
 
 
 def lyric_sections(lyrics: str) -> List[LyricSection]:

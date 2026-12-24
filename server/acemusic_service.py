@@ -33,7 +33,7 @@ from typing import Any, Dict, Optional
 
 from core.config import settings
 from core.state import tasks
-from yue2_service import _gpu_slot, raise_if_cancelled
+from core.jobs import gpu_slot, raise_if_cancelled
 
 logger = logging.getLogger("SunoArchitect.AceMusic")
 
@@ -132,7 +132,7 @@ def generate(task_id: str, caption: str, lyrics: str = "", duration: Optional[fl
     missing = missing_parts()
     if missing:
         raise RuntimeError("ACE Music が未導入です: " + ", ".join(missing))
-    with _gpu_slot(task_id):
+    with gpu_slot(task_id):
         free = free_vram_mib()
         if free is not None and free < MIN_FREE_VRAM_MIB:
             raise RuntimeError(

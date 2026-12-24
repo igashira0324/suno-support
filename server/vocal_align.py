@@ -149,44 +149,11 @@ def whisper_words_cached(audio_path: Path, language: Optional[str] = "ja") -> Li
 
 
 # ── 歌詞の行 ↔ 歌われた位置 ──────────────────────────────────────────────
-def match_lines(lines: List[LyricLine], words: List[Word]) -> List[LineMatch]:
-    """各行のかな文字列に最も似た語の並びを、順序を保ったまま探す。"""
-    kana_all = "".join(w.kana for w in words)
-    owner: List[int] = []            # 連結かな文字列の各文字がどの語か
-    for i, w in enumerate(words):
-        owner += [i] * len(w.kana)
-    matches: List[LineMatch] = []
-    cursor = 0                       # 前の行の終わり (文字位置)。順序を保つ
-    for line in lines:
-        target = line.kana
-        n = len(target)
-        if n < MIN_LINE_KANA or cursor >= len(kana_all):
-            continue
-        best: Optional[Tuple[float, int, int]] = None
-        for length in sorted({max(MIN_LINE_KANA, int(round(n * f))) for f in (0.8, 0.9, 1.0, 1.1, 1.2)}):
-            for pos in range(cursor, max(cursor, len(kana_all) - length) + 1):
-                window = kana_all[pos:pos + length]
-                if not window:
-                    continue
-                ratio = difflib.SequenceMatcher(None, target, window, autojunk=False).ratio()
-                if best is None or ratio > best[0]:
-                    best = (ratio, pos, pos + len(window))
-        if best is None or best[0] < MIN_LINE_RATIO:
-            continue
-        ratio, lo, hi = best
-        first_word, last_word = words[owner[lo]], words[owner[min(hi, len(owner)) - 1]]
-        matches.append(LineMatch(line=line.index, start=first_word.start, end=last_word.end, ratio=ratio,
-                                 heard="".join(w.text for w in words[owner[lo]:owner[min(hi, len(owner)) - 1] + 1])))
-        cursor = hi
-    return matches
-
-
 def match_lines_global(lines: List[LyricLine], words: List[Word], per_line: int = 6) -> List[LineMatch]:
-    """match_lines の全体最適版: 行ごとに候補位置を複数持ち、順序を保つ組み合わせのうち類似度の合計が最大のものを選ぶ。
+    """各行が歌われた位置。行ごとに候補を複数持ち、順序を保つ組み合わせのうち類似度の合計が最大のものを選ぶ。
 
-    match_lines は前の行の終わりから先だけを順に探すので、1 行を後ろの似た箇所に取り違えると
-    その間の行をすべて落とす。3 分の歌声 (2026-11-15) では、別の書き起こしで 24 行中 22 行が
-    6 割以上一致していたテイクを 11 行と数えた。こちらは歌付与の採点と区間の位置決めに使う。
+    行を順に 1 つずつ決めると、後ろの似た箇所に取り違えたとき、その間の行をすべて落とす。3 分の歌声 (2026-11-15) では、
+    別の書き起こしで 24 行中 22 行が 6 割以上一致していたテイクを 11 行と数えた。
     """
     kana_all = "".join(w.kana for w in words)
     owner: List[int] = []
@@ -281,7 +248,7 @@ def plan_alignment(*, parsed: Any, lyrics: str, words: List[Word], stem_seconds:
     if not lines or not times:
         plan.warnings.append("歌詞基準の整列をスキップしました（歌詞か Vocal 声部の音符がありません）。")
         return plan
-    matches = match_lines(lines, words)
+    matches = match_lines_global(lines, words)
     if not matches:
         plan.warnings.append(
             "歌詞基準の整列をスキップしました（Whisper の聞き取りに歌詞の行が見つかりませんでした）。無声部トリムで代用します。")

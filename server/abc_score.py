@@ -37,12 +37,16 @@ class Group:
     ins_line: int
 
 
+_WOMAN = re.compile(r"\b(female|woman|women|girls?)\b|女")
+_MAN = re.compile(r"\b(male|man|men|boys?)\b|男")       # 語として見る ("human voice" や "German" は男声の指定ではない)
+
+
 def vocal_target_midi(style: Optional[str]) -> int:
     """スタイル文から歌メロの目標中央値を決める。女性 F4 (65) / 男性 A3 (57) / 不明 D4 (62)。"""
     lower = (style or "").lower()
-    if any(k in lower for k in ("female", "woman", "girl", "女性", "女")):
+    if _WOMAN.search(lower):
         return 65
-    if any(k in lower for k in ("male", "man ", "boy", "男性", "男")):
+    if _MAN.search(lower):
         return 57
     return 62
 

@@ -17,7 +17,8 @@ from typing import Callable, List, Optional
 
 import jaconv
 
-SECTION_TAG = re.compile(r"^\s*[\[［(（【].*[\]］)）】]\s*$")
+from lyrics_ja import SECTION_TAG
+
 PROLONG_MARKS = "ー〜～"
 # 歌わない記号。モーラの境界としてだけ働く。
 IGNORED = set(" \t　、。，．,.!?！？・…‥「」『』（）()[]［］【】<>＜＞\"'’”“—―-－_/／:：;；♪♫☆★*＊~^`|")

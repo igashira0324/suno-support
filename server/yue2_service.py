@@ -13,7 +13,7 @@
                  分離は server/separation.py: 既定 Mel-Band RoFormer、失敗時 htdemucs_ft)
                  / vocal_only (抜いた歌声ステム)
 
-GPU は 1 枚しかないので、採譜・プラン・生成は `_GPU_LOCK` で直列化する
+GPU は 1 枚しかないので、採譜・プラン・生成は `core.jobs.gpu_slot` で直列化する
 (公式 models-and-setup.md「Run the stages sequentially to release GPU memory」)。
 """
 from __future__ import annotations
@@ -29,7 +29,6 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -38,10 +37,12 @@ import numpy as np
 
 from abc_score import (adopt_instrumental_melody, compare_lyrics_to_score, midi_name, vocal_note_counts,
                        vocal_target_midi)
+from beats import tempo_of
 from core.config import settings
+from core.jobs import gpu_slot
 from core.state import tasks
 from lyrics_ja import lyric_sections, reader_available
-from mix_utils import limit_true_peak
+from mix_utils import limit_true_peak, ride, tame_peaks
 from separation import SeparationResult, separate_vocals
 from vocal_align import AlignmentPlan, apply_alignment, plan_alignment, transcription_abc_offset, whisper_words_cached
 
@@ -53,13 +54,10 @@ UPLOADS_DIR = settings.upload_dir / "yue2"
 OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
-KEY_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
 # SongRequest.seed 自体は 0 <= seed < 2**63 を受け付けるが、シードは JSON 数値で UI と
 # 往復するため、ブラウザの倍精度で丸められない 2**53 未満 (Number.MAX_SAFE_INTEGER 以下) に限る。
 SEED_MAX = 2 ** 53
-# GPU を使う工程はすべてこのロックで直列化する。
-_GPU_LOCK = threading.Lock()
 
 # 公式 yue2 のプログレスは stderr に `[YuE2] <状態> <ラベル>: <内容>` 形式で出る。
 # ラベルごとにアプリ側の進捗レンジと、トークン系ステージの想定上限を割り当てる。
@@ -86,7 +84,6 @@ _STAGES_PLAN = {
 }
 # scripts/yue2_transcribe.py が出す `[SheetSage2] Window i/n`。
 _SHEETSAGE_LINE = re.compile(r"^\[SheetSage2\]\s+Window\s+(\d+)\s*/\s*(\d+)")
-_STAGES_TRANSCRIBE = {"Window": (15, 90, None)}
 
 PRESETS: List[Dict[str, Any]] = [
     {
@@ -171,27 +168,6 @@ class Yue2Paths:
 
 def _weights_ready(directory: Path) -> bool:
     return (directory / "config.json").exists() and any(directory.glob("*.safetensors"))
-
-
-def raise_if_cancelled(task_id: Optional[str]) -> None:
-    """`POST /task/{id}/cancel` で中断されていたら工程の境界で抜ける (後工程に進ませない)。"""
-    if task_id and tasks.get(task_id, {}).get("status") == "cancelled":
-        raise InterruptedError("キャンセルされました")
-
-
-@contextmanager
-def _gpu_slot(task_id: Optional[str]):
-    """GPU 工程の直列化。すでに埋まっているときは待機中だと UI に伝えてから待つ。"""
-    if not _GPU_LOCK.acquire(blocking=False):
-        if task_id and task_id in tasks:
-            tasks[task_id]["stage"] = "GPU の空き待ち (別のタスクが実行中)"
-        _GPU_LOCK.acquire()
-    try:
-        # 待っている間に中断されたら GPU を使わずに抜ける (Demucs は途中で止められない)。
-        raise_if_cancelled(task_id)
-        yield
-    finally:
-        _GPU_LOCK.release()
 
 
 class Yue2Service:
@@ -312,10 +288,10 @@ class Yue2Service:
 
     # ── インスト解析 (librosa / in-process) ──────────────────────────────────
     def analyze_instrumental(self, path: Path) -> Dict[str, Any]:
-        """BPM・キー・コード進行・尺を推定する。YuE2 のスタイルプロンプト補助と UI 表示用。"""
+        """BPM・調・和音の流れ (いちばん盛り上がる所の 4 小節)・尺。YuE2 のスタイルプロンプトの補助と、画面の表示に使う。"""
         duration = 0.0
         bpm = 120.0
-        key = "C Major"
+        key = "C major"
         chords: List[str] = []
         status = "ok"
         warning: Optional[str] = None
@@ -323,22 +299,21 @@ class Yue2Service:
         try:
             import librosa
 
-            # 尺はファイル全体から取る (解析自体は先頭 ANALYZE_SECONDS 秒で足りる)。
-            duration = float(librosa.get_duration(path=str(path)))
-            y, sr = librosa.load(str(path), sr=22050, duration=min(duration, 120.0) or 120.0)
-            tempo, _ = librosa.beat.beat_track(y=y, sr=sr)
-            tempo = float(np.atleast_1d(tempo)[0])
-            bpm = round(tempo, 1) if tempo > 0 else 120.0
+            import song_map
+            from music_key import region_between, regions_of_file
 
-            chroma = librosa.feature.chroma_cens(y=y, sr=sr)
-            chroma_avg = np.mean(chroma, axis=1)
-            root = int(np.argmax(chroma_avg))
-            major = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88])
-            minor = np.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17])
-            is_minor = (np.corrcoef(chroma_avg, np.roll(minor, root))[0, 1]
-                        > np.corrcoef(chroma_avg, np.roll(major, root))[0, 1])
-            key = f"{KEY_NAMES[root]} {'minor' if is_minor else 'Major'}"
-            chords = self._estimate_chords(chroma, is_minor, root)
+            # 尺はファイル全体から取る (解析は先頭 2 分で足りる)。
+            duration = float(librosa.get_duration(path=str(path)))
+            y, sr = librosa.load(str(path), sr=song_map.SR, duration=120.0)
+            song = song_map.analyze(y)
+            if song:
+                bpm, keys = round(song.tempo, 1), song.keys
+                top = max(song_map.sections(song), key=lambda s: s.level)
+                halves = [name for bar in song.bars[top.bar:top.bar + 4] for name in bar.chords]
+                chords = [name for name, before in zip(halves, [None] + halves) if name != before]
+            else:                                       # 拍がはっきりしないか、短い
+                bpm, keys = round(tempo_of(y, sr) or 120.0, 1), regions_of_file(path)
+            key = region_between(keys, 0.0, keys[-1].end).name
         except ImportError:
             status = "fallback"
             warning = "librosa が未導入のため BPM・キーを推定できませんでした (既定値を表示しています)。"
@@ -357,25 +332,6 @@ class Yue2Service:
             "analysis_status": status,
             "warning": warning,
         }
-
-    @staticmethod
-    def _estimate_chords(chroma: np.ndarray, is_minor: bool, root_idx: int) -> List[str]:
-        frames = chroma.shape[1]
-        if frames == 0:
-            return []
-        segments = min(8, max(4, frames // 50))
-        seg_len = max(1, frames // segments)
-        chords: List[str] = []
-        for i in range(segments):
-            chunk = chroma[:, i * seg_len:(i + 1) * seg_len]
-            if chunk.shape[1] == 0:
-                continue
-            degree = int(np.argmax(np.mean(chunk, axis=1)))
-            name = KEY_NAMES[degree]
-            if (degree - root_idx) % 12 in (2, 4, 9):
-                name += "m"
-            chords.append(name)
-        return chords
 
     @staticmethod
     def abc_tempo(abc_score: Optional[str]) -> Optional[float]:
@@ -553,9 +509,11 @@ class Yue2Service:
         adopt_melody: bool = True,
         vocal_octave_shift: Optional[int] = None,
         style: Optional[str] = None,
+        progress: tuple[int, int] = (15, 90),
     ) -> Dict[str, Any]:
         """SheetSage2 でインストを採譜し ABC 譜を得る (公式カバー手順のステップ1)。
 
+        progress: タスクの進捗のうち、採譜の開始から終了までに割り当てる範囲 (%)。
         adopt_melody: 歌の無いインスト (Vocal 声部が全休符) では、Ins 声部の旋律を Vocal 声部へ
         自動で写す (SheetSage2 の仕様で旋律は Ins に入る)。vocal_octave_shift を省くと自動調整。
         """
@@ -585,13 +543,13 @@ class Yue2Service:
 
         if task_id and task_id in tasks:
             tasks[task_id]["stage"] = "SheetSage2 でインストを採譜中"
-            tasks[task_id]["progress"] = max(int(tasks[task_id].get("progress", 0)), 10)
+            tasks[task_id]["progress"] = max(int(tasks[task_id].get("progress", 0)), progress[0] - 5)
 
         env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8",
                "HF_HOME": str(self.paths.kit / ".hf-cache")}
-        with _gpu_slot(task_id):
+        with gpu_slot(task_id):
             self._run_staged(cmd, cwd=self.paths.sheetsage2_model, env=env, task_id=task_id,
-                             stages=_STAGES_TRANSCRIBE, log_path=out_dir.parent / "sheetsage2.log",
+                             stages={"Window": (*progress, None)}, log_path=out_dir.parent / "sheetsage2.log",
                              timeout=3600)
 
         score = out_dir / "score.abc"
@@ -808,7 +766,7 @@ class Yue2Service:
         if target.exists():
             shutil.rmtree(target)
         cmd = self._cli_command(request_path, out_root, stage="plan", abc_path=None)
-        with _gpu_slot(task_id):
+        with gpu_slot(task_id):
             self._run_staged(cmd, cwd=self.paths.kit, env=self._yue2_env(), task_id=task_id,
                              stages=_STAGES_PLAN, log_path=run_dir / "plan.log", timeout=3600)
         score = target / "score.abc"
@@ -868,7 +826,7 @@ class Yue2Service:
         if target.exists():
             shutil.rmtree(target)
         cmd = self._cli_command(request_path, out_root, stage="audio", abc_path=abc_path)
-        with _gpu_slot(task_id):
+        with gpu_slot(task_id):
             self._run_staged(cmd, cwd=self.paths.kit, env=self._yue2_env(), task_id=task_id,
                              stages=_STAGES_GENERATE, log_path=run_dir / "generate.log",
                              timeout=7200)
@@ -903,7 +861,7 @@ class Yue2Service:
         失敗したら None (呼び出し側が reimagine へ落とす)。
         """
         out_dir.mkdir(parents=True, exist_ok=True)
-        with _gpu_slot(task_id):
+        with gpu_slot(task_id):
             try:
                 return separate_vocals(mixed_path, out_dir)
             except Exception as exc:  # noqa: BLE001
@@ -938,7 +896,7 @@ class Yue2Service:
             return None, warnings
         language = "ja" if re.search(r"[ぁ-ゖァ-ヺ一-龥]", lyrics) else None
         try:
-            with _gpu_slot(task_id):
+            with gpu_slot(task_id):
                 try:
                     words = whisper_words_cached(vocal_path, language=language)
                 finally:
@@ -974,8 +932,8 @@ class Yue2Service:
         align_mode="lyrics" (歌詞と譜面がある場合) は Whisper で歌詞の歌い出しを探して譜面上の
         時刻へ揃え、テンポのずれも一様に補正する。"onset" は先頭の無声部をトリムして歌い出しを
         t=0 に置く (有声の前奏には効かない)。どちらも vocal_offset を最後に足す。
-        レベルも Demucs 分離後の歌声は控えめなので、有声区間の RMS をインストに対して
-        level_ratio 倍に自動整合したうえで vocal_gain を掛ける。
+        レベルも分離後の歌声は控えめなので、有声区間の RMS をインストに対して
+        level_ratio 倍に自動整合したうえで vocal_gain を掛ける (auto_level)。
         presence_db は歌声の 2.5kHz 以上を持ち上げる量 (dB)。合成歌声 (DiffSinger) は
         この帯域が伴奏に埋もれやすいので Vocal Studio が指定する。
         """
@@ -1061,7 +1019,10 @@ class Yue2Service:
         vox_part = vox[:, :length]
         inst_part = inst
 
-        # ② レベル整合: 有声区間の歌声 RMS を、インスト RMS × level_ratio に合わせる。
+        # ② レベル整合: 伴奏の厚みに合わせて歌の大きさをゆっくり動かし、そのうえで
+        #    有声区間の歌声 RMS を、インスト RMS × level_ratio に合わせる。
+        if auto_level:
+            vox_part = tame_peaks(vox_part * ride(vox_part.mean(axis=0), inst_part.mean(axis=0), sr), sr)
         auto_gain = 1.0
         env2, thr2, frame2 = self._vocal_envelope(vox_part, sr)
         voiced2 = env2 > thr2 if env2.size else np.zeros(0, dtype=bool)
@@ -1092,8 +1053,9 @@ class Yue2Service:
             except Exception as exc:  # noqa: BLE001 - マスタリング失敗は致命的でない
                 logger.warning(f"Mastering failed, using unmastered mix: {exc}")
                 shutil.copy(pre_master, out_path)
+            pre_master.unlink(missing_ok=True)
         else:
-            shutil.copy(pre_master, out_path)
+            pre_master.replace(out_path)
 
         mixed_seconds = length / sr
         if alignment.get("method") == "onset" and trimmed_lead > 0.5:

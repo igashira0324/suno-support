@@ -22,10 +22,10 @@ from typing import Optional
 from fastapi import APIRouter, BackgroundTasks, File, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
+from core.jobs import raise_if_cancelled
 from core.state import tasks
 from lyrics_ja import normalize_lyrics
-from yue2_service import (OUTPUTS_DIR, SEED_MAX, UPLOADS_DIR, Yue2NotInstalled, raise_if_cancelled,
-                          yue2_service)
+from yue2_service import OUTPUTS_DIR, SEED_MAX, UPLOADS_DIR, Yue2NotInstalled, yue2_service
 
 logger = logging.getLogger("SunoArchitect.YuE2Router")
 
@@ -198,6 +198,8 @@ def run_transcribe_task(task_id: str, audio_path: Path, req: TranscribeRequest) 
                 "abc_score": result["abc_score"],
                 "melody_only": result["melody_only"],
                 "melody_adoption": result.get("melody_adoption", {}),
+                # 歌詞基準の整列が、この値で譜面の時刻を音声に合わせる
+                "abc_offset_seconds": result.get("abc_offset_seconds"),
                 "lyrics_fit": lyrics_fit,
                 "warnings": warnings,
                 "processing_time": round(time.time() - started, 1),

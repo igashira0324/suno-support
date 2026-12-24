@@ -13,6 +13,7 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException
 from pydantic import BaseModel, Field
 
 import acemusic_service
+from core.jobs import finish
 from core.state import tasks
 
 logger = logging.getLogger("SunoArchitect.AceMusicRouter")
@@ -38,12 +39,12 @@ def _run(task_id: str, request: GenerateRequest, seed: int) -> None:
     try:
         result = acemusic_service.generate(task_id, request.caption.strip(), request.lyrics.strip(),
                                            request.duration, seed, request.abc)
-        tasks[task_id].update(status="completed", progress=100, stage="完了", result={**result, "seed": seed})
+        finish(task_id, "completed", progress=100, stage="完了", result={**result, "seed": seed})
     except InterruptedError:
         tasks[task_id].update(status="cancelled", stage="中断しました")
     except Exception as error:
         logger.exception("ACE Music generation failed")
-        tasks[task_id].update(status="failed", error=str(error))
+        finish(task_id, "failed", error=str(error))
 
 
 @router.post("/generate")

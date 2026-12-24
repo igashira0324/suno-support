@@ -1,4 +1,6 @@
-"""歌声ステムの分離 (python-audio-separator)。YuE2 Studio の hybrid と ACE-Step 歌付与が共用する。
+"""歌声の分離 (python-audio-separator)。YuE2 Studio の hybrid、ACE-Step 歌付与、ボーカル分離が共用する。
+
+separate_vocals は歌声だけを、split_song は歌声と伴奏の両方を書き出す。
 
 既定は Mel-Band RoFormer (Kim FT2 Bleedless)。audio-separator の公開スコアでは RoFormer 系が
 htdemucs_ft より歌声 SDR で平均 2 dB 以上高く (Kim FT 11.5 / BS-RoFormer 11.6 対 htdemucs_ft 9.2)、
@@ -14,7 +16,7 @@ import logging
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from core.config import settings
 
@@ -42,6 +44,8 @@ class SeparationResult:
     model_file: str
     seconds: float
     warnings: List[str] = field(default_factory=list)
+    instrumental_path: Optional[Path] = None      # split_song だけが書く
+    rest: List[Path] = field(default_factory=list)
 
     @property
     def label(self) -> str:
@@ -59,15 +63,21 @@ def _release_cuda() -> None:
         logger.warning(f"Could not release CUDA cache after separation: {exc}")
 
 
-def _pick_vocal_file(out_dir: Path, names: List[str]) -> Optional[Path]:
+def _stem_files(out_dir: Path, names: List[str]) -> Tuple[Optional[Path], List[Path]]:
+    """書き出されたファイルを (歌声, それ以外) に分ける。ファイル名は「曲名_(Vocals)_モデル名.wav」の形。"""
+    vocal, rest = None, []
     for name in names:
-        if "vocal" in Path(name).name.lower():
-            candidate = Path(name)
-            return candidate if candidate.is_absolute() else out_dir / candidate
-    return None
+        path = Path(name) if Path(name).is_absolute() else out_dir / name
+        stem = path.name.lower().rsplit("_(", 1)[-1]          # 曲名のほうに vocal と入っていても間違えない
+        if vocal is None and stem.startswith("vocal"):
+            vocal = path
+        else:
+            rest.append(path)
+    return vocal, rest
 
 
-def _run_model(model_file: str, input_path: Path, out_dir: Path) -> Path:
+def _run_model(model_file: str, input_path: Path, out_dir: Path, both: bool = False) -> Tuple[Path, List[Path]]:
+    """モデルを 1 つ動かす。both なら歌声以外のステムも書き出す。"""
     from audio_separator.separator import Separator
 
     kwargs = dict(output_dir=str(out_dir), output_format="wav",
@@ -84,10 +94,12 @@ def _run_model(model_file: str, input_path: Path, out_dir: Path) -> Path:
         # 歌声だけ書き出す (伴奏ステムは使わないので時間とディスクの節約)。
         # モデルによってはステム名を解決できず失敗するので、その場合は全ステム出力で再試行する。
         try:
-            separator = Separator(output_single_stem="Vocals", **kwargs)
+            separator = Separator(output_single_stem=None if both else "Vocals", **kwargs)
             separator.load_model(model_filename=model_file)
             names = separator.separate(str(input_path))
         except Exception as single_exc:  # noqa: BLE001
+            if both:
+                raise
             logger.info(f"single-stem separation failed for {model_file} ({single_exc}); retrying with all stems")
             del separator
             separator = None
@@ -95,10 +107,10 @@ def _run_model(model_file: str, input_path: Path, out_dir: Path) -> Path:
             separator = Separator(**kwargs)
             separator.load_model(model_filename=model_file)
             names = separator.separate(str(input_path))
-        vocal = _pick_vocal_file(out_dir, list(names or []))
-        if vocal is None or not vocal.exists():
-            raise RuntimeError(f"{model_file} produced no vocal stem (outputs: {names})")
-        return vocal
+        vocal, rest = _stem_files(out_dir, list(names or []))
+        if vocal is None or not vocal.exists() or (both and not rest):
+            raise RuntimeError(f"{model_file} did not produce the stems needed (outputs: {names})")
+        return vocal, rest
     finally:
         del separator
         _release_cuda()
@@ -121,6 +133,37 @@ def separate_vocals(input_path: Path, out_dir: Path, *, model: Optional[str] = N
 
     失敗したモデルは warnings に残し、次の候補へ進む。全滅したら RuntimeError。
     """
+    return _separate(input_path, out_dir, model, allow_fallback, both=False)
+
+
+def split_song(input_path: Path, out_dir: Path) -> SeparationResult:
+    """曲を歌声と伴奏に分け、`out_dir` の vocals.wav と instrumental.wav に書く。"""
+    result = _separate(input_path, out_dir, None, True, both=True)
+    vocals, instrumental = out_dir / "vocals.wav", out_dir / "instrumental.wav"
+    result.vocal_path.replace(vocals)
+    _join(result.rest, instrumental)
+    result.vocal_path, result.instrumental_path, result.rest = vocals, instrumental, []
+    return result
+
+
+def _join(stems: List[Path], target: Path) -> None:
+    """歌声以外のステムを 1 本の伴奏にまとめる (Demucs はドラム・ベース・その他に分かれる)。"""
+    if len(stems) == 1:
+        stems[0].replace(target)
+        return
+    import numpy as np
+    import soundfile as sf
+
+    parts = [sf.read(str(path), always_2d=True, dtype="float32") for path in stems]
+    length = min(len(audio) for audio, _ in parts)
+    mixed = sum(audio[:length] for audio, _ in parts)
+    peak = float(np.max(np.abs(mixed))) if length else 0.0
+    sf.write(str(target), mixed / peak if peak > 1.0 else mixed, parts[0][1])
+    for path in stems:
+        path.unlink(missing_ok=True)
+
+
+def _separate(input_path: Path, out_dir: Path, model: Optional[str], allow_fallback: bool, both: bool) -> SeparationResult:
     out_dir.mkdir(parents=True, exist_ok=True)
     warnings: List[str] = []
     errors: List[str] = []
@@ -128,7 +171,7 @@ def separate_vocals(input_path: Path, out_dir: Path, *, model: Optional[str] = N
         model_file = VOCAL_MODEL_CHAIN[key]
         started = time.time()
         try:
-            vocal = _run_model(model_file, input_path, out_dir)
+            vocal, rest = _run_model(model_file, input_path, out_dir, both)
         except Exception as exc:  # noqa: BLE001 - 次の候補へ
             reason = str(exc).strip().splitlines()[-1] if str(exc).strip() else type(exc).__name__
             logger.warning(f"Vocal separation with {model_file} failed: {reason}")
@@ -138,5 +181,5 @@ def separate_vocals(input_path: Path, out_dir: Path, *, model: Optional[str] = N
         elapsed = time.time() - started
         logger.info(f"Vocal separation done with {model_file} in {elapsed:.1f}s -> {vocal.name}")
         return SeparationResult(vocal_path=vocal, model_key=key, model_file=model_file,
-                                seconds=round(elapsed, 1), warnings=warnings)
+                                seconds=round(elapsed, 1), warnings=warnings, rest=rest)
     raise RuntimeError("歌声の分離に失敗しました: " + " / ".join(errors))
