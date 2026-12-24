@@ -47,6 +47,7 @@ def main() -> None:
     ap.add_argument("--by", default="large-v3-turbo")
     ap.add_argument("--out", default="pick")
     ap.add_argument("--level", type=float, default=3.0)
+    ap.add_argument("--extra", type=Path, help="行の点に足す表 {テイク: {行: 点}} (JSON)。歌い方の良し悪しなど")
     args = ap.parse_args()
     import pyloudnorm
     import soundfile as sf
@@ -81,6 +82,9 @@ def main() -> None:
 
     move = np.where(np.eye(len(takes), dtype=bool), 0.0, SWITCH + UNLIKE * (1 - alike))
     here = np.array([[c[0] + 0.5 * c[1] + 0.3 * c[2] for c in t["cost"]] for t in takes])        # テイク × 行
+    if args.extra:
+        extra = read(args.extra)
+        here += np.array([[extra[t["name"]].get(str(lid), 0.0) for lid, _, _ in lines] for t in takes])
     assert np.isfinite(here.min(axis=0)).all(), "どのテイクも歌っていない行があります"
     best, back = here[:, 0].copy(), []
     for k in range(1, len(lines)):

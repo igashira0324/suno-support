@@ -168,23 +168,13 @@ def fit_line(sung: np.ndarray, target: np.ndarray, usual: float) -> Tuple[float,
 
 # ── 1 テイク ────────────────────────────────────────────────────────────
 def fit(task: str, name: str, level_db: float) -> dict:
-    import librosa
-    import pedalboard
-    import soundfile as sf
-
     import compose_song as C
-    import resing
-
-    base = HERE / "work" / f"fs_{task}"
-    folder = base / name
-    t0 = time.time()
+    folder = HERE / "work" / f"fs_{task}" / name
     lay = read(folder / "layout.json")
     plan, drafts = read(HERE / "work" / f"cs_{task}" / "plan.json"), read(HERE / "work" / f"cs_{task}" / "drafts.json")
     score = C.build_score(plan, drafts)
     score["sections"] = [score["sections"][s["section"]] for s in lay["sections"]]
     (folder / "score.json").write_text(json.dumps(score, ensure_ascii=False), encoding="utf-8")
-    vocals = take_voice(folder)
-    midi, level = pitch_track(vocals)
     unit = 60.0 / lay["tempo"] / 4
     notes = []
     for sec in lay["sections"]:
@@ -193,6 +183,20 @@ def fit(task: str, name: str, level_db: float) -> dict:
             at = sec["at"] * 16 + s
             notes.append({"section": sec["section"], "score": (at * unit, (at + n) * unit), "pitch": p + SOUNDING,
                           "target": (times[s], times[s + n])})
+    return fit_notes(folder, plan, lay, notes, level_db)
+
+
+def fit_notes(folder: Path, plan: dict, lay: dict, notes: List[dict], level_db: float) -> dict:
+    """notes = [{"section", "score": (楽譜の始まり, 終わり) 秒, "pitch": 鳴る高さ, "target": (伴奏の上の始まり, 終わり) 秒}, …] 時刻順。"""
+    import librosa
+    import pedalboard
+    import soundfile as sf
+
+    import resing
+
+    t0, name = time.time(), folder.name
+    vocals = take_voice(folder)
+    midi, level = pitch_track(vocals)
     sung_at, found = follow([(n["score"][0], n["score"][1], n["pitch"]) for n in notes], midi, lay["seconds"])
 
     # 音程: 音符の中ほどの高さと、曲全体の調律のずれ

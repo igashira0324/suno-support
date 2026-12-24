@@ -208,7 +208,7 @@ def generate(a) -> None:
         pipeline = Pipeline(commands, base / "logs", quiet=True)
         print(f"models loaded in {time.time() - started:.0f}s", flush=True)
         try:
-            for (name, plan), style in ((p, s) for p in plans for s in a.styles):
+            for (name, plan), style in getattr(a, "jobs", None) or [(p, s) for p in plans for s in a.styles]:
                 for seed in a.seeds:
                     t0 = time.time()
                     caption = STYLES[style]
