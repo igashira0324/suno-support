@@ -71,10 +71,8 @@ run_yue2_studio.bat               :: アプリ起動（8100 / 3300）
 
 ## 起動方法
 
-Windows環境で簡単に起動できるよう、`start.bat` を用意しました。
-
-1. プロジェクトルートにある `start.bat` をダブルクリックします。
-2. 自動的に依存関係のチェック、バックエンドの起動、フロントエンドの起動が行われます。
+`run.bat`（ふだんの生成）、`run_base.bat`（歌付与など）、`run_yue2_studio.bat`（YuE 2 Studio / Vocal Studio）を使います。
+使い分けは [README.md](README.md) を見てください。
 
 ---
 **注意**: 初回起動時は `.env` ファイルに Gemini などの API キーを設定してください。

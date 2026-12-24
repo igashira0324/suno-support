@@ -2,7 +2,7 @@
 
 remotion's factory (and its ACE-Step generation) writes F:/AI-i-m-s/.gpu-lease/gpu-lease.json while it uses the GPU
 and refreshes heartbeatAt. A heartbeat newer than 2 minutes means the GPU is busy. On the RTX 3060 12GB, running a
-second GPU job alongside hangs both, and the launchers here also stop the processes on 8100/8101/3300/8080 first,
+second GPU job alongside hangs both, and the launchers here also stop the processes on 8100/8101/3300 first,
 which can kill a server the factory started itself.
 
 Exit codes: 0 = free (or no readable lease), 3 = busy (the launcher stops), 2 = usage error.

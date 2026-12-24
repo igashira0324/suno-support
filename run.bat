@@ -21,11 +21,10 @@ if %errorlevel% equ 3 goto :GpuBusy
 :: Stop only the processes listening on the ports this launcher uses.
 :: It used to kill every python.exe / node.exe, which also took down remotion's factory,
 :: its lease watcher and other projects' servers.
-echo Releasing ports 8100 / 8101 / 3300 / 8080 ...
+echo Releasing ports 8100 / 8101 / 3300 ...
 call :KillPort 8100
 call :KillPort 8101
 call :KillPort 3300
-call :KillPort 8080
 timeout /t 2 /nobreak >nul
 goto :AfterKill
 
@@ -51,8 +50,8 @@ if not exist "node_modules" (
     call npm install
 )
 
-echo [2/4] Installing concurrently for single-window execution...
-call npm install concurrently --save-dev
+echo [2/4] Checking concurrently for single-window execution...
+if not exist "node_modules\concurrently" call npm install
 
 echo [3/4] Checking Backend Environment...
 if not exist "server\venv" (
@@ -63,9 +62,6 @@ if not exist "server\venv" (
 echo Activate venv and installing requirements including soundfile...
 call server\venv\Scripts\activate.bat
 pip install -r server\requirements.txt
-
-echo Starting Local LLM Service (Port 8080)...
-start "Local LLM Service" "local_llm\start_lfm.bat"
 
 echo [4/4] Starting Suno Architect Suite (Unified Window)...
 echo Backend: http://localhost:8100

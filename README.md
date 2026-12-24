@@ -1,99 +1,127 @@
-# ACE-Step Hybrid Suite (v1.5 Stable)
+# Suno Architect（ACE-Step Hybrid Suite）
 
-Suno AI 級の高品質な音楽生成をローカル環境で実現する、ACE-Step 1.5 世代に最適化された統合制作環境です。
-Gemini 3 Flash / 3.1 Pro / 2.5 Flash などの最新AIモデルを活用し、プロンプト生成からボーカル編集、MV制作支援までをワンストップで行えます。
+手元の PC（Windows + NVIDIA GPU）で動く、音楽制作用の Web アプリです。プロンプトと歌詞の作成、曲の生成、
+インストへの歌付与、歌と伴奏の分離、MV 用の音声解析までを 1 つの画面で行えます。
+曲と歌の生成はローカルで動きます。プロンプト・歌詞・画像の解析には Gemini API を使います。
 
----
+確認に使っている環境は、RTX 3060 12GB / Windows 11 です。
 
-## ✨ 主な機能
+## タブとできること
 
-### 1. ACE-STEP v1.5 Integration (Production Ready)
-Suno AI 級の高品質な音楽生成を、**完全ローカル環境**で実現。
-*   **Advanced Control**: 
-    - **詳細パラメータ**: Duration, Guidance Scale, Seed, Batch Size, Thinking Mode を UI から直接制御可能。
-    - **タスクモード最適化**: Cover, Repaint, Lego 各モードに特化した UI。
-    - **Style Presets (New!)**: Suno v4 Emulation, Realistic, Vintage 等のプリセットを選択可能。
-*   **ADG (Audio Directed Generation)**: 参考音源（リファレンストラック）を指定し、そのスタイルや音響特性を保ったまま新しい曲を生成。
-*   **Creative Modes**: Text-to-Music / Cover (Style Transfer) / Repaint / Lego.
-*   **Post-Gen Processing**: 生成後のフェードイン・アウト、無音部分の自動トリミング（Auto-Trim）を統合。
+| タブ | できること | 主なエンジン |
+|---|---|---|
+| **Prompt Gen** | イメージ・参考曲・画像から、スタイル、曲名、歌詞の案を作る | Gemini API |
+| **ACE-Step 1.5** | 曲の生成、カバー、部分修正（Repaint）、トラック追加（Lego）、伴奏付け、**インストへの歌付与**と**歌い直し** | ACE-Step 1.5、DiffSinger |
+| **MV Support** | 音源の取り込み、歌と伴奏の分離、BPM・調・曲の構成の分析、切り出し、歌詞の書き起こし | RoFormer、Whisper、librosa |
+| **Vocal Studio** | インストの旋律を採譜し、歌詞を割り当てて**楽譜どおりに**歌わせる | SheetSage2、DiffSinger |
+| **YuE 2 Studio** | 採譜した楽譜をもとに歌入りの曲を作る（元の伴奏に歌だけを重ねることもできる） | YuE2、SheetSage2 |
+| **Song Studio** | 歌付与を、インストの選択から完成まで順番に進める | ACE-Step 1.5 |
+| **ACE Music** | 曲の説明と歌詞から、歌入りの曲を作る | ACE Music v1 Flash |
 
-### 2. Vocal Studio (Precision Vocal Editing)
-ボーカルの分離、声質変換（Seed-VC）、高品質なクリーンアップを実現。
-*   **Quality Pipeline**: Demucs / BS-RoFormer による高品質分離。
-*   **Voice Conversion**: リファレンス音声を用いた任意の声質変換を適用。
-*   **Pro Tuning**: Diffusion Steps, Pitch Shift などの精密な調整に対応。
+## 起動
 
-### 3. Advanced Prompt Generation
-*   **Dual-Brain Intelligence**: Gemini 3.1 Pro / 3 Flash 等の最新モデルで音楽理論に基づいたプロンプトを生成。
-*   **Image-to-Prompt**: 参考画像から、音楽スタイルや雰囲気を読み取り、最適なプロンプトを生成。
-*   **Search Engine Grounding**: Google Custom Search を活用し、最新トレンドを反映。
-
-### 4. MV Production Support
-MV制作を加速させる、高度なオーディオ編集・解析ツール群。
-*   **Universal URL Import**: YouTube, TikTok, Suno.ai 等のURLから直接オーディオを抽出。
-*   **Audio Intelligence**: BPM、キー、強度曲線（Intensity Curve）を自動検出。
-*   **Precision Waveform Editor**: ミリ秒単位での精密なトリミング範囲指定。
-
----
-
-## 🏗️ アーキテクチャ
-
-```mermaid
-graph TB
-    subgraph "Frontend (Port:3300)"
-        A["AceStepTab (Generation)"]
-        B["VocalStudioTab (Edit/VC)"]
-        C["MvProductionTab (Video Support)"]
-    end
-
-    subgraph "Backend (FastAPI Port:8100)"
-        D["Generation Proxies"]
-        E["Lyrics AI Pipeline"]
-        F["Audio Analysis Engine"]
-    end
-
-    subgraph "Local Engines"
-        G["ACE-Step Engine (Port:8101)"]
-        H["AI Separation (MDX23/Demucs/Seed-VC)"]
-        I["Gemini AI (Cloud/Local)"]
-    end
-
-    A <--> D <--> G
-    B <--> H
-    C <--> F
-    D <--> I
-```
-
----
-
-## 🚀 起動方法
-
-### 1. 一括起動 (推奨)
-Windows環境では、ルートディレクトリにあるバッチファイルを使用することで、フロントエンドとバックエンドを正しいポート設定で同時に起動できます。
+Node.js と Python（3.10〜3.12）が必要です。生成エンジンのモデルは、使うものだけを別に用意します。
 
 ```powershell
-.\start_suno_mv.bat
+copy .env.example .env      # GEMINI_API_KEY を書く
+.\run.bat                   # 初回は server\venv と npm の部品も入る
 ```
 
-- **Frontend**: http://localhost:3300
-- **Backend**: http://localhost:8100
+歌の分離と聞き取りを GPU で動かすには、`server\venv` の PyTorch を CUDA 版に入れ替えます（pip の標準は CPU 版です）。
 
-### 2. 個別起動
-- **フロントエンド**: `npm run dev`
-- **バックエンド**: `cd server && python -m uvicorn main:app --reload --port 8100`
+```powershell
+server\venv\Scripts\pip install "torch==2.5.1+cu121" --index-url https://download.pytorch.org/whl/cu121
+```
 
----
+| 起動ファイル | 使いどころ |
+|---|---|
+| `run.bat` | ふだんの生成（ACE-Step の Turbo モデル） |
+| `run_base.bat` | **歌付与**・Lego・伴奏付け（Base モデルが必要な機能。ほかの機能も使えます） |
+| `run_yue2_studio.bat` | YuE 2 Studio と Vocal Studio（ACE-Step は起動しない） |
 
-## 💡 使用可能なAIモデル
+- 画面は http://localhost:3300 、バックエンドは http://localhost:8100 、ACE-Step は http://localhost:8101 です。
+- GPU の処理は 1 つずつ動かします。ほかの作業が GPU を使っている間は、その旨を表示して受け付けません。
+- 画面を閉じても生成は続きます。もう一度開くと、途中の作業の続きを表示します。
 
-| カテゴリ | モデル名 | 特徴 |
-|---------|---------|------|
-| **LLM (Planning)** | `Gemini 3.x / 2.5` | 高速・高精度な楽曲設計 |
-| **Music (Local)** | `acestep-v15-base / xl` | 柔軟なローカル生成、ADG対応 |
-| **Vocal / Separation** | `Seed-VC`, `RoFormer` | 声質変換・音源分離用 |
-| **Analysis** | `CLAP`, `Whisper` | 音源解析・書き起こし用 |
+## インストへの歌付与
 
----
+どの方式でも元の伴奏は作り直さず、元の音源に歌だけを足します。
 
-## 📝 ライセンス
-MIT License - Developed for the ACE-Step & Suno Community.
+| 方式 | 場所 | 特徴 | 時間の目安（RTX 3060） |
+|---|---|---|---|
+| 歌付与 | ACE-Step 1.5、Song Studio | 旋律も歌声も AI が作る。区間ごとに何テイクも作り、歌詞をよく歌えたものをつなぐ | 3 分の曲で 30〜50 分 |
+| 歌い直し | 歌付与の結果の画面 | 歌付与の旋律とタイミングを使い、DiffSinger の声で歌詞をはっきり歌わせ直す | 3 分半の曲で 4〜6 分（CPU だけで動く） |
+| 楽譜どおりの歌 | Vocal Studio | インストの主旋律や既存の歌の旋律を採譜し、その楽譜どおりに歌わせる | 40 秒の曲で 30〜60 秒（歌声の合成） |
+
+- 歌詞は `[Verse 1]` `[Chorus]` のようなタグで区切ります。曲の小節・和音・盛り上がりを読み、A メロやサビの位置に置きます。
+  前奏や間奏の場所に `[Intro]` `[Interlude]` と書いておくと、位置が合いやすくなります。
+  小節のはっきりしない曲や 3 拍子の曲では、先に下書きの歌を作り、その位置を目安にします。
+- 生成には 30〜50 分かかるので、始める前に「歌う位置を確かめる」を押してください。伴奏を聴きながら各セクションの位置を確認し、
+  ずれている所だけ直せます。直した時刻は歌詞のタグに入り（例: `[Verse 1 @0:15]`）、残りのセクションは自動で置き直します。
+- サビの伴奏が歌詞の 2 倍続くときは、サビの歌詞を 2 回歌わせます（設定で切れます）。
+- 途中で転調する曲では、区間ごとに調を合わせます。
+- 歌の音量は、伴奏との差（dB）で決めます。伴奏の厚い所では少し上げ、薄い所では下げます。伴奏そのものは加工しません
+  （音が割れるときだけ、曲全体を同じ割合で下げます）。
+- 試作中の方式が 1 つあります。伴奏の和音に合わせて旋律を作り、その楽譜を ACE Music v1 Flash に歌わせて重ねるものです
+  （`research/vocal_add_v3/run_song.py`、3 分の曲で 15〜40 分）。画面にはまだ入れていません。
+  `--synth` を付けると、同じ旋律を DiffSinger でも歌い、その声を Flash の歌声に似せて変えた版も作ります（さらに 10 分ほど）。
+  できた版どうしは、同じフォルダの `listen.py` で作るページで聴き比べられます。
+
+### Vocal Studio の設定
+
+- 歌詞は 1 行が 1 フレーズです。助詞の「は」「へ」は「わ」「え」と書きます。漢字を使うには `server/venv` に `pyopenjtalk-plus` が必要です。
+- 歌声の音源（OpenUtau 形式の ONNX）とボコーダーは `diffsinger/` に置きます。場所は `server/core/config.py` の `diffsinger_*` で変えられます。
+- `.env` の `SVS_TIMING_OFFSET_MS`（既定 15）で拍に対する歌の前後を、`DIFFSINGER_EXPRESSIVENESS`（既定 0.8）で音の高さの揺れを変えられます。
+  揺れを増やすと、音を外しやすくなります。
+- 結果は `outputs/svs_xxxxxxxx/` に、`mix.mp3` / `mix.wav`（完成曲）、`vocal.wav`（歌だけ）、`vocal_line.mid`、`score.json` として残ります。
+
+### YuE 2 Studio の準備
+
+```powershell
+py -3.12 scripts\setup_yue2.py    # 初回だけ。約 10GB（専用の venv と公式モデル）
+```
+
+手順と設定は [`docs/YuE2_Studio_Manual.html`](docs/YuE2_Studio_Manual.html) にあります。Windows では `.env` に `YUE2_BACKEND=torch-eager` が必要です。
+導入の状況はタブ上部の「実行環境」で確かめられます。
+
+## 構成
+
+```mermaid
+graph LR
+    UI["画面<br/>React / Vite :3300"] --> API["バックエンド<br/>FastAPI :8100"]
+    API --> ACE["ACE-Step 1.5 API :8101"]
+    API --> SUB["別プロセス<br/>YuE2 / SheetSage2 / ACE Music / Seed-VC"]
+    API --> CPU["バックエンド内 (CPU)<br/>DiffSinger / 曲の分析 / ミックス"]
+    API --> SEP["バックエンド内 (GPU)<br/>RoFormer / Whisper"]
+    API --> GEM["Gemini API"]
+```
+
+| 場所 | 中身 |
+|---|---|
+| `src/features/` | タブごとの画面 |
+| `server/routers/` | API の入口 |
+| `server/core/jobs.py` | 時間のかかる処理の進み具合・中止・GPU の順番待ち |
+| `server/song_map.py`、`beats.py`、`music_key.py` | 曲の拍・小節・和音・調・構成の分析と、歌詞の配置 |
+| `server/overlay_sections.py`、`take_scoring.py` | 歌付与の区間分けと、テイクの採点 |
+| `server/resing.py`、`diffsinger_engine.py` | 歌い直しと、歌声の合成 |
+| `server/mix_utils.py` | 歌を伴奏に重ねるときの音量の合わせ方 |
+| `research/` | 方式を選ぶための実験と測定 |
+
+テストは GPU・モデル・サーバーなしで動きます。
+
+```powershell
+Get-ChildItem server\test_*.py | ForEach-Object { server\venv\Scripts\python.exe -X utf8 $_.FullName }
+```
+
+## モデルと音源のライセンス
+
+このリポジトリにモデルと音源は含まれません。使うときは、それぞれの条件を確かめてください（下は 2026 年 12 月に確認した内容）。
+
+| 名前 | 生成物の扱い |
+|---|---|
+| ACE-Step 1.5 | MIT License |
+| ACE Music v1 Flash | 生成物の権利は主張されない。年間売上が 50 万ドル未満なら商用に使える。生成サービスとして他人に提供するには別の許諾が必要。組み込んだ製品を配るときは「ACE Music」の表記と https://acemusic.ai へのリンクが必要 |
+| DiffSinger 音源「コシラズ」 | 商用に使える。クレジットの表記が必要（歌い直しの結果に、表記する文を出している） |
+| SheetSage2（採譜） | CC BY-NC 4.0（非商用） |
+
+コードは MIT License です。

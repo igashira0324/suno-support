@@ -62,14 +62,16 @@ class Cli(unittest.TestCase):
 class Launchers(unittest.TestCase):
     def test_launchers_check_the_lease_and_never_kill_every_python_or_node(self):
         root = HERE.parent
-        for name in ("run.bat", "run_yue2_studio.bat"):
+        for name in ("run.bat", "run_base.bat", "run_yue2_studio.bat"):
             raw = (root / name).read_bytes()
             raw.decode("ascii")  # cmd.exe re-seeks by byte offset: launchers stay ASCII
             self.assertIn(b"\r\n", raw)
             text = raw.decode("ascii")
             self.assertIn("scripts\\check_gpu_lease.py", text)
             self.assertIn("if %errorlevel% equ 3 goto :GpuBusy", text)  # not "if errorlevel 3": 9009 (no python) would read as busy
-            self.assertLess(text.index("check_gpu_lease.py"), text.index(":KillPort"), name)
+            if ":KillPort" in text:
+                self.assertLess(text.index("check_gpu_lease.py"), text.index(":KillPort"), name)
+            self.assertNotIn("npm install concurrently", text)  # rewrote package.json on every start
             self.assertNotRegex(text.lower(), r'taskkill /f /im "?(python|node)\.exe')
 
 
