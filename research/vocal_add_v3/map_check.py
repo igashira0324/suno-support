@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import hashlib
 import json
 import os
 import pickle
@@ -20,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "server"))
 
 import song_map as sm  # noqa: E402
+from lead_placement import MIN_CONFIDENCE, map_of  # noqa: E402
 
 
 def overlay(task: str) -> dict:
@@ -31,13 +33,16 @@ def blocks_of(lyrics: str):
     return lyric_blocks(_blocks(lyrics))
 
 
-def cached_map(path: str, cache: Path, fresh: bool = False):
-    """曲の地図。保存したもの (自分で書いた控え) は、解析のコードを変えたら使わない。"""
+def cached_map(path: str, cache: Path, fresh: bool = False, lead=None):
+    """曲の地図。保存したもの (自分で書いた控え) は、解析のコードか、伴奏の中身を変えたら使わない。lead = 主旋律 (伴奏だけでは 1 拍目を決めきれない曲で使う)。"""
     code = max((ROOT / "server" / f"{name}.py").stat().st_mtime for name in ("song_map", "beats", "music_key"))
+    audio = hashlib.sha1(Path(path).read_bytes()).hexdigest()
     if not fresh and cache.exists() and cache.stat().st_mtime > code:
-        return pickle.loads(cache.read_bytes())
-    song = sm.analyze_file(path)
-    cache.write_bytes(pickle.dumps(song))
+        kept = pickle.loads(cache.read_bytes())
+        if isinstance(kept, dict) and kept["audio"] == audio and (kept["song"] is None or not lead or kept["song"].confidence >= MIN_CONFIDENCE):
+            return kept["song"]
+    song = map_of(path, lead)
+    cache.write_bytes(pickle.dumps({"audio": audio, "song": song}))
     return song
 
 

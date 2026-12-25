@@ -1,6 +1,8 @@
 """できている楽譜 (score.json) を、別の DiffSinger 音源に歌わせる。CPU だけ。
 
-    server/venv sing_guide.py ov_xxxxxxxx --bank <音源のフォルダ> --name chiaki [--score ds_compose] [--phrases 3]
+    server/venv sing_guide.py ov_xxxxxxxx --name chiaki [--bank <音源のフォルダ>] [--score ds_compose] [--phrases 3]
+
+--bank を省くと、アプリの設定にある音源 (コシラズ) が歌う。
 
 出力: v3 の work/fs_<ov_…>/<名前>/{score.json, voice.wav, vocal.wav, mix.wav} (voice_swap.py や rerender.py がそのまま使える形)
 """
@@ -54,7 +56,7 @@ def carry_over(vocal, old, rate: int, score: dict, kept: list) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("task")
-    ap.add_argument("--bank", type=Path, required=True)
+    ap.add_argument("--bank", type=Path)
     ap.add_argument("--vocoder", type=Path)
     ap.add_argument("--name", required=True)
     ap.add_argument("--score", default="ds_compose")
@@ -74,7 +76,10 @@ def main() -> None:
     a = ap.parse_args()
     import soundfile as sf
     import resing
+    from core.config import settings
     from diffsinger_engine import DiffSingerVoice
+    if not a.bank:
+        a.bank, a.vocoder = settings.diffsinger_voicebank_dir, a.vocoder or settings.diffsinger_vocoder_path
     voice = DiffSingerVoice(a.bank, a.vocoder, stage_steps={"pitch": a.pitch_steps, "variance": a.variance_steps})
     if voice.missing_files():
         raise SystemExit("足りないファイル: " + ", ".join(voice.missing_files()))

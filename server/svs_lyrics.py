@@ -44,7 +44,7 @@ def split_lines(lyrics: str) -> List[str]:
             if line.strip() and not SECTION_TAG.match(line)]
 
 
-def _is_kana_only(text: str) -> bool:
+def only_kana(text: str) -> bool:
     return all(ch in IGNORED or ch in PROLONG_MARKS or "ぁ" <= ch <= "ゖ"
                or "ァ" <= ch <= "ヺ" for ch in text)
 
@@ -66,7 +66,7 @@ def has_reader() -> bool:
 def to_kana(line: str) -> str:
     """行を発音どおりのひらがなにする。"""
     line = jaconv.h2z(line, kana=True, ascii=False, digit=False)  # 半角カナ → 全角
-    if not _is_kana_only(line):
+    if not only_kana(line):
         try:
             import pyopenjtalk
         except Exception as exc:  # noqa: BLE001
@@ -79,7 +79,7 @@ def to_kana(line: str) -> str:
             # 読めない部分を、歌詞に出てくる順にそのまま示す (例: 「君」「隣」「世界」)。
             runs, current = [], ""
             for ch in line:
-                if _is_kana_only(ch):
+                if only_kana(ch):
                     if current:
                         runs.append(current)
                     current = ""

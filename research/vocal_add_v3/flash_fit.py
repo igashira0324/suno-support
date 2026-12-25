@@ -44,17 +44,18 @@ def read(path: Path):
 
 # ── 歌を取り出して音程を測る ─────────────────────────────────────────────
 def take_voice(folder: Path) -> Path:
-    """歌だけの音声。分離してみて歌以外がほとんど無ければ、元の音をそのまま使う (分離で音が傷むため)。"""
-    vocals = folder / "vocals.wav"
-    if vocals.exists():
+    """歌だけの音声。分離してみて歌以外がほとんど無ければ、元の音をそのまま使う (分離で音が傷むため)。
+    前に取り出したものがあれば使うが、そのあとで歌わせ直していたら (元の音のほうが新しければ)、取り出し直す。"""
+    vocals, music = folder / "vocals.wav", folder / "music.wav"
+    if vocals.exists() and not (music.exists() and music.stat().st_mtime > vocals.stat().st_mtime):
         return vocals
     from flash_song import Lease
     from separation import separate_vocals
     with Lease():
-        found = separate_vocals(folder / "music.wav", folder / "sep")
+        found = separate_vocals(music, folder / "sep")
     import librosa
     import soundfile as sf
-    whole, sr = sf.read(str(folder / "music.wav"), dtype="float32", always_2d=True)
+    whole, sr = sf.read(str(music), dtype="float32", always_2d=True)
     voice, _ = librosa.load(str(found.vocal_path), sr=sr, mono=False)
     voice = np.atleast_2d(voice).T[:len(whole)]
     other = 10 * np.log10(np.mean((whole[:len(voice)] - voice) ** 2) / np.mean(voice ** 2))

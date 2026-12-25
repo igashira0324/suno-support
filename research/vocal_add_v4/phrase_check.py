@@ -4,12 +4,14 @@
 
 前の音と次の音の、どちらよりも 15 dB 以上静かな所を「切れ」とみなす (弱く歌い出した音は、切れではない)。
 か・た・ぱ行は発音のために声が短く止まり、さ・は行は息の音だけになるので、その分 (STOP) は切れに数えない。
+続けて歌う長さ = 息を継げる静けさ (BREATH) が、行や言葉の切れ目に出てくるまでの時間。人は 10 秒くらいで息を継ぐ。
 """
 from __future__ import annotations
 
 import argparse
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import List, Tuple
 
@@ -22,6 +24,7 @@ STOP = {**dict.fromkeys(("k", "ky", "t", "ty", "p", "py"), 0.10), **dict.fromkey
         **dict.fromkeys(("s", "sh", "h", "hy", "f", "ch", "ts"), 0.15)}
 OTHER = 0.05                                     # それ以外の音 (母音・な行・ま行・ら行など) は、これより長く静かなら切れ
 BREATH = 0.10                                    # 行のあいだは、これだけ静かな所があれば息を継げている
+LONG = 0.05                                      # 許す長さをこれ以上超えた切れは、はっきり聞こえる
 FALL = 15.0
 
 
@@ -36,7 +39,7 @@ def loudness(y: np.ndarray, sr: int) -> np.ndarray:
 def silence(e: np.ndarray, p: dict, n: dict) -> Tuple[float, float]:
     """音 p と次の音 n のあいだで、どちらの山よりも FALL dB 以上静かな所のうち、いちばん長く続く所 (始まり, 終わり) 秒。無ければ長さ 0。"""
     at = lambda t: int(t * 200)  # noqa: E731
-    left, right = e[at(p["start"]):at(n["start"])], e[at(n["start"]):at(n["end"])]
+    left, right = e[at(p["start"]):at(min(p["end"], n["start"])) + 1], e[at(n["start"]):at(n["end"])]      # 間奏のあとの歌い出しは、少し早く始まることがある。前の音の山と取り違えない
     if not len(left) or not len(right):
         return n["start"], n["start"]
     i, j = at(p["start"]) + int(np.argmax(left)), at(n["start"]) + int(np.argmax(right))
@@ -61,10 +64,15 @@ def study(path: Path, score: dict) -> dict:
     e = loudness(y.mean(1), sr)
     inside, lines = 0, 0
     cut: List[tuple] = []
+    long: List[tuple] = []
     tight: List[tuple] = []
     notes = [n for s in score["sections"] for n in s["notes"]]
+    runs, began = [], notes[0]["start"]
     for p, n in zip(notes, notes[1:]):
         a, b = silence(e, p, n)
+        if b - a >= BREATH and (p["line"] != n["line"] or p["word_end"]):
+            runs.append((round(float(a - began), 1), round(float(began), 1)))
+            began = b
         if p["line"] != n["line"]:
             lines += 1
             if b - a < BREATH:
@@ -73,7 +81,15 @@ def study(path: Path, score: dict) -> dict:
             inside += 1
             if b - a > allowed(n):
                 cut.append((n["line"], p["kana"] + "|" + n["kana"], round(n["start"], 1), round(1000 * (b - a))))
-    return {"inside": inside, "cut": cut, "lines": lines, "tight": tight}
+                if b - a >= allowed(n) + LONG - 1e-6:
+                    long.append(cut[-1])
+    runs.append((round(float(notes[-1]["end"] - began), 1), round(float(began), 1)))
+    return {"inside": inside, "cut": cut, "long": long, "lines": lines, "tight": tight, "runs": sorted(runs, reverse=True)}
+
+
+def clear_breaks(path: Path, score: dict) -> Counter:
+    """行ごとの、言葉の途中ではっきり切れた所の数。"""
+    return Counter(line for line, *_ in study(path, score)["long"])
 
 
 def main() -> None:
@@ -88,8 +104,7 @@ def main() -> None:
         own = V3 / f"fs_{a.task}" / name / "score.json"
         score = json.loads((V3 / f"fs_{a.task}" / a.score / "score.json" if a.score else own).read_text(encoding="utf-8"))
         r = study(voice_path(a.task, name), score)
-        long = sum(x[3] >= 100 for x in r["cut"])
-        print(f"{name:16s} 言葉の途中の切れ {len(r['cut']):2d} / {r['inside']} か所 (0.1 秒以上 {long})  息継ぎのない行間 {len(r['tight'])} / {r['lines']}")
+        print(f"{name:16s} 言葉の途中の切れ {len(r['cut']):2d} / {r['inside']} か所 (はっきり聞こえるもの {len(r['long'])})  息継ぎのない行間 {len(r['tight'])} / {r['lines']}  続けて歌う長さ 最長 {r['runs'][0][0]} 秒 ({r['runs'][0][1]} 秒から)")
         if a.list:
             print("    ", sorted(r["cut"], key=lambda x: -x[3])[:25], "\n     行間:", r["tight"])
 

@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import jaconv
 
@@ -180,6 +180,65 @@ def count_morae(hira: str) -> int:
     return count
 
 
+# ── 読み ───────────────────────────────────────────────────────────────────
+# 歌詞によく出るのに、辞書 (janome の IPADIC) が、ふつうと違う読みを選ぶ言葉。歌詞の言葉 1,400 ほどを読ませて見つけた (2026-12-25)。
+# 語の切れ目に合うときだけ使うので、一人前や十一人の「一人」には効かない。どちらとも読めるもの (故郷・明日・一片・開いた) は、辞書のまま。
+USUAL = dict(pair.split("=") for pair in """
+    一人=ひとり 二人=ふたり 1人=ひとり 2人=ふたり １人=ひとり ２人=ふたり 一歩=いっぽ 三歩=さんぽ 十歩=じゅっぽ 一本=いっぽん 三本=さんぼん 一本道=いっぽんみち
+    一杯=いっぱい 一回=いっかい 一匹=いっぴき 一通=いっつう 一冊=いっさつ 一分=いっぷん 一週間=いっしゅうかん 一千=いっせん 四時=よじ 九時=くじ
+    一粒=ひとつぶ 二粒=ふたつぶ 一雫=ひとしずく 一握り=ひとにぎり 一振り=ひとふり 一声=ひとこえ 一目=ひとめ 一途=いちず
+    一晩=ひとばん 二晩=ふたばん 三晩=みばん 一晩中=ひとばんじゅう 一日中=いちにちじゅう 二十歳=はたち 十六夜=いざよい
+    二日=ふつか 三日=みっか 四日=よっか 五日=いつか 六日=むいか 七日=なのか 八日=ようか 九日=ここのか 十日=とおか 二十日=はつか 明後日=あさって
+    二日間=ふつかかん 三日間=みっかかん 七日間=なのかかん
+    何の=なんの 何て=なんて 何だ=なんだ 何だっ=なんだっ 何だって=なんだって 何だろ=なんだろ 何な=なんな 何です=なんです 何でしょ=なんでしょ 何でも=なんでも 何という=なんという
+    何時だって=いつだって 何色=なにいろ
+    傍=そば 他=ほか 目=め 目と目=めとめ 我=われ 我等=われら 罰=ばつ 獣=けもの 身体=からだ 貴女=あなた 荒野=こうや 稲妻=いなずま 大海原=おおうなばら 生き様=いきざま 憂い=うれい
+    体中=からだじゅう 身体中=からだじゅう 街中=まちじゅう 日本中=にほんじゅう 部屋中=へやじゅう
+    春風=はるかぜ 夜風=よかぜ 雨音=あまおと 粉雪=こなゆき 鈍色=にびいろ
+    神々=かみがみ 花々=はなばな 星々=ほしぼし 隅々=すみずみ 昔々=むかしむかし 軽々=かるがる 高々=たかだか 延々=えんえん 嫌々=いやいや
+    その間=そのあいだ この間=このあいだ 瞬く間=またたくま 知らぬ間=しらぬま 見る間=みるま 寝る間=ねるま なす術=なすすべ 為す術=なすすべ 成す術=なすすべ
+    此の=この 其の=その 此れ=これ 其れ=それ 其処=そこ 此方=こちら 其方=そちら
+    居る=いる 居れ=いれ 居ら=いら 挑め=いどめ 碧い=あおい 碧く=あおく 碧の=あおの 朱い=あかい 朱く=あかく
+    愛おしい=いとおしい 愛おしく=いとおしく 愛おしさ=いとおしさ 愛おしかっ=いとおしかっ 癒や=いや 癒やし=いやし 癒やす=いやす 労わる=いたわる 労わり=いたわり 労わっ=いたわっ
+    失くし=なくし 失くす=なくす 失くさ=なくさ 失くせ=なくせ 失くそ=なくそ 預け=あずけ 抱き寄せ=だきよせ 抱き合=だきあ 抱き合う=だきあう 抱き合っ=だきあっ 抱き合い=だきあい
+    手繰り寄せ=たぐりよせ 仄暗い=ほのぐらい 薄紅=うすべに 識る=しる 識ら=しら 識っ=しっ 堕とす=おとす 堕とし=おとし 摑む=つかむ 摑ん=つかん 摑め=つかめ 燈す=ともす 燈し=ともし
+    騒めき=ざわめき 騒めく=ざわめく 煌く=きらめく 煌き=きらめき 燦めく=きらめく 燦めき=きらめき 揺蕩う=たゆたう 揺蕩い=たゆたい 揺蕩って=たゆたって 流離う=さすらう 流離い=さすらい 流離って=さすらって
+    千切れ=ちぎれ 千切れる=ちぎれる 千切って=ちぎって 千切った=ちぎった 千切る=ちぎる
+    彷徨う=さまよう 彷徨い=さまよい 彷徨っ=さまよっ 彷徨って=さまよって 彷徨おう=さまよおう 彷徨え=さまよえ 彷徨える=さまよえる 彷徨わ=さまよわ
+""".split())
+# 品詞で読みが変わる 1 文字の名詞。ほかの語の後ろに付くとき (窓側・召喚術) は、辞書の読みでよい
+USUAL_NOUN = {("側", "一般"): "そば", ("間", "一般"): "あいだ", ("角", "一般"): "かど", ("術", "一般"): "すべ", ("土", "一般"): "つち",
+              ("額", "一般"): "ひたい", ("度", "一般"): "たび", ("色", "接尾"): "いろ"}
+
+
+def _token_kana(surface: str, reading: Optional[str]) -> str:
+    if reading and reading != "*":
+        return jaconv.kata2hira(reading)
+    # 未知語: かなはそのまま、英字・記号もそのまま (モーラ数には数えない)
+    return jaconv.kata2hira(surface)
+
+
+def _words(line: str) -> List[Tuple[str, str, str]]:
+    """行を (語, 読み, 品詞) に分ける。USUAL の言葉は、何語かに割れていても 1 語にまとめる。"""
+    tokens = [(t.surface, _token_kana(t.surface, t.reading), t.part_of_speech.split(",")) for t in _tokenizer().tokenize(line)]
+    out: List[Tuple[str, str, str]] = []
+    i = 0
+    while i < len(tokens):
+        surface, kana, pos = tokens[i]
+        size = 0 if i and tokens[i - 1][2][1] == "数" else 3           # 数の続き (十一人の「一人」、三度の「度」) は、別の言葉
+        while size and "".join(t[0] for t in tokens[i:i + size]) not in USUAL:
+            size -= 1
+        if size:
+            surface = "".join(t[0] for t in tokens[i:i + size])
+            out.append((surface, USUAL[surface], "名詞"))
+        else:
+            if surface == "後" and (kana == "のち" or not out or out[-1][2] != "名詞"):      # 三日後・卒業後は「ご」
+                kana = "あと"
+            out.append((surface, USUAL_NOUN.get((surface, pos[1]), kana), pos[0]))
+        i += max(1, size)
+    return out
+
+
 # ── 行の処理 ───────────────────────────────────────────────────────────────
 @dataclass
 class NormalizedLine:
@@ -190,26 +249,16 @@ class NormalizedLine:
     changes: List[str] = field(default_factory=list)
 
 
-def _token_kana(surface: str, reading: Optional[str]) -> str:
-    if reading and reading != "*":
-        return jaconv.kata2hira(reading)
-    # 未知語: かなはそのまま、英字・記号もそのまま (モーラ数には数えない)
-    return jaconv.kata2hira(surface)
-
-
 def process_line(line: str, *, particles: bool = True, numbers: bool = True,
                  kana: bool = False, romaji: bool = False) -> NormalizedLine:
     source = jaconv.h2z(line, kana=True, ascii=False, digit=False)
     pieces: List[str] = []
     kana_pieces: List[str] = []
     changes: List[str] = []
-    for token in _tokenizer().tokenize(source):
-        surface = token.surface
-        pos = token.part_of_speech.split(",")[0]
+    for surface, kana_piece, pos in _words(source):
         text = surface
-        kana_piece = _token_kana(surface, token.reading)
-        if numbers and DIGITS.match(surface):
-            read = number_to_kana(surface)
+        if numbers and surface[:1].isdigit():
+            read = number_to_kana(surface) if DIGITS.match(surface) else kana_piece          # 2人 → ふたり
             if read != surface:
                 changes.append(f"{surface}→{read}")
                 text = read

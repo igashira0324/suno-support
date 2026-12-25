@@ -55,20 +55,36 @@ class MetreTest(unittest.TestCase):
     """A song in 3/4 must not be laid on bars of four beats."""
 
     @staticmethod
-    def confidence(beats_per_chord: int, pickup: int = 0) -> float:
+    def confidence(beats_per_chord: int, pickup: int = 0) -> tuple:
         rng = np.random.default_rng(1)
         chords = [np.isin(np.arange(12), triad(name)).astype(float) for name in ("Em", "C", "G", "D")]
         chroma = np.array([chords[2]] * pickup + [chords[b // beats_per_chord % 4] for b in range(160)]).T
         chroma = chroma + rng.uniform(0, 0.35, chroma.shape)
         quiet = rng.uniform(0, 0.1, (4, chroma.shape[1]))
-        return song_map._bar_lines(chroma / np.linalg.norm(chroma, axis=0), quiet, quiet[0], quiet[3])[1]
+        return song_map._bar_lines(chroma / np.linalg.norm(chroma, axis=0), quiet, quiet[0], quiet[3])[1:]
 
     def test_only_four_beats_give_confidence(self) -> None:
         for pickup in range(3):
             for beats, four in ((4, True), (8, True), (2, None), (3, False), (6, False)):
-                sure = self.confidence(beats, pickup)
+                sure, strong = self.confidence(beats, pickup)
                 if four is not None:
                     self.assertEqual(sure > 0.15, four, (beats, pickup, sure))
+                self.assertEqual(strong > 0.15, four is not False, (beats, pickup, strong))
+
+
+class HalfBarTest(unittest.TestCase):
+    """The chords change on beats 1 and 3 alike: the strong beats are clear, but not which of them begins the bar."""
+
+    def test_the_other_half_can_be_chosen(self) -> None:
+        rng = np.random.default_rng(1)
+        chords = [np.isin(np.arange(12), triad(name)).astype(float) for name in ("Em", "C", "G", "D", "Am", "B")]
+        chroma = np.array([chords[(b + 1) // 2 % 6] for b in range(161)]).T + rng.uniform(0, 0.35, (12, 161))
+        quiet = rng.uniform(0, 0.1, (4, 161))
+        first, other = (song_map._bar_lines(chroma / np.linalg.norm(chroma, axis=0), quiet, quiet[0], quiet[3], other_half=half) for half in (False, True))
+        self.assertLess(first[1], 0.5)
+        self.assertGreater(first[2], 0.9)
+        self.assertEqual({first[0][0], other[0][0]}, {1, 3})
+        self.assertEqual((first[1:], set(np.diff(other[0]))), (other[1:], {BEATS}))
 
 
 class MovedBarLineTest(unittest.TestCase):
@@ -130,6 +146,16 @@ class MovedBarLineTest(unittest.TestCase):
         self.assertLess(song.bar_at(41 * BEAT), 10)
         for bar in (0, 3.25, 9.5, 10, 17.75):
             self.assertAlmostEqual(song.bar_at(song.time(bar)), bar)
+
+    def test_sixteenths_of_a_shuffle(self) -> None:
+        heads = np.arange(6) * BEATS
+        straight, swung = (SongMap(10.0, TEMPO, np.arange(21) * BEAT, heads, [], [], np.eye(1), 1.0, swung=feel) for feel in (False, True))
+        self.assertAlmostEqual(straight.unit(1, 6), 5.5 * BEAT)
+        self.assertAlmostEqual(swung.unit(1, 6), (5 + 2 / 3) * BEAT)
+        for u in range(0, 17, 4):
+            self.assertAlmostEqual(swung.unit(2, u), straight.unit(2, u))
+        inside = np.array([swung.unit(0, u) for u in range(5)]) / BEAT
+        self.assertEqual([int(np.abs(inside - heard).argmin()) for heard in (0.0, 1 / 3, 0.5, 2 / 3, 0.75, 1.0)], [0, 1, 2, 2, 2, 4])
 
 
 def section_starts() -> dict:

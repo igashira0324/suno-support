@@ -24,6 +24,8 @@ import mixdown  # noqa: E402
 from noise_check import HOP, powers, spots  # noqa: E402
 
 BAND = 1                                         # noise_check.BANDS の 3〜6 kHz
+LEAST = 0.80                                     # 主役の旋律が聞こえる時間の合格線
+KEPT: dict = {}
 
 
 def semitones(f0: np.ndarray) -> np.ndarray:
@@ -46,20 +48,23 @@ def together(parts: List[Tuple[np.ndarray, np.ndarray, np.ndarray]]) -> np.ndarr
     return np.where(first > np.nanpercentile(first, 95) * 1e-3, 10 * np.log10((gap + 1e-14) / (tone + 1e-14)), np.nan)
 
 
-def main() -> None:
+def study(task: str, name: str) -> List[dict]:
+    """コーラスの鳴る区間ごとの、主役の旋律の聞こえ方と雑音。重ねた声の測定は、同じプロセスの中では使い回す。"""
     import soundfile as sf
     from f0_track import track
     from follow_check import V3, voice_path
-    ap = argparse.ArgumentParser()
-    ap.add_argument("task")
-    ap.add_argument("names", nargs="+")
-    a = ap.parse_args()
-    plan = json.loads((V3 / f"cs_{a.task}" / "plan.json").read_text(encoding="utf-8"))
+    plan = json.loads((V3 / f"cs_{task}" / "plan.json").read_text(encoding="utf-8"))
     n = int(plan["duration"] / HOP)
     t, size = np.arange(n) * HOP, int((plan["duration"] + 1) * mixdown.SR)
 
     def read(name: str, soft: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        path = voice_path(a.task, name)
+        path = voice_path(task, name)
+        key = (str(path), path.stat().st_mtime, soft)
+        if key not in KEPT:
+            KEPT[key] = fresh(path, soft)
+        return KEPT[key]
+
+    def fresh(path: Path, soft: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         y, sr = sf.read(str(path), dtype="float32", always_2d=True)
         y = y.mean(1)
         if soft:
@@ -71,29 +76,40 @@ def main() -> None:
         gap, tone, _ = powers(y, sr, f0, rate)
         return fit(gap[:, BAND]), fit(tone[:, BAND]), fit(semitones(f0[np.clip(np.round(np.arange(n) * HOP * rate).astype(int), 0, len(f0) - 1)]))
 
+    made = json.loads((HERE / "work" / task / name / "mix.json").read_text(encoding="utf-8"))
+    gap, tone, lead = read(made["voice"], 0)
+    parts, pitch, loud = [(gap, tone, np.ones(n))], {}, np.zeros(n)
+    for spec in made.get("harmony") or []:
+        part, db, _, where = (spec + ":").split(":")[:4]
+        g = 10 ** (float(db) / 20) * mixdown.places(where, plan["sections"], mixdown.score_of(task, part) if where else {}, size)[(t * mixdown.SR).astype(int)]
+        x = read(part, made.get("behind") or 0)
+        parts.append((x[0], x[1], g))
+        pitch[part] = np.where(g > 0.01, x[2], np.nan)
+        loud = np.maximum(loud, g)
+    whole, out = read(name, 0)[2], []
+    for k, sec in enumerate(plan["sections"], 1):
+        keep = (t >= sec["start"]) & (t < sec["end"])
+        if (loud[keep] > 0.03).sum() * HOP < 1:              # 前の区間の消え際だけなら数えない
+            continue
+        mine, top, share = heard(whole, lead, pitch, keep & (loud > 0.03))
+        row = {"section": k, "label": sec["label"], "lead": mine, "next": top, "next_share": share}
+        for key, group in (("alone", parts[:1]), ("all", parts)):
+            ratio = np.where(keep, together(group), np.nan)
+            row[key] = (float(np.nanmedian(ratio)), float(sum(q - p for p, q in spots(ratio)) / (HOP * np.isfinite(ratio).sum())))
+        out.append(row)
+    return out
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("task")
+    ap.add_argument("names", nargs="+")
+    a = ap.parse_args()
     for name in a.names:
-        made = json.loads((HERE / "work" / a.task / name / "mix.json").read_text(encoding="utf-8"))
-        gap, tone, lead = read(made["voice"], 0)
-        parts, pitch, loud = [(gap, tone, np.ones(n))], {}, np.zeros(n)
-        for spec in made.get("harmony") or []:
-            part, db, _, where = (spec + ":").split(":")[:4]
-            g = 10 ** (float(db) / 20) * mixdown.places(where, plan["sections"], mixdown.score_of(a.task, part) if where else {}, size)[(t * mixdown.SR).astype(int)]
-            x = read(part, made.get("behind") or 0)
-            parts.append((x[0], x[1], g))
-            pitch[part] = np.where(g > 0.01, x[2], np.nan)
-            loud = np.maximum(loud, g)
-        whole = read(name, 0)[2]
         print(name)
-        for sec in plan["sections"]:
-            keep = (t >= sec["start"]) & (t < sec["end"])
-            if (loud[keep] > 0.03).sum() * HOP < 1:          # 前の区間の消え際だけなら数えない
-                continue
-            mine, top, share = heard(whole, lead, pitch, keep & (loud > 0.03))
-            said = []
-            for group in (parts[:1], parts):
-                ratio = np.where(keep, together(group), np.nan)
-                said.append(f"{np.nanmedian(ratio):.1f} dB ({sum(q - p for p, q in spots(ratio)) / (HOP * np.isfinite(ratio).sum()):.0%})")
-            print(f"  {sec['label']:9s} 主役の旋律が聞こえる時間 {mine:4.0%}  次は {top} {share:.0%}   雑音 主役だけ {said[0]} → 全部 {said[1]}" + ("   ← このパートを 2 dB 下げる" if mine < 0.8 else ""))
+        for r in study(a.task, name):
+            print(f"  {r['label']:9s} 主役の旋律が聞こえる時間 {r['lead']:4.0%}  次は {r['next']} {r['next_share']:.0%}   雑音 主役だけ {r['alone'][0]:.1f} dB ({r['alone'][1]:.0%}) → 全部 {r['all'][0]:.1f} dB ({r['all'][1]:.0%})"
+                  + ("   ← このパートを 2 dB 下げる" if r["lead"] < LEAST else ""))
 
 
 if __name__ == "__main__":

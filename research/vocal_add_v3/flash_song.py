@@ -12,7 +12,6 @@ import argparse
 import json
 import os
 import sys
-import threading
 import time
 from pathlib import Path
 from typing import List, Sequence, Tuple
@@ -20,8 +19,9 @@ from typing import List, Sequence, Tuple
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 ACE = ROOT / "acemusic"
-sys.path[:0] = [str(ACE), str(ROOT / "server")]
+sys.path[:0] = [str(ACE), str(ROOT / "server"), str(HERE)]
 os.environ.update(FLASH_LM_GPU="1", ACEMUSIC_LOW_VRAM="1", HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+from gpu_turn import Lease  # noqa: E402
 
 VOICE = "a clear, expressive young female lead vocal singing in Japanese, close and dry in the mix"
 STYLES = {
@@ -152,33 +152,6 @@ def layout(task: str, wanted: Sequence[int], gap: int, lead: int) -> dict:
 
 
 # ── 歌わせる ────────────────────────────────────────────────────────────
-class Lease:
-    """このワークスペース共通の GPU の利用予約。ほかの作業が使っていたら、終わるのを patience 秒まで待つ。"""
-
-    def __init__(self, patience: float = 180.0):
-        self.patience = patience
-
-    def __enter__(self):
-        from gpu_lease_holder import BackendGpuLease, lease_paths
-        self.lease = BackendGpuLease(*lease_paths())
-        until = time.time() + self.patience
-        while not self.lease.acquire("歌付与の試作 (research/vocal_add_v3)"):
-            if time.time() > until:
-                raise SystemExit(f"GPU はほかの作業が使用中です: {self.lease.other_holder()}")
-            time.sleep(5)
-        self.stop = threading.Event()
-        threading.Thread(target=self._beat, daemon=True).start()
-        return self
-
-    def _beat(self):
-        while not self.stop.wait(20):
-            self.lease.refresh()
-
-    def __exit__(self, *_):
-        self.stop.set()
-        self.lease.release()
-
-
 def generate(a) -> None:
     import numpy as np
     from transformers import AutoTokenizer

@@ -1,0 +1,440 @@
+"""make_song.py・balance.py の確かめ。工程の並び、続きからの再開、失敗と中止、コーラスの鳴らし方。数秒で終わる。  server/venv test_make_song.py"""
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+import balance
+import make_song as ms
+import more_takes
+
+
+class Folder(unittest.TestCase):
+    """作業フォルダを一時の場所に移して動かす。"""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        base = Path(self.temp.name)
+        self.before = ms.HERE, ms.OLD
+        ms.HERE, ms.OLD = base / "v4", base / "v3"
+        self.song = base / "a.wav"
+        self.song.write_bytes(b"x" * 10)
+        ms.set_source("t", self.song, "[Verse 1]\nあ")
+
+    def tearDown(self):
+        ms.HERE, ms.OLD = self.before
+        self.temp.cleanup()
+
+
+class Steps(Folder):
+    def test_every_step_follows_what_it_needs(self):
+        for version in ms.VERSIONS:
+            for chorus in (True, False):
+                seen = set()
+                for s in ms.steps_of("t", version, chorus):
+                    self.assertTrue(set(s.needs) <= seen, (version, chorus, s.key))
+                    self.assertNotIn(s.key, seen)
+                    self.assertTrue(s.makes and s.lane in ("gpu", "cpu"))
+                    seen.add(s.key)
+        self.assertIn(ms.DEFAULT_VERSION, ms.VERSIONS)
+
+    def test_versions_share_the_common_steps(self):
+        keys = lambda v: {s.key for s in ms.steps_of("t", v)}  # noqa: E731
+        self.assertTrue({"split", "read", "plan", "choose", "choir_loose", "clean_loose"} <= keys(3) & keys(4))
+        self.assertTrue(keys(5).isdisjoint({"choir_loose", "sing_loose_e"}))
+        self.assertFalse(any("choir" in k or "clean" in k for k in {s.key for s in ms.steps_of("t", 5, False)}))
+
+    def test_new_words_redo_only_what_uses_them(self):
+        steps = ms.steps_of("t", 5)
+        for s in steps:
+            for p in s.makes:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("{}")
+        self.assertEqual(len(ms.adopt("t", steps)), len(steps))
+        ms.set_source("t", self.song, "[Verse 1]\nい")
+        self.assertEqual(ms.finished("t", ms.steps_of("t", 5)), {"split", "read"})
+
+    def test_one_name_keeps_one_instrumental(self):
+        other = self.song.with_name("b.wav")
+        other.write_bytes(b"y")
+        for bad in (lambda: ms.set_source("t", other, "あ"), lambda: ms.set_source("だめ", self.song, "あ"), lambda: ms.set_source("u", self.song, " "),
+                    lambda: ms.set_source("u", self.song.with_name("no.wav"), "あ")):
+            self.assertRaises(ms.Failed, bad)
+
+    def test_a_song_can_be_looked_at_before_its_words_are_written(self):
+        ms.set_source("new", self.song, None, title="題")
+        with self.assertRaisesRegex(ms.Failed, "歌詞が、まだありません"):
+            ms.steps_of("new")
+        ms.set_source("new", self.song, "[Verse 1]\nあ")
+        self.assertTrue(ms.steps_of("new"))
+        ms.set_source("new", self.song, None)                                             # もう一度見ても、書いた歌詞は消えない
+        self.assertEqual(ms.read(ms.source_file("new"))["lyrics"], "[Verse 1]\nあ")
+
+    def test_names_people_can_read(self):
+        name = lambda task, title: (ms.write(ms.source_file(task), {"title": title}), ms.files_of(task, 5, True)["mix"].name)[1]  # noqa: E731
+        self.assertEqual(name("sv_0123456789ab", "夏の歌: 1/2"), "夏の歌_1_2_01234567_v5.mp3")
+        self.assertEqual(name("natsu", "natsu"), "natsu_v5.mp3")
+        self.assertEqual(name("natsu", "夏の歌"), "夏の歌_natsu_v5.mp3")
+
+    def test_the_song_before_is_being_played(self):
+        """前のできあがりを再生中で置き替えられないときは、どうすればよいかを伝える。"""
+        made = ms.HERE / "work" / "t" / "song_v5"
+        made.mkdir(parents=True)
+        for name in ("render.wav", "vocals.wav"):
+            (made / name).write_bytes(b"new")
+        with mock.patch.object(ms, "OUTPUTS", Path(self.temp.name) / "out"), mock.patch.object(ms.time, "sleep"):
+            old = ms.files_of("t", 5, True)["mix"]
+            old.parent.mkdir()
+            old.write_bytes(b"old")
+            os.utime(old, (1000, 1000))
+            with mock.patch.object(Path, "replace", side_effect=PermissionError), self.assertRaisesRegex(ms.Failed, "再生を止めて"):
+                ms.export("t", 5)
+            self.assertEqual(old.read_bytes(), b"old")
+
+    def test_the_outlook_warns_before_the_long_steps(self):
+        """楽譜の時点で旋律の項目に届きそうになければ、GPU の工程の前に、合わない区間を添えて知らせる。"""
+        score = ms.OLD / "work" / "fs_t" / "lead_words" / "score.json"
+        self.assertEqual(ms.outlook("t", 5), "")                                          # 楽譜がまだ
+        ms.write(score, {"match": {"all": 0.96, "parts": [["Verse 1", 17.5, 0.99], ["Chorus", 52.4, 0.85]]}})
+        self.assertEqual(ms.outlook("t", 5), "")                                          # 1 つの区間が少し低いだけなら、知らせない
+        ms.write(score, {"match": {"all": 0.75, "parts": [["Verse 1", 17.5, 0.97], ["Chorus", 52.4, 0.70], ["Chorus", 69.98, 0.62], ["Outro", 165.0, 0.95]]}})
+        self.assertRegex(ms.outlook("t", 5), "65% ほど.*低いのは 0:52 Chorus（61%）、1:09 Chorus（54%） で、文字の数")
+        self.assertEqual(ms.outlook("t", 3), "")                                          # 3 番の楽譜は別
+        ms.write(score, {"sections": []})                                                 # 前のプログラムで書いた楽譜
+        self.assertEqual(ms.outlook("t", 5), "")
+
+    def test_reading_and_writing_at_the_same_moment(self):
+        """画面が様子を見に来た一瞬と重なっても、記録は書けて、読める (Windows では、そのままだと PermissionError になる)。"""
+        path, until, seen = ms.steps_folder("t") / "x.json", time.time() + 1.0, []
+        ms.write(path, {"n": 0})
+
+        def look() -> None:
+            while time.time() < until:
+                seen.append(ms.read(path)["n"])
+                time.sleep(0.001)
+        with ThreadPoolExecutor(2) as pool:
+            eyes = [pool.submit(look) for _ in range(2)]
+            n = 0
+            while time.time() < until:
+                n += 1
+                ms.write(path, {"n": n})
+                time.sleep(0.001)
+            for eye in eyes:
+                eye.result()                                                           # 読む側でまちがいが起きていれば、ここで出る
+        self.assertGreater(len(seen), 50)
+        self.assertEqual((ms.read(path), [p.name for p in path.parent.iterdir()]), ({"n": n}, ["x.json"]))
+
+    def test_short_notes_lower_the_forecast(self):
+        """音から音へ移る時間は 1 音ごとにほぼ同じなので、短い音の多い区間ほど、時間での一致は下がる。歌詞が合っていれば、知らせない。"""
+        notes = lambda start, length, n: [{"start": start + k * length, "end": start + (k + 1) * length, "kana": "あ"} for k in range(n)]  # noqa: E731
+        score = {"match": {"all": 0.98, "parts": [["Verse 1", 10.0, 1.0], ["Chorus", 20.0, 0.96]]}, "sections": [{"notes": notes(9.95, 0.4, 10)}, {"notes": notes(20.0, 0.16, 40)}]}
+        ms.write(ms.OLD / "work" / "fs_t" / "lead_words" / "score.json", score)
+        found = ms.forecast("t", 5)
+        self.assertEqual([(place, round(share, 2)) for place, share in found.parts], [("0:10 Verse 1", 0.90), ("0:20 Chorus", 0.72)])
+        self.assertEqual((round(found.whole, 2), found.score, ms.outlook("t", 5)), (0.79, 0.98, ""))
+        score["match"]["all"] = 0.85                                                      # 歌詞も合っていない
+        ms.write(ms.OLD / "work" / "fs_t" / "lead_words" / "score.json", score)
+        self.assertIn("文字の数", ms.outlook("t", 5))
+
+    def test_the_number_asked_before_is_kept(self):
+        """番号を書かずに続きを頼まれたら、前と同じ番号で作る。標準の番号を変えたあとでも、途中の曲が別の番号に変わらない。"""
+        self.assertEqual(ms.wanted("t"), (ms.DEFAULT_VERSION, True))
+        ms.write(ms.steps_folder("t") / ms.WANTED, {"version": 3, "chorus": False})
+        self.assertEqual(ms.wanted("t"), (3, False))
+        ms.write(ms.steps_folder("t") / ms.WANTED, {"version": 99, "chorus": True})       # 無くなった番号
+        self.assertEqual(ms.wanted("t"), (ms.DEFAULT_VERSION, True))
+
+    def test_only_what_a_step_needs(self):
+        steps = ms.steps_of("t", 5)
+        self.assertEqual([s.key for s in ms.only(steps, "score")], ["split", "read", "plan", "choose", "score_words"])
+        self.assertEqual([s.key for s in ms.only(steps, "plan")], ["read", "plan"])
+        self.assertEqual(len(ms.only(steps, "check")), len(steps))
+        self.assertRaises(ms.Failed, ms.only, steps, "scores")
+
+    def test_the_song_before_is_kept(self):
+        """作り直しても、前のできあがりは残る。混ぜ直していなければ、書き出しをくり返さない。"""
+        made = ms.HERE / "work" / "t" / "song_v5"
+        made.mkdir(parents=True)
+
+        def convert(command, **more):
+            Path(command[-1]).write_bytes(Path(command[command.index("-i") + 1]).read_bytes())
+
+        def mix(text, later):
+            for name in ("render.wav", "vocals.wav"):
+                (made / name).write_bytes(text)
+                os.utime(made / name, (time.time() + later,) * 2)
+        with mock.patch.object(ms, "OUTPUTS", ms.HERE / "out"), mock.patch.object(ms.subprocess, "run", convert):
+            mix(b"first", -5)
+            for _ in range(2):                                                            # 2 回目は、もう書き出してある
+                ms.export("t", 5)
+                self.assertEqual(len(list(ms.OUTPUTS.iterdir())), 3)
+            mix(b"second", 5)                                                             # 書き出したあとに、混ぜ直した
+            self.assertEqual({p.read_bytes() for p in ms.export("t", 5).values()}, {b"second"})
+        old = [p for p in (ms.HERE / "out").iterdir() if p.read_bytes() == b"first"]
+        self.assertEqual(len(old), 3)
+        self.assertTrue(all(ms.re.search(r"_v5(_vocals)?_\d{4}-\d{4}\.(mp3|wav)$", p.name) for p in old), old)
+
+    def test_time_left(self):
+        make = lambda key, lane, minutes, *needs: ms.Step(key, key, lane, minutes, (), needs)  # noqa: E731
+        steps = [make("a", "gpu", 2), make("b", "cpu", 5, "a"), make("c", "gpu", 4, "a"), make("d", "cpu", 1, "b", "c")]
+        self.assertEqual(ms.minutes_left(steps, set(), {}), 8)                        # a 2 + b 5 (その裏で c) + d 1
+        self.assertEqual(ms.minutes_left(steps, {"a"}, {"b": 3.0}), 5)                # b はあと 2、c は 4、そのあと d
+        self.assertEqual(ms.minutes_left(steps, {"a", "b", "c", "d"}, {}), 0)
+
+
+class Running(Folder):
+    """本物の代わりに、小さな Python を動かす。"""
+
+    def runner(self, *steps, **more) -> ms.Runner:
+        run = ms.Runner("t", **more)
+        run.steps = list(steps)
+        self.said = []
+        run.say = self.said.append
+        return run
+
+    def step(self, key: str, code: str, *needs, lane: str = "cpu", chains: int = 1) -> ms.Step:
+        made = ms.HERE / "work" / "t" / f"{key}.txt"
+        made.parent.mkdir(parents=True, exist_ok=True)
+        text = f"import sys, time, os; from pathlib import Path; made = Path({str(made)!r}); {code}"
+        return ms.Step(key, key, lane, 1, tuple(((sys.executable, "-c", text),) for _ in range(chains)), needs, (made,))
+
+    def test_runs_in_order_and_continues_from_there(self):
+        write = "made.write_text(str(time.time()))"
+        steps = self.step("a", write), self.step("b", write, "a", lane="gpu"), self.step("c", write, "a", chains=2), self.step("d", write, "b", "c")
+        self.runner(*steps).run()
+        done = [e["step"] for e in self.said if e["what"] == "done"]
+        self.assertEqual((done[0], done[-1], set(done)), ("a", "d", set("abcd")))
+        self.assertAlmostEqual(self.said[-1]["progress"], 100)
+        self.runner(*steps).run()
+        self.assertEqual([e["what"] for e in self.said], ["start"])                   # 済んでいれば何もしない
+        steps[2].makes[0].unlink()
+        self.runner(*steps).run()
+        self.assertEqual([e["step"] for e in self.said if e["what"] == "done"], ["c", "d"])      # 無くなった c と、c を使う d だけ
+
+    def test_a_failure_says_why_and_the_rest_can_go_on(self):
+        steps = self.step("a", "sys.exit('字数が多すぎます')"), self.step("b", "time.sleep(1); made.write_text('')", lane="gpu"), self.step("c", "made.write_text('')", "a", "b")
+        with self.assertRaises(ms.Failed) as seen:
+            self.runner(*steps).run()
+        self.assertIn("字数が多すぎます", str(seen.exception))
+        self.assertEqual(ms.finished("t", steps), {"b"})                              # 動いていたほうは終わらせてある
+
+    def test_a_step_that_makes_nothing_fails(self):
+        self.assertRaises(ms.Failed, self.runner(self.step("a", "pass")).run)
+
+    def test_cancel_stops_the_child(self):
+        note = ms.HERE / "pid.txt"
+        run = self.runner(self.step("a", f"Path({str(note)!r}).write_text(str(os.getpid())); time.sleep(60)"))
+        stopped = []
+
+        def stop():                                                                  # 子が動き出すのを待ってから止める (PC が忙しいと、起動に何秒もかかる)
+            until = time.time() + 60
+            while not (note.exists() and note.read_text()) and time.time() < until:
+                time.sleep(0.1)
+            stopped.append(time.time())
+            run.cancel()
+        threading.Thread(target=stop).start()
+        self.assertRaises(ms.Stopped, run.run)
+        self.assertLess(time.time() - stopped[0], 15)
+        import psutil
+        child, until = int(note.read_text()), time.time() + 10
+        while psutil.pid_exists(child) and time.time() < until:                       # Windows は、止めたプログラムを片付けるのに少しかかる
+            time.sleep(0.05)
+        self.assertFalse(psutil.pid_exists(child))
+
+    def test_stop_from_another_window(self):
+        note = ms.HERE / "pid.txt"
+        run = self.runner(self.step("a", f"Path({str(note)!r}).write_text(str(os.getpid())); time.sleep(60)"))
+        stop = ms.steps_folder("t") / ms.STOP
+        ms.write(stop, "")                                                           # 前に止めたときの残り。始めるときに消える
+
+        def ask():
+            until = time.time() + 60
+            while not note.exists() and time.time() < until:
+                time.sleep(0.1)
+            stop.write_text("")
+        threading.Thread(target=ask).start()
+        self.assertRaises(ms.Stopped, run.run)
+        self.assertTrue(note.exists())
+        self.assertFalse(stop.exists())
+
+    def test_the_app_holds_the_gpu(self):
+        """アプリから動かすときは、GPU の工程のあいだだけ順番待ちに入り、子には「予約済み」と伝える。CPU の工程には GPU を見せない。"""
+        from contextlib import contextmanager
+        order = []
+
+        @contextmanager
+        def gpu(step):
+            order.append("in " + step.key)
+            yield
+            order.append("out")
+        look = "made.write_text(os.environ.get('VOCAL_ADD_GPU_HELD', '-') + ' ' + os.environ.get('CUDA_VISIBLE_DEVICES', '-'))"
+        a, b = self.step("a", look, lane="gpu"), self.step("b", look, "a")
+        os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        self.runner(a, b, gpu=gpu).run()
+        self.assertEqual((order, a.makes[0].read_text(), b.makes[0].read_text()), (["in a", "out"], "1 -", "- -1"))
+
+
+class Blocked(Folder):
+    def test_only_if_a_gpu_step_is_left(self):
+        """GPU を使う工程が済んでいれば、GPU が空いていなくても続きを作れる。"""
+        import gpu_turn
+        steps = [ms.Step("a", "a", "gpu", 1, (), room=6000), ms.Step("b", "b", "gpu", 1, (), room=9500), ms.Step("c", "c", "cpu", 1, ())]
+        with mock.patch.object(gpu_turn, "in_the_way", lambda need: f"{need} 空かない"):
+            for done, said in ((set(), "9500 空かない"), ({"b"}, "6000 空かない"), ({"a", "b"}, "")):
+                with mock.patch.object(ms, "finished", lambda task, steps: done):
+                    self.assertEqual(ms.blocked("t", steps), said)
+
+
+class Repairs(Folder):
+    """つないだ歌に直せる誤りが残っていたら、歌い直しを足す。"""
+
+    def row(self, key: str, ok: bool, value: float = 0.0, line: float = 0.02) -> dict:
+        return {"key": key, "title": key, "ok": ok, "value": value, "line": line, "said": "", "where": [], "fix": ""}
+
+    def used(self, *answers) -> dict:
+        """answers = 検査の答え (はじめ、歌い直したあと)。返すのは more.json"""
+        import check_song
+        base = ms.HERE / "work" / "t"
+        for name in ("comp", "best_again", "best_all", "best_deep", "best_quiet"):
+            (base / name).mkdir(parents=True, exist_ok=True)
+            for f in ("render.wav", "judge.json", "render.f0.npy"):
+                (base / name / f).write_text(name)
+            (base / name / "job.json").write_text(json.dumps({"takes": ["a", "b"]}))
+        said, ran = iter(answers), []
+        with mock.patch.object(more_takes, "HERE", ms.HERE), \
+                mock.patch.object(more_takes, "sing_again", lambda task, takes, seeds, caption, starts=(): ran.append([*seeds, *starts]) or ["d" if starts else "c"]), \
+                mock.patch.object(more_takes.subprocess, "run", lambda command, check: ran.append(command[-8:])), mock.patch.object(check_song, "check_voice", lambda *a: next(said)), \
+                mock.patch.object(sys, "argv", ["more_takes.py", "t", "--of", "comp", "--out", "best"]):
+            more_takes.main()
+        self.ran, self.kept = ran, (base / "best" / "render.wav").read_text()
+        return json.loads((base / "best" / "more.json").read_text(encoding="utf-8"))
+
+    def test_a_clean_song_is_left_alone(self):
+        self.used([self.row("words", True), self.row("breath", False)])               # 息継ぎは、歌い直しでは直らない
+        self.assertEqual((self.ran, self.kept), ([], "comp"))
+
+    def test_more_takes_when_something_is_wrong(self):
+        self.used([self.row("flips", False, 1, 0)], [self.row("flips", True)])
+        self.assertEqual((self.ran, self.kept), ([[5, 6, 7, 8], ["a", "b", "c", "--out", "best_all", "--pick", "large-v3-turbo", "small"]], "best_all"))
+
+    def test_wrong_words_are_first_chosen_again(self):
+        self.used([self.row("words", False, 0.05)], [self.row("words", True)])       # いまあるテイクで足りれば、歌い直さない
+        self.assertEqual((self.ran, self.kept), ([["t", "a", "b", "--out", "best_again", "--pick", "large-v3-turbo", "small"]], "best_again"))
+        kept = self.used([self.row("words", False, 0.05)], [self.row("words", False, 0.03)], [self.row("words", False, 0.04)])
+        self.assertEqual((self.ran[1], kept["used"], len(kept["tried"])), ([5, 6, 7, 8], "best_again", 3))                        # 足したほうが悪ければ、その前のものを使う
+
+    def test_keeps_the_first_if_the_second_is_not_better(self):
+        self.used([self.row("phrase", False, 0.05)], [self.row("phrase", False, 0.05), self.row("flips", False, 1, 0)])
+        self.assertEqual(self.kept, "comp")
+        self.assertEqual(self.used([self.row("phrase", False, 0.05)], [self.row("phrase", False, 0.03)])["used"], "best_all")       # 線は超えていても、良くなっていれば使う
+
+    def test_noise_gets_deeper_takes_and_then_one_more_choice(self):
+        """歌い直しを足しても雑音が残ったら、深めの歌い直しを足す。まだ残れば、雑音を重く見て選び直す。そのせいで別の所が落ちたら、使わない。"""
+        noise = lambda value: [self.row("noise", False, value, 0.16)]  # noqa: E731
+        fine = [self.row("noise", True, 0.15, 0.16)]
+        self.used(noise(0.21), fine)                                                    # いつもの深さで足りれば、深くしない
+        self.assertEqual((len(self.ran), self.kept), (2, "best_all"))
+        kept = self.used(noise(0.21), noise(0.18), fine)
+        self.assertEqual((self.ran[2:], self.kept), ([[1, 2, 3, 4, 5, 6, more_takes.DEEP], ["a", "b", "c", "d", "--out", "best_deep", "--pick", "large-v3-turbo", "small"][-8:]], "best_deep"))
+        self.assertEqual(kept["added"], ["c", "d"])
+        self.used(noise(0.21), noise(0.19), noise(0.17), fine)
+        self.assertEqual((self.ran[-1][-4:], len(self.ran), self.kept), (["large-v3-turbo", "small", "--noise", "1.0"], 5, "best_quiet"))
+        self.used(noise(0.21), noise(0.19), noise(0.17), [self.row("words", False, 0.04, 0.03)])
+        self.assertEqual(self.kept, "best_deep")
+        both = lambda value: [*noise(value), self.row("words", False, 0.04, 0.03)]  # noqa: E731
+        self.used(both(0.21), both(0.20), both(0.18), both(0.17))                       # 言葉も線を超えていれば、雑音を重く見る選び直しはしない
+        self.assertEqual((len(self.ran), self.kept), (5, "best_deep"))
+
+
+class Turn(unittest.TestCase):
+    """コマンドから動かすときの、GPU の順番待ち。"""
+
+    def wait(self, tries: int, **how) -> str:
+        """tries 回目に順番が来る。返すのは、待つあいだに出た知らせ。"""
+        import gpu_lease_holder
+        import gpu_turn
+        lease = mock.Mock()
+        lease.acquire.side_effect = [False] * (tries - 1) + [True]
+        lease.other_holder.return_value = {"project": "mv", "purpose": "h3", "pid": 1}
+        said = io.StringIO()
+        with mock.patch.object(gpu_lease_holder, "BackendGpuLease", lambda *a: lease), mock.patch.object(gpu_turn.time, "sleep"), mock.patch.dict(os.environ), redirect_stdout(said):
+            os.environ.pop(gpu_turn.HELD, None)
+            with gpu_turn.Lease(**how):
+                pass
+        lease.release.assert_called_once()
+        return said.getvalue()
+
+    def test_says_once_who_is_using_it(self):
+        self.assertEqual(self.wait(1), "")
+        said = self.wait(4)
+        self.assertEqual((said.count("待っています"), "mv / h3" in said), (1, True))
+
+    def test_gives_up_after_a_while_or_when_stopped(self):
+        with self.assertRaisesRegex(SystemExit, "ほかの作業が使っています.*mv / h3"):
+            self.wait(3, patience=-1)
+        with self.assertRaisesRegex(SystemExit, "止めました"):
+            self.wait(3, stopped=lambda: True)
+
+    def test_ace_step_does_not_give_way_by_itself(self):
+        """ACE-Step のサーバーは、仕事が無くても GPU のメモリーを持ったまま。待たせずに、理由と直し方を知らせる。"""
+        import gpu_turn
+        line = mock.MagicMock()
+        line.__enter__.return_value.connect_ex.side_effect = lambda address: 0 if self.up else 10061
+        with mock.patch.object(gpu_turn, "free_mib", lambda: self.free), mock.patch.object(gpu_turn.socket, "socket", return_value=line), \
+                mock.patch.object(gpu_turn.time, "sleep"), mock.patch.dict(sys.modules, torch=mock.Mock()):
+            self.up, self.free = True, 1900
+            self.assertIn("run_yue2_studio.bat", gpu_turn.in_the_way())
+            with mock.patch.object(gpu_turn, "GIVE_WAY", -1), self.assertRaisesRegex(SystemExit, "ACE-Step が起動している"):
+                gpu_turn.make_room(9500)
+            self.up = False                                                             # ほかのプログラムなら、退くのを待つ
+            self.assertEqual(gpu_turn.in_the_way(), "")
+            with self.assertRaisesRegex(SystemExit, "空き 1.9 GB、必要 9.3 GB"):
+                gpu_turn.make_room(9500, patience=-1)
+            self.up, self.free = True, 11000                                            # 足りていれば、何が動いていてもよい
+            self.assertEqual((gpu_turn.in_the_way(), gpu_turn.make_room(9500)), ("", 11000))
+
+
+class Balance(unittest.TestCase):
+    def lines(self, *counts) -> dict:
+        return {k: [100 * k + i for i in range(n)] for k, n in enumerate(counts, 1)}
+
+    def test_the_chorus_that_was_liked(self):
+        """利用者が「後半が盛り上がってとても良い」と言った曲 1 の鳴らし方と、同じになる。"""
+        p = balance.places_for(["verse", "verse", "chorus", "verse", "bridge", "chorus", "outro"], self.lines(4, 4, 8, 4, 2, 8, 2))
+        self.assertEqual(balance.written(p["alto"]), "3=-3,501=-5,6=0,7=-3")
+        self.assertEqual(balance.written(p["soprano"]), "304=-6,305=-6,306=-5,307=-5,501=-6,6=0,604=1,605=1,606=1,607=1,7=-4")
+        self.assertEqual(balance.sections_of(p), [3, 5, 6, 7])
+
+    def test_it_grows_with_every_chorus(self):
+        p = balance.places_for(["verse", "pre", "chorus", "verse", "chorus", "chorus"], self.lines(4, 2, 4, 4, 4, 4))
+        self.assertTrue(p["alto"][3] < p["alto"][5] < p["alto"][6])
+        self.assertNotIn(3, p["soprano"])                                             # はじめのサビは、後半の行だけ
+        self.assertEqual(sorted(k for k in p["soprano"] if k // 100 == 3), [302, 303])
+
+    def test_songs_with_one_or_no_chorus(self):
+        self.assertEqual(balance.sections_of(balance.places_for(["verse", "chorus"], self.lines(4, 4))), [2])
+        self.assertEqual(balance.places_for(["verse", "verse"], self.lines(4, 4)), {"alto": {}, "soprano": {}})
+
+    def test_doubles_are_takes_the_lead_does_not_use(self):
+        takes = [f"v_t{t}_g5_s{s}" for t in ("0.65", "0.72") for s in (1, 2)]
+        job = {"takes": takes, "chosen": {"300": 0, "301": 0, "302": 3, "100": 1}}
+        error = dict(zip(takes, (0.0, 0.02, 0.01, 0.0)))
+        self.assertEqual(balance.doubles(job, [300, 301, 302], error), [takes[2], takes[1]])      # 誤りの少ない順。2 本目は、作り直しの強さが違うもの
+
+    def test_lowering_one_part_in_one_section(self):
+        p = {"alto": {3: -3.0, 501: -5.0, 6: 0.0}, "soprano": {6: 0.0, 604: 1.0}}
+        balance.lower(p, "soprano", 6)
+        balance.lower(p, "alto", 5)
+        self.assertEqual(p, {"alto": {3: -3.0, 501: -7.0, 6: 0.0}, "soprano": {6: -2.0, 604: -1.0}})
+
+
+if __name__ == "__main__":
+    unittest.main()

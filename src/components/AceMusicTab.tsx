@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Download, Music, SquareSlash, Wand2 } from 'lucide-react';
 import { apiClient, isFinal, runningTask, toApiUrl, watchTask } from '../api/client';
+import { SongVocalPanel } from '../features/song-vocal/components/SongVocalPanel';
 import DownloadButton from './DownloadButton';
 
 interface Result {
@@ -22,7 +23,47 @@ const field = 'w-full bg-slate-900 border border-white/10 rounded-lg px-3 py-2 t
 
 const RUNNING_KEY = 'acemusic';
 
+type Mode = 'compose' | 'vocal';
+const MODE_KEY = 'suno.acemusic.mode';
+const MODES: { key: Mode; label: string }[] = [{ key: 'compose', label: '曲を作る' }, { key: 'vocal', label: 'インストに歌を付ける' }];
+
 const AceMusicTab: React.FC = () => {
+    const [mode, setMode] = useState<Mode>(() => {
+        try {
+            return window.localStorage.getItem(MODE_KEY) === 'vocal' ? 'vocal' : 'compose';
+        } catch {
+            return 'compose';
+        }
+    });
+
+    const change = (next: Mode) => {
+        setMode(next);
+        try {
+            window.localStorage.setItem(MODE_KEY, next);
+        } catch {
+            /* 覚えられなくても、次に開いたとき初めの画面に戻るだけ */
+        }
+    };
+
+    return (
+        <div className="max-w-3xl mx-auto space-y-6">
+            <div role="group" aria-label="ACE Music でできること" className="inline-flex rounded-lg overflow-hidden border border-white/10">
+                {MODES.map(m => (
+                    <button key={m.key} type="button" aria-pressed={mode === m.key} onClick={() => change(m.key)}
+                        className={`px-4 py-2 text-sm font-bold ${mode === m.key ? 'bg-cyan-600 text-white' : 'bg-slate-900 text-slate-400 hover:text-slate-200'}`}>
+                        {m.label}
+                    </button>
+                ))}
+            </div>
+            {/* 切り替えても入力が消えないように、隠すだけにする */}
+            <div className={mode === 'compose' ? '' : 'hidden'}><ComposePanel /></div>
+            <div className={mode === 'vocal' ? '' : 'hidden'}><SongVocalPanel /></div>
+        </div>
+    );
+};
+
+/** 説明と歌詞から曲を作る。 */
+const ComposePanel: React.FC = () => {
     const [caption, setCaption] = useState('');
     const [lyrics, setLyrics] = useState('');
     const [duration, setDuration] = useState('');
@@ -82,7 +123,7 @@ const AceMusicTab: React.FC = () => {
     const result = task?.status === 'completed' ? task.result : undefined;
 
     return (
-        <div className="max-w-3xl mx-auto space-y-5">
+        <div className="space-y-5">
             <div>
                 <h2 className="flex items-center gap-2 text-lg font-black text-slate-100">
                     <Music className="w-5 h-5 text-cyan-400" />

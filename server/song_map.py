@@ -19,7 +19,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from beats import track
+from beats import swings, track
 from music_key import KeyRegion, key_regions, note_name, region_at
 
 SR, HOP = 22050, 512
@@ -33,11 +33,21 @@ SILENT_DB = 30.0                  # 曲のどこでも、これより小さい�
 HALF_SPEED = 1.5                  # 和音の変わり方が、拍の上より拍と拍の間でこれだけ大きい曲は、本当は倍の速さ
 PASSAGE = 32                      # くり返しを探すときに比べる長さ (拍)
 REPEAT_WEIGHT = 5.0               # くり返しの間隔が 4 拍の倍数になることの重み (小節の頭らしさの票に対して)
+SWUNG = (0.0, 0.30, 2 / 3, 0.92, 1.0)   # はねる曲での、1 拍の中の 16 分の位置。採譜は、はねた裏拍を 3/4 か 1/2 の位置に書くので、どちらからも 2/3 がいちばん近い
 MOVE_COST = 90.0                  # 曲の途中で小節の頭を動かすのに要る証拠。動いた曲で 107 以上、動いていない曲で 79 以下だった (2026-12-24)
 RATE_LOW = {"chorus": 1.2, "bridge": 1.2, "outro": 1.0}   # 1 秒あたりのモーラ数の下限の目安 (サビは音を伸ばす)
 RATE_LOW_OTHER, RATE_HIGH = 2.0, 4.5
 RATE_LIMIT = (0.9, 6.0)           # これを外れる置き方はしない (速すぎると歌詞が聞き取れない)
+FASTEST = 7.0                     # 主旋律に合わせて置くときの上限。文字の数は音の数でも見るので、伴奏だけで置くときより速い行も許す
 LINE_PACE = 2.6                   # 歌の速さの目安 (1 秒あたりのモーラ数)
+PACE = (1.5, 0.75)                # 速さを目安に近づける重み (伴奏だけで置くとき, 主旋律も見るとき)。1.5 のままだと、同じ曲を遅くしただけで 1 行を 1 小節に詰める
+# 主旋律をなぞって歌うときに、歌詞を置く所の選び方
+TUNE = 6.0                        # 文字の数と区切りが、主旋律に合うことの重み
+HOLD = 3                          # のばした音 1 つを割って、足せる文字の数 (もっと乗せると、同じ高さのまま早口になる)
+FEW = 0.35                        # 音より文字が少ない罰 (のばして歌えるので、多い罰の 2.0 より軽い)
+JOIN = 0.6                        # A メロからサビまで、間をあけずに歌うこと
+DENSE, SINGABLE = 0.6, 0.14       # 主旋律の音のうち 16 分の割合がこれ以上で、16 分がこれ (秒) より長い曲は、倍の速さの曲とみて歌う (finely)
+SHORT_BAR = 1.7                   # 1 小節がこれ (秒) より短い曲 (141 BPM を超える) で主旋律も見るときは、歌わない間を、小節の数ではなく時間で数える
 SLOW_LINE_SECONDS = 7.0           # サビの 1 行がこれより長くなる所では、半分の長さで 2 回歌う
 BAND_WEIGHT = (1.5, 1.0, 0.8, 0.4)   # 前後 4 小節を比べるときの帯域の重み。高域はフィルインで 1 小節早く跳ねる
 OFF_EDGE = 0.35                   # 区切りに選ばなかった小節の novelty は、手がかりの大きさにこれを掛ける
@@ -64,6 +74,8 @@ class SongMap:
     keys: List[KeyRegion]
     similarity: np.ndarray        # 小節どうしの和音の流れの近さ (転調は揃えてある)
     confidence: float             # 小節の頭の決めやすさ (0〜1)
+    strong: float = 1.0           # 1・3 拍目の決めやすさ (0〜1)。1 拍目と 3 拍目が見分けにくい曲では、confidence だけが低い
+    swung: bool = False           # はねるリズムの曲
 
     def time(self, bar: float) -> float:
         """小節番号 (小数可) → 秒。"""
@@ -71,6 +83,10 @@ class SongMap:
         return float(np.interp(self.heads[k] + (bar - k) * BEATS, np.arange(len(self.beats)), self.beats))
 
     def unit(self, bar: int, sixteenth: float) -> float:
+        """小節の頭から数えた 16 分の位置 → 秒。はねる曲では、はねた位置になる。"""
+        if self.swung:
+            beat, inside = divmod(sixteenth, 4)
+            sixteenth = 4 * (beat + float(np.interp(inside, np.arange(5), SWUNG)))
         return self.time(bar + sixteenth / 16.0)
 
     def bar_at(self, time: float) -> float:
@@ -249,8 +265,9 @@ def _repeats(chroma: np.ndarray) -> np.ndarray:
     return np.array(found, dtype=float).reshape(-1, 4)
 
 
-def _bar_lines(chroma: np.ndarray, bands: np.ndarray, kick: np.ndarray, snare: np.ndarray, steady: bool = False) -> Tuple[np.ndarray, float]:
-    """(小節の頭の拍の番号と、最後に終わりの小節線, 確かさ 0〜1)。
+def _bar_lines(chroma: np.ndarray, bands: np.ndarray, kick: np.ndarray, snare: np.ndarray, steady: bool = False,
+               other_half: bool = False) -> Tuple[np.ndarray, float, float]:
+    """(小節の頭の拍の番号と、最後に終わりの小節線, 確かさ 0〜1, 1・3 拍目の確かさ 0〜1)。
 
     頭は 4 拍ごとに来る。ただし、途中に 2 拍だけの小節が挟まる曲や、拍の読み取りが 1 拍すべる曲があり、そこから先の小節が
     すべてずれる (正解の分かる伴奏 12 曲のうち 3 曲。2026-12-24)。票だけで頭を動かすと、和音が小節の真ん中で変わるだけの所でも
@@ -259,6 +276,8 @@ def _bar_lines(chroma: np.ndarray, bands: np.ndarray, kick: np.ndarray, snare: n
 
     和音が 4 拍ごとより 3 拍ごとによく変わる曲は 3 拍子とみて、確かさを 0 にする。その比は手元の 35 曲 (すべて 4 拍子) で
     0.46〜0.86、和音の変わらない 4 拍子で 1.08 まで、作った 3 拍子の曲で 1.14 以上 (2026-12-24)。
+
+    1・3 拍目は分かっても、どちらが 1 拍目かを決めきれない曲がある (手元の 35 曲のうち 3 曲)。other_half = True なら、もう一方を頭にする。
     """
     n, votes = chroma.shape[1], _head_votes(chroma, bands, kick, snare)
     total = np.zeros((BEATS, n + 1))                                        # total[p, t]: 拍 p, p + 4, … のうち、t より前の票の和
@@ -286,7 +305,8 @@ def _bar_lines(chroma: np.ndarray, bands: np.ndarray, kick: np.ndarray, snare: n
         moves = best
 
     lines = worth(moves)[0]
-    heads, phase = [], int(np.argmax(lines))
+    top = int(np.argmax(lines))
+    heads, phase = [], top + BEATS // 2 * other_half
     for (a, _), (b, step) in zip([(0, 0)] + moves, moves + [(n + 1, 0)]):
         part = [t for t in range(a, b) if t % BEATS == phase % BEATS]
         while heads and part and part[0] - heads[-1] < BEATS:               # 半端な拍は、前の小節の終わりに付ける
@@ -297,8 +317,10 @@ def _bar_lines(chroma: np.ndarray, bands: np.ndarray, kick: np.ndarray, snare: n
     change = _chord_changes(chroma)
     per_three, per_four = (max(change[p::m].mean() for p in range(m)) for m in (3, BEATS))
     per_four = max(per_four, change[heads[:-1]].mean())
-    sure = 0.0 if per_three > 1.1 * per_four else float(np.clip(np.diff(np.sort(lines))[-1] / (n / BEATS), 0, 1))
-    return np.array(heads), sure
+    if per_three > 1.1 * per_four:
+        return np.array(heads), 0.0, 0.0
+    one, two, three = np.clip((lines[top] - np.roll(lines, -top)[1:]) / (n / BEATS), 0, 1)          # 1・2・3 拍ずれた頭との差
+    return np.array(heads), float(min(one, two, three)), float(min(one, three))
 
 
 def _chords(chroma: np.ndarray, bass: np.ndarray, keys: Sequence[KeyRegion], times: Sequence[float]) -> List[Tuple[int, bool]]:
@@ -330,9 +352,10 @@ def _chords(chroma: np.ndarray, bass: np.ndarray, keys: Sequence[KeyRegion], tim
     return [names[c] for c in reversed(path)]
 
 
-def analyze(y: np.ndarray, loose: bool = False) -> Optional[SongMap]:
+def analyze(y: np.ndarray, loose: bool = False, other_half: bool = False) -> Optional[SongMap]:
     """22.05 kHz モノラルの伴奏から SongMap を作る。拍が取れないか短すぎれば None。
-    loose = True は拍の無い音源用で、0.5 秒ごとの目盛りを拍の代わりにする (tempo は 0。区切りを探すためだけに使う)。"""
+    loose = True は拍の無い音源用で、0.5 秒ごとの目盛りを拍の代わりにする (tempo は 0。区切りを探すためだけに使う)。
+    other_half = True なら、3 拍目とみた拍を 1 拍目にする (lead_placement.map_of が、主旋律を見て決める)。"""
     import librosa
 
     duration = len(y) / SR
@@ -360,7 +383,7 @@ def analyze(y: np.ndarray, loose: bool = False) -> Optional[SongMap]:
     hit = lambda row: np.array([flux[row, max(0, f - 2):f + 3].max() for f in frames])  # noqa: E731
 
     beat_chroma = _beat_chroma(chroma, beats)
-    heads, sure = _bar_lines(beat_chroma, band_db, hit(0), hit(3), steady=loose)
+    heads, sure, strong = _bar_lines(beat_chroma, band_db, hit(0), hit(3), steady=loose, other_half=other_half)
     n_bars = len(heads) - 1
     if n_bars < 8:
         return None
@@ -396,20 +419,20 @@ def analyze(y: np.ndarray, loose: bool = False) -> Optional[SongMap]:
     bars = [Bar(float(starts[k]), float(beats[heads[k + 1]]),
                 tuple(chord_name(*names[2 * k + h], region_at(keys, starts[k] + 0.05)) for h in (0, 1)),
                 region_at(keys, starts[k] + 0.05), float(level[k]), float(novelty[k]), float(bright[k])) for k in range(n_bars)]
-    return SongMap(duration, tempo, beats, heads, bars, keys, similarity, sure)
+    return SongMap(duration, tempo, beats, heads, bars, keys, similarity, sure, strong, bool(pulse) and swings(y, beats))
 
 
 @lru_cache(maxsize=4)
-def _analyzed(path: str, size: int, changed: int) -> Optional[SongMap]:
+def _analyzed(path: str, size: int, changed: int, other_half: bool) -> Optional[SongMap]:
     import librosa
     y, _ = librosa.load(path, sr=SR, mono=True)
-    return analyze(y)
+    return analyze(y, other_half=other_half)
 
 
-def analyze_file(path) -> Optional[SongMap]:
+def analyze_file(path, other_half: bool = False) -> Optional[SongMap]:
     """読むのに 10〜20 秒かかるので、最近の曲は覚えておく (歌詞の位置を確かめてから歌付与を始めるときなど)。返した物は書き換えないこと。"""
     seen = Path(path).stat()
-    return _analyzed(str(path), seen.st_size, seen.st_mtime_ns)
+    return _analyzed(str(path), seen.st_size, seen.st_mtime_ns, other_half)
 
 
 # ── 曲の構成 ─────────────────────────────────────────────────────────────
@@ -471,18 +494,79 @@ def kind_of(label: str) -> str:
     return next((kind for kind, pattern in _KINDS if re.search(pattern, text)), "verse")
 
 
-def _rate_cost(block: LyricBlock, bars_per_line: int, tempo: float) -> float:
-    """1 秒あたりのモーラ数が歌いやすい範囲を外れるぶんの罰。範囲の外なら無限大。"""
+def _rate_cost(block: LyricBlock, bars_per_line: int, tempo: float, fastest: float = RATE_LIMIT[1]) -> float:
+    """1 秒あたりのモーラ数が歌いやすい範囲を外れるぶんの罰。範囲の外なら無限大。1 小節に 1 行より詰めることはしないので、そこでは遅すぎてもよい。"""
     seconds = bars_per_line * BEATS * 60.0 / tempo
     low, high = RATE_LOW.get(block.kind, RATE_LOW_OTHER), RATE_HIGH
     rates = [m / seconds for m in block.morae]
-    if not rates or not RATE_LIMIT[0] <= float(np.mean(rates)) <= max(rates) <= RATE_LIMIT[1]:
+    if not rates or max(rates) > fastest or (bars_per_line > 1 and float(np.mean(rates)) < RATE_LIMIT[0]):
         return float("inf")
     return float(np.mean([1.5 * max(0.0, np.log2(low / r)) + 4.0 * max(0.0, np.log2(r / high)) for r in rates]))
 
 
-def place(song: SongMap, blocks: Sequence[LyricBlock], repeat: bool = True) -> Optional[Tuple[List[Placement], float]]:
+def finely(song: SongMap, lead: Optional[Sequence[Tuple[float, float, int]]]) -> int:
+    """歌うときに、曲を何倍の速さとみるか (1 か 2)。
+
+    170 BPM を超える曲は、半分の速さで読むことが多い。すると主旋律の 8 分音符がみな 16 分になり、飾り音として前の音にまとめられて、
+    旋律が半分消える (同じ曲を 1.4 倍の速さにしただけで、主旋律と同じ高さで歌える見込みが 85% から 66% へ落ちた。2026-12-25)。
+    そこで、主旋律の 6 割以上が 16 分なら、倍の速さの 8 分とみる (その曲は 81%、ふつうの曲は 50% 以下)。
+    16 分が 0.14 秒より短い曲 (107 BPM を超える) では、1 音に 1 文字は歌えないので、これまでどおりまとめる。
+    """
+    if not lead or 60.0 / song.tempo / 4 < SINGABLE:
+        return 1
+    return 2 if np.mean([round(16 * (song.bar_at(end) - song.bar_at(start))) <= 1 for start, end, _ in lead]) >= DENSE else 1
+
+
+class Tune:
+    """インストの主旋律を、歌詞を 1 文字ずつ乗せる目で見たもの。lead = [(始まり秒, 終わり秒, 高さ), …]"""
+
+    def __init__(self, song: SongMap, lead: Sequence[Tuple[float, float, int]]) -> None:
+        at, long, self.per = [], [], 16 * finely(song, lead)                 # 1 小節の目盛りの数。倍の速さとみる曲では、下の 16 分も倍の速さの 16 分
+        for start, end, _ in lead:
+            u, d = round(self.per * song.bar_at(start)), max(1, round(self.per * (song.bar_at(end) - song.bar_at(start))))
+            if d == 1 and u % 2 and at and at[-1] + long[-1] == u:           # 16 分の飾り音は、前の音のうち
+                long[-1] += 1
+            elif not at or u > at[-1]:
+                at.append(u)
+                long.append(d)
+        self.bars = len(song.bars)
+        self.at, held = np.array(at, int), np.array(long, int)
+        self.gap = np.diff(self.at, prepend=-99)                             # 前の音からの間 (16 分)。最初の音の前は、ずっと休み
+        edge = self.per * (self.bars + 8)
+        count = lambda weight: np.concatenate([[0], np.cumsum(np.bincount(np.clip(self.at, 0, edge), weight, edge + 1))])  # noqa: E731
+        self.notes, self.splits = count(None), count(np.minimum(HOLD, held // 4))                    # ここまでの音の数と、長い音を割って増やせる数
+
+    def room(self, bar, bars: int):
+        """bar から bars 小節の 1 行に、無理なく乗る文字の数 (最少, 最多)。前後の半小節は、となりの行の弱起かもしれないので幅を持たせる。"""
+        a, b = self.per * np.asarray(bar), self.per * (np.asarray(bar) + bars)
+        inside, before, last = (self.notes[y] - self.notes[np.maximum(0, x)] for x, y in ((a, b), (a - 8, a), (b - 8, b)))
+        least, most = inside - last, inside + before + self.splits[b] - self.splits[a]
+        return (int(least), int(most)) if np.ndim(bar) == 0 else (least, most)
+
+    def count(self, bar: int, bars: int) -> Tuple[int, int]:
+        """bar から bars 小節で始まる音の数と、のばした音を割って乗せられる文字の数。"""
+        a, b = self.per * bar, self.per * (bar + bars)
+        notes = int(self.notes[b] - self.notes[a])
+        return notes, notes + int(self.splits[b] - self.splits[a])
+
+    def misfit(self, bar: np.ndarray, bars: int, morae: int) -> np.ndarray:
+        """1 行を bar から bars 小節で歌うときの、主旋律との合いにくさ (0 = ちょうど)。文字が音より多い・少ない、フレーズの途中から始まる。"""
+        a, (least, most) = self.per * bar, self.room(bar, bars)
+        near = (self.at >= a[:, None] - 10) & (self.at <= a[:, None] + 6)
+        apart = np.where(near, self.gap, 0).max(1) if len(self.at) else np.zeros(len(bar))           # 行の頭のすぐ前の、いちばん長い音か休み
+        return 2.0 * np.maximum(0, morae - most) / morae + FEW * np.maximum(0, least - morae) / morae + 0.6 * np.maximum(0.0, 1 - np.where(near.any(1), apart, 99) / 6)
+
+    def cost(self, morae: Sequence[int], bars: int) -> np.ndarray:
+        """行の並び (モーラ数) を、始まりの小節ごとに、1 行 bars 小節で歌ったときの合いにくさの平均。"""
+        first = np.arange(self.bars + 1)
+        return np.mean([self.misfit(np.minimum(first + k * bars, self.bars), bars, m) for k, m in enumerate(morae)], axis=0)
+
+
+def place(song: SongMap, blocks: Sequence[LyricBlock], repeat: bool = True,
+          lead: Optional[Sequence[Tuple[float, float, int]]] = None) -> Optional[Tuple[List[Placement], float]]:
     """歌詞の順番を守って、各セクションを始める小節と 1 行の長さを選ぶ。(置き方, 点) を返す。置けなければ None。
+
+    lead = 主旋律。渡すと、文字の数と区切りが主旋律に合う所を選ぶ (主旋律をなぞって歌うとき)。
 
     点: 区切りで始まる +、途中に区切りを挟まない +、サビは明るく盛り上がる所 +、A メロなどは静かでサビと違う伴奏の所 +、
         同じ種類どうしは 1 行の長さをそろえ、2 回目のサビは 1 回目と和音の流れが同じ所 +、1 行が無理のない速さ +、
@@ -493,7 +577,7 @@ def place(song: SongMap, blocks: Sequence[LyricBlock], repeat: bool = True) -> O
     1 行に 4 小節 (8 秒前後) かけると、間延びした譜割りになって、生成モデルが歌詞の入る所を見失い「うー」「あー」と歌う。
     1 回だけ歌って終えると、いちばん盛り上がる所で歌がなくなる (どちらも 2026-12-24)。
 
-    重みは section_bench.py の曲で決めた。どれを 1.5 倍前後変えても、合う数はほとんど変わらない。
+    重みは section_bench.py の曲で決めた。どれを 1.5 倍前後変えても、合う数はほとんど変わらない (主旋律の重みは check --lead --shake 8)。
     """
     from scipy.stats import rankdata
 
@@ -509,7 +593,8 @@ def place(song: SongMap, blocks: Sequence[LyricBlock], repeat: bool = True) -> O
     silent_bars = np.concatenate([[0], np.cumsum(silent)])
 
     ends, starts = np.meshgrid(np.arange(n + 1), np.arange(n + 1), indexing="ij")
-    gap, skipped = starts - ends, loud[starts] - loud[ends]
+    narrow = min(1.0, bar_seconds / SHORT_BAR) if lead else 1.0              # 速い曲の小節は短い。数のまま比べると、前奏を埋めようとして 1 行を倍に伸ばす
+    gap, skipped = narrow * (starts - ends), narrow * (loud[starts] - loud[ends])
     later = np.where(gap >= 0, 0.08 * skipped + 0.05 * gap + 0.05 * np.maximum(0, gap - 8), np.inf)   # 間奏は 8 小節まで
     first = np.where(gap >= 0, 0.08 * skipped + 0.1 * np.maximum(0, gap - 8) + 0.8 * (gap < 2), np.inf)
     weak = 0.8 * ((novelty < 0.12) & (starts > ends))                       # 区切りでも直後でもない所から始める罰
@@ -527,13 +612,16 @@ def place(song: SongMap, blocks: Sequence[LyricBlock], repeat: bool = True) -> O
         return repeat and block.kind == "chorus" and per == 4 and per * bar_seconds > SLOW_LINE_SECONDS \
             and max(block.morae) <= RATE_HIGH * per / 2 * bar_seconds
 
+    tune = Tune(song, lead) if lead else None
+    fastest, hurry = (FASTEST, PACE[1]) if tune else (RATE_LIMIT[1], PACE[0])
+
     def base(block: LyricBlock, per: int) -> Optional[np.ndarray]:
         """始まりの小節ごとの点 (ほかのセクションに関係しない分)。置けない所は −∞、速さが合わなければ None。"""
-        if not np.isfinite(_rate_cost(block, per, song.tempo)):
+        if not np.isfinite(_rate_cost(block, per, song.tempo, fastest)):
             return None
         length, sung = per * len(block.lines), per // 2 if twice(block, per) else per
         pace = np.mean([np.log2(m / (sung * bar_seconds) / LINE_PACE) ** 2 for m in block.morae])
-        fixed = _rate_cost(block, sung, song.tempo) + 1.5 * float(pace)
+        fixed = _rate_cost(block, sung, song.tempo, fastest) + hurry * float(pace)
         inside = np.arange(1, length)
         out = np.full(n + 1, -np.inf)
         for s in range(max(0, block.within[0]), min(n, block.within[1]) - length + 1):
@@ -546,7 +634,7 @@ def place(song: SongMap, blocks: Sequence[LyricBlock], repeat: bool = True) -> O
             out[s] = 2.0 * novelty[s] + 0.3 * novelty[s + length] + 0.5 * square[s] - fixed \
                 - 0.8 * offbeat.max(initial=0.0) - 1.0 * max(0.0, whole.max(initial=0.0) - 0.5) \
                 + (4.0 * (mean_rank - 0.5) if block.kind == "chorus" else -2.0 * mean_rank - 2.5 * max(0.0, mean_rank - 0.7))
-        return out
+        return out - TUNE * tune.cost(block.morae * (per // sung), sung) if tune else out
 
     table = {(i, per): points for i, block in enumerate(blocks) for per in (1, 2, 4)
              if (points := base(block, per)) is not None}
@@ -567,29 +655,39 @@ def place(song: SongMap, blocks: Sequence[LyricBlock], repeat: bool = True) -> O
         shared = set.intersection(*[set(options[i]) for i, b in enumerate(blocks) if b.kind == kind])
         paces = [dict(p, **{kind: per}) for p in paces for per in (sorted(shared) or [None])]
 
+    # 前のセクションの終わり (行) から次の始まり (列) までの間にかかる罰。サビの場所によらない
+    between = []
+    for i, block in enumerate(blocks):
+        cost = (first if i == 0 else later) + (rest if block.after_rest else joined if i else 0.0)
+        if tune and i and block.kind in ("pre", "chorus") and blocks[i - 1].kind in ("verse", "pre", "bridge") and not block.after_rest:
+            cost = cost + JOIN * np.clip(gap - 1, 0, 8)                      # A メロ → B メロ → サビは、続けて歌う。間奏は、サビのあとに来る
+        between.append(cost)
+
     best_total, best_path = -np.inf, None
     for anchor in anchors:
         # サビの場所が決まると、ほかのセクションの「サビと似ている度合い」と 2 回目のサビの一致度が決まる
         extra: Dict[Tuple[int, int], np.ndarray] = {}
+        alike: Dict[Tuple[bool, int], np.ndarray] = {}                      # 始まりの小節ごとの、1 回目のサビと似ている度合い。(サビか, 長さ) ごと
         for (i, per), values in table.items():
             block, length = blocks[i], per * len(blocks[i].lines)
             bonus = np.zeros(n + 1)
             if anchor is not None:
                 t, per_t = anchor
                 span_t = per_t * len(blocks[choruses[0]].lines)
-                spots = np.arange(max(0, n - length + 1))
-                if block.kind == "chorus" and i != choruses[0]:             # 1 回目より長ければ、続きも 1 回目のくり返しか
-                    span = np.arange(length)
-                    bonus[spots] = 4.0 * song.similarity[spots[:, None] + span, t + span % span_t].mean(1) - 0.5
+                spots, span = np.arange(max(0, n - length + 1)), np.arange(length)
+                known = (block.kind == "chorus", length)
+                if known not in alike:
+                    here = spots[:, None] + span
+                    alike[known] = (song.similarity[here, t + span % span_t].mean(1) if known[0]          # 1 回目より長ければ、続きも 1 回目のくり返しか
+                                    else np.max([song.similarity[here, t + (span + k) % span_t].mean(1) for k in range(span_t)], axis=0))
+                if block.kind == "chorus" and i != choruses[0]:
+                    bonus[spots] = 4.0 * alike[known] - 0.5
                     pace = per // 2 if twice(block, per) else per
                     pace_t = per_t // 2 if twice(blocks[choruses[0]], per_t) else per_t
                     if pace != pace_t and per_t in options[i]:               # サビどうしは同じ速さで歌う
                         bonus[:] = -np.inf
                 elif block.kind != "chorus":
-                    span = np.arange(length)
-                    alike = np.max([song.similarity[spots[:, None] + span, t + (span + k) % span_t].mean(1)
-                                    for k in range(span_t)], axis=0)
-                    bonus[spots] = -2.5 * np.maximum(0.0, alike - 0.35)
+                    bonus[spots] = -2.5 * np.maximum(0.0, alike[known] - 0.35)
             extra[i, per] = values + bonus
         for pace in paces:
             best, back = np.full(n + 1, -np.inf), []
@@ -598,10 +696,13 @@ def place(song: SongMap, blocks: Sequence[LyricBlock], repeat: bool = True) -> O
                 wanted = [pace.get(block.kind)] if pace.get(block.kind) else options[i]
                 if anchor is not None and i == choruses[0]:
                     wanted = [anchor[1]]
-                reach = best[:, None] - (first if i == 0 else later) - (rest if block.after_rest else joined if i else 0.0)
+                if not np.isfinite(best).any():                              # ここまでが置けない
+                    back = None
+                    break
+                reach = best[:, None] - between[i]
                 source = np.argmax(reach, axis=0)
                 arrive = reach[source, np.arange(n + 1)]
-                following, how = np.full(n + 1, -np.inf), {}
+                following, how = np.full(n + 1, -np.inf), np.zeros((4, n + 1), int)      # how = 終わりの小節ごとの (前の終わり, 始まり, 長さ, 1 行の長さ)
                 for per in wanted:
                     length = per * len(block.lines)
                     if length > n:
@@ -609,18 +710,19 @@ def place(song: SongMap, blocks: Sequence[LyricBlock], repeat: bool = True) -> O
                     values = arrive + extra[i, per]
                     if anchor is not None and i == choruses[0]:
                         values = np.where(np.arange(n + 1) == anchor[0], values, -np.inf)
-                    for s in np.flatnonzero(np.isfinite(values[:n - length + 1])):
-                        if values[s] > following[s + length]:
-                            following[s + length] = values[s]
-                            how[s + length] = (int(source[s]), int(s), length, per)
+                    s = np.flatnonzero(values[:n - length + 1] > following[length:])
+                    following[s + length] = values[s]
+                    how[:, s + length] = source[s], s, np.full(len(s), length), np.full(len(s), per)
                 best = following
                 back.append(how)
-            final = best - 0.05 * (loud[n] - loud)
+            if back is None:
+                continue
+            final = best - 0.05 * narrow * (loud[n] - loud)
             end = int(np.argmax(final))
             if final[end] > best_total:
                 path = []
                 for how in reversed(back):
-                    e, s, length, per = how[end]
+                    e, s, length, per = map(int, how[:, end])
                     path.append((s, length, per))
                     end = e
                 best_total, best_path = float(final.max()), path[::-1]

@@ -4,6 +4,9 @@
     server/venv section_bench.py split                歌を抜いて伴奏だけにする (歌付与で受け取るのは伴奏なので)      GPU
     server/venv section_bench.py words                抜いた歌を書き起こす (どの歌詞がどこで歌われたか)               GPU
     server/venv section_bench.py check [--only 12 13]  セクションの頭の小節が合っているか (12 以上が、規則を決めるのに使っていない曲)   CPU
+      --lead       歌詞を、主旋律も見て置く (make_song.py と同じ。主旋律には、楽譜の旋律を使う)
+      --shake 8    主旋律の重みを無作為に ±40 % 揺らして 8 回置き直す。紙一重で決まっていないかを見る
+      --speeds 0.6 0.75 1.25 1.4   同じ曲をこの倍率の速さで弾いても、同じ小節に置くか
 
 ACE Music v1 Flash は、先に楽譜を書いてからその通りに演奏する。楽譜には「% chorus」のようにセクションの始まりが書いてあるので、
 曲ごとに「何小節目から何が始まるか」の正解が手に入る。演奏の速さは楽譜から数 % ずれるため、小節の番号は和音で合わせる。
@@ -22,7 +25,7 @@ import time
 import urllib.request
 import warnings
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 warnings.filterwarnings("ignore")
 HERE = Path(__file__).resolve().parent
@@ -369,23 +372,64 @@ def sung_at(song, sections: List[Tuple[str, float]], lyrics: str, heard: List[di
     return starts
 
 
-def lyrics_put(song, sections: List[Tuple[str, float]], lyrics: str, heard: List[dict]) -> List[Tuple[str, int, Optional[float]]]:
+def tune_of(song, text: str, place_of: Callable[[int], float], beats: float) -> List[Tuple[float, float, int]]:
+    """楽譜の旋律 → [(始まり秒, 終わり秒, 高さ)]。歌付与で受け取る、主旋律を弾いている伴奏の代わり。歌の休みには、伴奏の旋律。"""
+    from flash_lm import read_voice
+    unit, key = round(4 * beats), re.search(r"^K:\s*(\S+)", text, re.M).group(1)
+    sung, played = (read_voice(text, voice, key, unit) for voice in ("Vocal", "Ins"))
+    busy = {u for at, length, _ in sung for u in range(at, at + length)}
+    out = []
+    for at, length, pitch in sorted(sung + [n for n in played if busy.isdisjoint(range(n[0], n[0] + n[1]))]):
+        a, b = (place_of(u // unit) + u % unit / unit * (place_of(u // unit + 1) - place_of(u // unit)) for u in (at, at + length))
+        if a >= 0 and b <= len(song.bars):
+            out.append((song.time(a), song.time(b), pitch))
+    return out
+
+
+def lyrics_put(song, sections: List[Tuple[str, float]], lyrics: str, heard: List[dict], lead=None) -> List[Tuple[str, int, Optional[float]]]:
     """歌付与と同じやり方で歌詞を置く。[(セクション, 置いた小節, 正解の小節)]。1 つも置けなければ、置いた小節は -99。"""
     import song_map as sm
     from map_check import blocks_of
     blocks = blocks_of(lyrics)
-    found = sm.place(song, blocks)
+    found = sm.place(song, blocks, lead=lead)
     return [(b.label, found[0][i].bar if found else -99, right)
             for i, (b, right) in enumerate(zip(blocks, sung_at(song, sections, lyrics, heard)))]
 
 
-def check(full: bool, file: str, only: Optional[List[int]] = None) -> Dict[str, int]:
+def shaken(song, blocks, lead, rng) -> List[int]:
+    """主旋律の重みを、それぞれ無作為に 0.7〜1.4 倍して置いた小節。"""
     import song_map as sm
+    kept = {name: getattr(sm, name) for name in ("TUNE", "HOLD", "FEW", "JOIN")}
+    try:
+        for name, value in kept.items():
+            setattr(sm, name, value * float(np.exp(rng.uniform(-0.35, 0.35))))
+        found = sm.place(song, blocks, lead=lead)
+        return [p.bar for p in found[0]] if found else [-99] * len(blocks)
+    finally:
+        for name, value in kept.items():
+            setattr(sm, name, value)
+
+
+def played_at(song, blocks, lead, rate: float) -> List[int]:
+    """同じ曲を rate 倍の速さで弾いたときに置く小節。音は作り直さず、地図と主旋律の時刻を縮める。"""
+    from dataclasses import replace
+    import song_map as sm
+    bars = [replace(b, start=b.start / rate, end=b.end / rate) for b in song.bars]
+    quick = replace(song, duration=song.duration / rate, tempo=song.tempo * rate, beats=song.beats / rate, bars=bars)
+    found = sm.place(quick, blocks, lead=lead and [(a / rate, b / rate, p) for a, b, p in lead])
+    return [p.bar for p in found[0]] if found else [-99] * len(blocks)
+
+
+def check(full: bool, file: str, only: Optional[List[int]] = None, use_lead: bool = False, shake: int = 0, speeds: Sequence[float] = ()) -> Dict[str, float]:
+    import song_map as sm
+    from map_check import blocks_of
     total = {"合": 0, "1 小節ずれ": 0, "見えない": 0, "歌詞の場所が合った": 0, "歌詞の場所が違う": 0}
+    rng = np.random.default_rng(7)
     for home in sorted(WORK.iterdir()):
         if not (home / "score.abc").exists() or not (home / file).exists() or (only and int(home.name) not in only):
             continue
-        tempo, sections, roots, beats = read_score((home / "score.abc").read_text(encoding="utf-8"))
+        text, lyrics = (home / "score.abc").read_text(encoding="utf-8"), LYRICS[SONGS[int(home.name)][1]]
+        tempo, sections, roots, beats = read_score(text)
         song = sm.analyze_file(home / file)
         if song is None:
             print(home.name, "読み取れない")
@@ -404,13 +448,20 @@ def check(full: bool, file: str, only: Optional[List[int]] = None) -> Dict[str, 
             total[result] += 1
             if full or result == "1 小節ずれ":
                 print(f"   {name:10s} {k:3d} 小節目 {song.time(k):6.1f}s  前後の値 {near.round(2)} {result}{'' if k in found else '  (区切りには選ばれず)'}")
-        put = lyrics_put(song, sections, LYRICS[SONGS[int(home.name)][1]], json.loads((home / "words.json").read_text(encoding="utf-8")))
+        lead = tune_of(song, text, place_of, beats) if use_lead else None
+        put = lyrics_put(song, sections, lyrics, json.loads((home / "words.json").read_text(encoding="utf-8")), lead)
+        for _ in range(shake):
+            again = shaken(song, blocks_of(lyrics), lead, rng)
+            total["揺らしても合った (平均)"] = total.get("揺らしても合った (平均)", 0) + sum(bar == right for bar, (_, _, right) in zip(again, put)) / shake
+        for rate in speeds:
+            name = f"{rate:g} 倍の速さでも合った"
+            total[name] = total.get(name, 0) + sum(bar == right for bar, (_, _, right) in zip(played_at(song, blocks_of(lyrics), lead, rate), put))
         for label, bar, right in put:
             if right is not None:
                 total["歌詞の場所が合った" if bar == right else "歌詞の場所が違う"] += 1
         print("   歌詞の場所 (置いた小節/正解):", " ".join(
             f"{label} {bar}/{'?' if right is None else f'{right:g}'}{'' if right is None or bar == right else '×'}" for label, bar, right in put))
-    print("\n合計", total)
+    print("\n合計", {name: round(count, 1) for name, count in total.items()})
     return total
 
 
@@ -420,13 +471,16 @@ def main() -> None:
     ap.add_argument("--only", nargs="+", type=int)
     ap.add_argument("--full", action="store_true")
     ap.add_argument("--file", default="instrumental.wav")
+    ap.add_argument("--lead", action="store_true")
+    ap.add_argument("--shake", type=int, default=0)
+    ap.add_argument("--speeds", type=float, nargs="*", default=[], help="同じ曲をこの倍率の速さで弾いても、同じ小節に置くか (例: 0.6 0.75 1.25 1.4)")
     a = ap.parse_args()
     if a.step == "make":
         make(a.only if a.only is not None else list(range(len(SONGS))))
     elif a.step in ("split", "words"):
         globals()[a.step]()
     else:
-        check(a.full, a.file, a.only)
+        check(a.full, a.file, a.only, a.lead or a.shake > 0, a.shake, a.speeds)
 
 
 if __name__ == "__main__":

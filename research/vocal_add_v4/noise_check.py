@@ -1,4 +1,4 @@
-"""歌に混じった雑音 (「ジー」「サー」) が、どれだけあるかを測る。CPU だけ、1 曲 5 秒ほど。
+"""歌に混じった雑音 (「ジー」「サー」) が、どれだけあるかを測る。CPU だけ、1 曲 2 秒ほど。
 
     server/venv noise_check.py ov_xxxxxxxx 版の名前 [版の名前 …]
 
@@ -13,7 +13,7 @@ import argparse
 import sys
 import warnings
 from pathlib import Path
-from typing import List, Tuple
+from typing import Dict, List, Tuple
 
 import numpy as np
 
@@ -30,18 +30,19 @@ def powers(y: np.ndarray, sr: int, f0: np.ndarray, rate: float) -> Tuple[np.ndar
     window, freq = np.hanning(size), np.fft.rfftfreq(4 * size, 1 / sr)
     n = int(len(y) / sr / HOP)
     gap, tone, level = np.full((n, len(BANDS)), np.nan), np.full((n, len(BANDS)), np.nan), np.full(n, -120.0)
-    keep = [np.flatnonzero((freq >= lo) & (freq < hi)) for lo, hi in BANDS]
-    for i in range(n):
-        at = int(i * HOP * sr) - size // 2
-        hz = f0[min(len(f0) - 1, int(i * HOP * rate))]
-        if hz <= 0 or at < 0 or at + size > len(y):
-            continue
-        x = y[at:at + size]
-        level[i] = 10 * np.log10(float((x ** 2).mean()) + 1e-12)
-        power = np.abs(np.fft.rfft(x * window, 4 * size)) ** 2
+    frames = np.arange(n) * HOP
+    at, hz = (frames * sr).astype(int) - size // 2, f0[np.minimum(len(f0) - 1, (frames * rate).astype(int))]
+    live = np.flatnonzero((hz > 0) & (at >= 0) & (at + size <= len(y)))
+    keep = [slice(*np.searchsorted(freq, band)) for band in BANDS]
+    for part in np.array_split(live, len(live) // 400 + 1):                     # 4 秒ぶんずつ、まとめて計算する
+        x = y[at[part][:, None] + np.arange(size)]
+        level[part] = 10 * np.log10((x.astype(np.float64) ** 2).mean(1) + 1e-12)
+        power = np.abs(np.fft.rfft(x * window, 4 * size, axis=1)) ** 2
         for b, k in enumerate(keep):
-            away = np.abs(freq[k] / hz - np.round(freq[k] / hz))
-            gap[i, b], tone[i, b] = power[k][away > 0.38].mean(), power[k][away < 0.12].mean()
+            away = freq[k] / hz[part][:, None]
+            away = np.abs(away - np.round(away))
+            for out, where in ((gap, away > 0.38), (tone, away < 0.12)):
+                out[part, b] = (power[:, k] * where).sum(1) / np.maximum(1, where.sum(1))
     return gap, tone, level
 
 
@@ -65,6 +66,22 @@ def spots(ratio: np.ndarray) -> List[Tuple[float, float]]:
         else:
             runs.append([a, b])
     return [(round(a * HOP, 2), round(b * HOP, 2)) for a, b in runs if (b - a) * HOP >= LAST]
+
+
+def share_by_line(path: Path, lines: Dict[int, list]) -> Dict[int, float]:
+    """行ごとの、雑音が目立つ時間の割合 (0〜1)。lines = {行: 楽譜の音}"""
+    import soundfile as sf
+    from f0_track import track
+    y, sr = sf.read(str(path), dtype="float32", always_2d=True)
+    ratio = between(y.mean(1), sr, *track(path))[:, 1]
+    loud, noisy = np.isfinite(ratio), np.zeros(len(ratio), bool)
+    for a, b in spots(ratio):
+        noisy[int(round(a / HOP)):int(round(b / HOP))] = True
+    out = {}
+    for line, notes in lines.items():
+        at = slice(int(min(n["start"] for n in notes) / HOP), int(max(n["end"] for n in notes) / HOP) + 1)
+        out[line] = float((noisy & loud)[at].sum() / max(1, loud[at].sum()))
+    return out
 
 
 def main() -> None:

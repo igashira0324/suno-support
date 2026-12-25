@@ -99,15 +99,47 @@ def score_of(task: str, name: str) -> Path:
 
 # 正しく聞き取った文を漢字で書き、それをかなに直すときに付く、別の読み (体 = からだ・しんたい、後 = あと・のち、行く = いく・ゆく)。歌の誤りではない
 READINGS = (("しんたい", "からだ"), ("のち", "あと"), ("ゆく", "いく"), ("ゆこう", "いこう"))
+SAME_SOUND = str.maketrans({"ー": "", "づ": "ず", "ぢ": "じ"})
 
 
 def kana_errors(want: str, heard: str) -> int:
-    """歌詞のかなと、聞き取ったかなの違い (文字数)。漢字の読みだけが違う所は数えない。1 行の誤りは、その行の長さまで。"""
+    """歌詞のかなと、聞き取ったかなの違い (文字数)。漢字の読みだけが違う所、のばす音 (カーテン・カテン)、同じ音の書き分け (つまずく・つまづく) は数えない。
+    1 行の誤りは、その行の長さまで (歌になっていない行で、同じ言葉をくり返し「聞き取る」ことがある)。"""
     from v2lib import edit_distance
+    want, heard = (kana.translate(SAME_SOUND) for kana in (want, heard))
     tries = [heard]
     for other, usual in READINGS:
         tries += [t.replace(other, usual) for t in tries if other in t and usual in want]
     return min(len(want), min(edit_distance(want, t) for t in tries))
+
+
+def compare(want: str, text: str) -> dict:
+    """聞き取った文 (漢字まじり) を、歌詞のかなと比べる。"""
+    from lyrics_ja import process_line
+    from v2lib import kana_of
+    heard = kana_of(process_line(text).kana) if text.strip() else ""
+    return {"want": want, "heard": heard, "err": kana_errors(want, heard), "text": text.strip()}
+
+
+def recount(found: dict) -> dict:
+    """前に聴き取った結果 {cer, lines} を、いまの読み方 (lyrics_ja.py) と比べ方で数え直す。聞き取った文を残していない古い結果は、そのまま。"""
+    if not all("text" in r for r in found["lines"]):
+        return found
+    rows = [{**r, **compare(r["want"], r["text"])} for r in found["lines"]]
+    return {**found, "lines": rows, "cer": round(sum(r["err"] for r in rows) / max(1, sum(len(r["want"]) for r in rows)), 3)}
+
+
+def windows(lines: dict, room: float = 0.3) -> dict:
+    """行ごとの、聞き取らせる範囲 (秒)。前後に room 秒の余裕を取るが、となりの行にはかからないようにする。
+    行が続けて歌われる曲では、次の行の頭まで入れると、その文字が「余計な言葉」に数えられた (誤り 2 % が 6 % に見えた)。子音は音の頭より 0.1 秒ほど早く鳴り始める。"""
+    ids = list(lines)
+    first, last = ([pick(n[key] for n in lines[i]) for i in ids] for pick, key in ((min, "start"), (max, "end")))
+    out = {}
+    for k, i in enumerate(ids):
+        before = first[k] - last[k - 1] if k else room
+        after = first[k + 1] - 0.1 - last[k] if k + 1 < len(ids) else room
+        out[i] = (max(0.0, first[k] - min(room, max(0.1, before))), last[k] + min(room, max(0.0, after)))
+    return out
 
 
 def read_words(files: list, score: dict, models: list, say=print, batch: int = 16) -> dict:
@@ -115,19 +147,18 @@ def read_words(files: list, score: dict, models: list, say=print, batch: int = 1
     import torch
     import whisper
     from concurrent.futures import ThreadPoolExecutor
-    from lyrics_ja import process_line
     from v2lib import WHISPER_DIR, kana_of
     lines, found = lines_of(score), {name: {} for name, _ in files}
     audio = {name: whisper.load_audio(str(path)) for name, path in files}
     wants = {lid: kana_of("".join(n["kana"] for n in ns if n["kana"] != "ー")) for lid, ns in lines.items()}
-    spans = {lid: (min(n["start"] for n in ns), max(n["end"] for n in ns)) for lid, ns in lines.items()}
+    spans = windows(lines)
     jobs = [(name, lid) for name, _ in files for lid in lines]
     options = whisper.DecodingOptions(language="ja", temperature=0.0, fp16=True)         # 32 ビットと同じ文になり、3 倍速い
 
     def texts(model_name: str) -> list:                                 # モデルごとに 1 本。GPU の空きを使って同時に読む
         model, out = loaded[model_name], []
         for i in range(0, len(jobs), batch):
-            clips = [audio[name][int(max(0, spans[lid][0] - 0.3) * 16000):int((spans[lid][1] + 0.3) * 16000)] for name, lid in jobs[i:i + batch]]
+            clips = [audio[name][int(spans[lid][0] * 16000):int(spans[lid][1] * 16000)] for name, lid in jobs[i:i + batch]]
             mel = torch.stack([whisper.log_mel_spectrogram(whisper.pad_or_trim(torch.from_numpy(c)), model.dims.n_mels) for c in clips])
             with torch.inference_mode():
                 got = model.decode(mel.to(model.device), options)
@@ -142,8 +173,7 @@ def read_words(files: list, score: dict, models: list, say=print, batch: int = 1
     for model_name, heard_all in heard_by.items():
         rows = {name: [] for name, _ in files}
         for (name, lid), text in zip(jobs, heard_all):
-            heard = kana_of(process_line(text).kana) if text.strip() else ""
-            rows[name].append({"line": lid, "want": wants[lid], "heard": heard, "err": kana_errors(wants[lid], heard)})
+            rows[name].append({"line": lid, **compare(wants[lid], text)})
         for name, rs in rows.items():
             rate = sum(r["err"] for r in rs) / sum(len(r["want"]) for r in rs)
             found[name][model_name] = {"cer": round(rate, 3), "lines": rs}

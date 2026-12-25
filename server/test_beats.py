@@ -7,10 +7,11 @@ import beats
 from beats import RATE, track
 
 
-def drums(tempo, seconds: float, quiet=(0.0, 0.0), hats: bool = True, seed: int = 0) -> tuple:
+def drums(tempo, seconds: float, quiet=(0.0, 0.0), hats: bool = True, seed: int = 0, offbeat: float = 0.5) -> tuple:
     """Kick on 1 and 3, snare on 2 and 4, eighth-note hats. tempo: a number, or a function of the beat number.
 
-    Between quiet[0] and quiet[1] seconds only a soft hat is left, 30 dB down. Returns (audio, beat times).
+    Between quiet[0] and quiet[1] seconds only a soft hat is left, 30 dB down. offbeat: where in the beat the second hat falls
+    (2/3 in a shuffle). Returns (audio, beat times).
     """
     rng = np.random.default_rng(seed)
     times, t, n = [], 0.4, 0
@@ -28,7 +29,7 @@ def drums(tempo, seconds: float, quiet=(0.0, 0.0), hats: bool = True, seed: int 
         i = int(at * RATE)
         y[i:i + len(decay)] += soft * hit[:max(0, len(y) - i)]
         if hats and k + 1 < len(times):
-            j = int((at + times[k + 1]) / 2 * RATE)
+            j = int((at + offbeat * (times[k + 1] - at)) * RATE)
             y[j:j + len(decay)] += soft * 0.15 * rng.normal(size=len(decay)) * decay
     return y, np.array(times)
 
@@ -64,6 +65,11 @@ class Beats(unittest.TestCase):
     def test_a_slowly_drifting_tempo_is_followed(self):
         y, real = drums(lambda n: 120.0 + 1.5 * np.sin(n / 25), 60)
         self.check(y, real, tolerance=0.05)
+
+    def test_only_a_shuffle_swings(self):
+        for offbeat, swung in ((0.5, False), (2 / 3, True), (0.75, False)):
+            y, _ = drums(118.0, 40, offbeat=offbeat)
+            self.assertEqual(beats.swings(y, track(y).beats), swung, offbeat)
 
     def test_nothing_to_find(self):
         self.assertIsNone(track(np.zeros(RATE * 10)))

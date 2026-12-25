@@ -40,8 +40,9 @@ KIND = "gpu"
 STALE_SEC = 90
 HEARTBEAT_SEC = 20
 ACTIVE_WINDOW_SEC = 60
-# Vocal Studio needs the GPU for its transcription only, and that step takes the GPU slot; the singing runs on the CPU.
-SLOT_ONLY_TYPES = {"svs"}
+# These take the GPU slot for the steps that need it and work on the CPU in between: Vocal Studio (transcription only) and
+# singing over an instrumental (40 minutes in 18 steps). Others may have the GPU meanwhile.
+SLOT_ONLY_TYPES = {"svs", "song_vocal"}
 
 # server/ -> suno-ai/ -> workspace (F:/AI-i-m-s)
 WORKSPACE = Path(__file__).resolve().parent.parent.parent

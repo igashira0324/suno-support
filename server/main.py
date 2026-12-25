@@ -4,7 +4,7 @@ from fastapi import FastAPI
 from core.config import settings
 from core.cors import setup_cors
 from core.static_files import setup_static_files
-from routers import tasks, acestep, files, suno, gemini, svs, yue2 as yue2_router, acemusic as acemusic_router
+from routers import tasks, acestep, files, suno, gemini, svs, yue2 as yue2_router, acemusic as acemusic_router, song_vocal
 from core.jobs import finished_jobs, gpu_slot
 from core.state import tasks as task_state
 import acestep_service
@@ -54,6 +54,7 @@ app.include_router(gemini.router)
 app.include_router(svs.router)
 app.include_router(yue2_router.router)
 app.include_router(acemusic_router.router)
+app.include_router(song_vocal.router)
 
 @app.get("/")
 async def root():

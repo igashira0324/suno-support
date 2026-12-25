@@ -1,0 +1,209 @@
+"""できを確かめる道具 (check_song.py・noise_check.py・phrase_check.py・judge.py・voice_sample.py) と、声の変換・取り出し (v3 の voice_swap.py・flash_fit.py) の確かめ。作り物の音を使う。数秒。  server/venv test_checks.py"""
+import contextlib
+import json
+import os
+import shutil
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+import soundfile as sf
+
+import check_song
+import comp
+import judge
+import noise_check
+import phrase_check
+import voice_sample
+
+sys.path.append(str(Path(__file__).resolve().parents[1] / "vocal_add_v3"))
+import flash_fit  # noqa: E402
+import voice_swap  # noqa: E402
+
+SR = 48000
+
+
+def note(line: int, start: float, end: float, pitch: int = 69, kana: str = "あ", phonemes=("a",), word_end: bool = False) -> dict:
+    return {"line": line, "start": start, "end": end, "pitch": pitch, "kana": kana, "phonemes": list(phonemes), "word_end": word_end}
+
+
+def voice(seconds: float, hz: float = 440.0, noise: float = 0.0) -> np.ndarray:
+    """倍音のある音。noise = 雑音の大きさ (音に対して)"""
+    t = np.arange(int(seconds * SR)) / SR
+    y = sum(np.sin(2 * np.pi * hz * k * t) / k for k in range(1, 20))
+    return (0.2 * y + 0.2 * noise * np.random.default_rng(1).standard_normal(len(t))).astype(np.float32)
+
+
+class Windows(unittest.TestCase):
+    def test_a_line_does_not_reach_into_the_next(self):
+        lines = {1: [note(1, 1.0, 2.0)], 2: [note(2, 2.2, 3.0)], 3: [note(3, 5.0, 6.0)]}
+        w = judge.windows(lines)
+        self.assertAlmostEqual(w[1][0], 0.7)
+        self.assertLessEqual(w[1][1], 2.1)                                            # 次の行の子音 (音の頭より 0.1 秒早い) も入れない
+        self.assertAlmostEqual(w[2][0], 2.0)
+        self.assertAlmostEqual(w[2][1], 3.3)
+        self.assertAlmostEqual(w[3][0], 4.7)
+
+
+class Heard(unittest.TestCase):
+    def test_old_readings_are_not_used_again(self):
+        spans = {"1": [0.7, 2.1]}
+        with tempfile.TemporaryDirectory() as folder:
+            kept, take = Path(folder) / "comp_small.json", Path(folder) / "render.wav"
+            take.write_bytes(b"")
+            os.utime(take, (1000, 1000))
+            self.assertFalse(comp.heard_before(kept, take, spans))                    # まだ聴いていない
+            kept.write_text(json.dumps({"cer": 0, "lines": []}), encoding="utf-8")
+            self.assertFalse(comp.heard_before(kept, take, spans))                    # 範囲の決まりが変わる前の結果
+            kept.write_text(json.dumps({"cer": 0, "lines": [], "spans": spans}), encoding="utf-8")
+            self.assertTrue(comp.heard_before(kept, take, spans))
+            kept.write_text(json.dumps({"cer": 0.5, "lines": [{"line": 0, "want": "ひとりで", "heard": "いちにんで", "err": 4}], "spans": spans}), encoding="utf-8")
+            self.assertFalse(comp.heard_before(kept, take, spans))                    # 聞き取った文を残していない
+            kept.write_text(json.dumps({"cer": 0.5, "lines": [{"line": 0, "want": "ひとりで", "heard": "いちにんで", "err": 4, "text": "一人で"}], "spans": spans}), encoding="utf-8")
+            self.assertTrue(comp.heard_before(kept, take, spans))
+            again = judge.recount(json.loads(kept.read_text(encoding="utf-8")))
+            self.assertEqual((again["cer"], again["lines"][0]["heard"]), (0, "ひとりで"))                                         # 読みは、いまの辞書で数え直す
+            self.assertFalse(comp.heard_before(kept, take, {"1": [0.7, 2.3]}))        # 楽譜が変わった
+            later = kept.stat().st_mtime + 10
+            os.utime(take, (later, later))
+            self.assertFalse(comp.heard_before(kept, take, spans))                    # テイクを歌い直した
+
+    def test_says_when_a_line_was_misheard(self):
+        heard = lambda *errors: {"lines": [{"line": i, "want": "ひとりで", "text": "一人へ", "err": err} for i, err in enumerate(errors, 1)]}  # noqa: E731
+        said = check_song.misheard({"turbo": heard(1, 0, 0), "small": heard(0, 2, 0)}, [note(1, 5.0, 6.0, 60), note(1, 6.0, 7.0, 60), note(2, 65.0, 66.0, 60), note(3, 70.0, 71.0, 60)])
+        self.assertEqual(said, ["1:05 「ひとりで」が「一人へ」と聞こえる", "0:05 「ひとりで」が「一人へ」と聞こえる"])                       # 誤りの多い行から
+
+
+class Noise(unittest.TestCase):
+    def test_finds_where_it_is_noisy(self):
+        y = np.r_[voice(2), voice(2, noise=1.0)]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "a.wav"
+            sf.write(path, y, SR)
+            np.save(path.with_suffix(".f0.npy"), np.full(401, 440.0))
+            got = noise_check.share_by_line(path, {1: [note(1, 0.0, 1.9)], 2: [note(2, 2.1, 3.9)]})
+        self.assertLess(got[1], 0.05)
+        self.assertGreater(got[2], 0.9)
+
+    def test_silence_is_not_noise(self):
+        ratio = noise_check.between(np.r_[voice(1), np.zeros(SR, np.float32)], SR, np.r_[np.full(100, 440.0), np.zeros(100)], 100)
+        self.assertTrue(np.isnan(ratio[110:]).all())
+        self.assertEqual(noise_check.spots(ratio[:, 1]), [])
+
+
+class Phrases(unittest.TestCase):
+    def study(self, notes: list, silent: list, how=phrase_check.study) -> dict:
+        y = voice(notes[-1]["end"] + 0.5)
+        for a, b in silent:
+            y[int(a * SR):int(b * SR)] = 0
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "a.wav"
+            sf.write(path, y, SR)
+            return how(path, {"sections": [{"notes": notes}]})
+
+    def test_a_break_inside_a_word_and_a_breath_between_lines(self):
+        notes = [note(1, 0.0, 1.0), note(1, 1.0, 2.0, word_end=True), note(2, 2.0, 3.0), note(2, 3.0, 4.0, word_end=True), note(3, 4.0, 5.0)]
+        r = self.study(notes, [(0.9, 1.1), (1.8, 2.0)])                                # 1 つ目は言葉の途中、2 つ目は行のあいだ
+        self.assertEqual([(x[0], x[2]) for x in r["long"]], [(1, 1.0)])
+        self.assertEqual(self.study(notes, [(0.9, 1.1), (1.8, 2.0)], phrase_check.clear_breaks), {1: 1})      # テイクを選ぶときの減点
+        self.assertEqual([x[0] for x in r["tight"]], [3])
+        self.assertEqual(r["runs"][0], (3.0, 2.0))                                    # 2 行目の頭から、3 行目の終わりまで続く
+
+    def test_an_early_entry_after_an_interlude_is_still_a_breath(self):
+        """間奏のあとの歌い出しが、楽譜より少し早く、前の音より大きくても、間奏は「続けて歌っている」に数えない。"""
+        notes = [note(1, 0.0, 1.0, word_end=True), note(2, 6.0, 7.0)]
+        y = voice(7.5)
+        y[int(1.0 * SR):int(5.8 * SR)] = 0
+        y[int(5.8 * SR):] *= 2
+        with tempfile.TemporaryDirectory() as folder:
+            sf.write(Path(folder) / "a.wav", y, SR)
+            r = phrase_check.study(Path(folder) / "a.wav", {"sections": [{"notes": notes}]})
+        self.assertLess(r["runs"][0][0], 1.5)
+
+    def test_stops_need_a_short_silence(self):
+        notes = [note(1, 0.0, 1.0), note(1, 1.0, 2.0, kana="か", phonemes=("k", "a"))]
+        self.assertEqual(self.study(notes, [(0.89, 1.0)])["long"], [])                # か行の前の 0.11 秒は、発音のうち
+        self.assertEqual(len(self.study(notes, [(0.80, 1.0)])["long"]), 1)
+
+
+class Conversion(unittest.TestCase):
+    def test_long_breaks_are_not_converted_and_come_back_as_silence(self):
+        """変換には、歌のある所だけを渡す。戻すと、歌は元の時刻に、短い息継ぎもそのまま、長い休みは無音になる。"""
+        y = np.concatenate([np.zeros(5 * SR), voice(3), np.zeros(SR), voice(2), np.zeros(20 * SR), voice(4), np.zeros(3 * SR)]).astype(np.float32)
+        short, kept = voice_swap.without_breaks(y, SR)
+        self.assertEqual(len(kept), 2)                                                # 1 秒の間では切らない
+        self.assertLess(len(short) / SR, 12.5)
+        back = voice_swap.put_back(short, SR, kept, len(y))
+        self.assertEqual(len(back), len(y))
+        self.assertLess(np.abs(back - y).max(), 1e-6)
+        lower = voice_swap.put_back(short[::2], SR // 2, kept, len(y) // 2)           # 変換した声は、元とサンプリング周波数が違う
+        self.assertLess(np.abs(lower - y[::2]).max(), 0.35)                           # 1 サンプルのずれまで
+
+    def test_a_voice_without_breaks_or_without_a_sound(self):
+        for y in (voice(3), np.zeros(SR, np.float32)):
+            short, kept = voice_swap.without_breaks(y, SR)
+            self.assertEqual((len(kept), len(short)), (1, len(y)))
+
+
+class ChoirVoice(unittest.TestCase):
+    def test_the_voice_is_taken_out_again_after_singing_again(self):
+        """歌詞や楽譜を直してコーラスを歌い直したのに、前に取り出した声を使うと、古いコーラスが混ざる。"""
+        def separate(music: Path, into: Path):
+            into.mkdir(exist_ok=True)
+            shutil.copy(music, into / "voice.wav")
+            return types.SimpleNamespace(vocal_path=into / "voice.wav", model_key="", seconds=0, warnings="")
+        import librosa  # noqa: F401 - patch.dict は、中で読み込んだ部品も消す。音声の部品は、2 度読み込むと落ちる
+        import soxr  # noqa: F401
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            music, vocals = folder / "music.wav", folder / "vocals.wav"
+            sf.write(str(music), np.stack([voice(1)] * 2, 1), SR)
+            sf.write(str(vocals), np.zeros(SR), SR)
+            os.utime(music, (1000, 1000))
+            os.utime(vocals, (2000, 2000))
+            with mock.patch.dict(sys.modules, separation=types.SimpleNamespace(separate_vocals=separate)), mock.patch("flash_song.Lease", contextlib.nullcontext), \
+                    contextlib.redirect_stdout(None):
+                self.assertEqual(np.abs(sf.read(str(flash_fit.take_voice(folder)))[0]).max(), 0)        # 前に取り出したものを使う
+                os.utime(music, (3000, 3000))                                                          # 歌わせ直した
+                self.assertGreater(np.abs(sf.read(str(flash_fit.take_voice(folder)))[0]).max(), 0.1)
+
+
+class Pitch(unittest.TestCase):
+    notes = [note(1, 0.0, 0.5, 60), note(1, 0.5, 1.0, 62), note(1, 1.0, 1.5, 64), note(2, 1.5, 2.0, 65)]
+
+    def hz(self, *pitches) -> np.ndarray:
+        return np.repeat([440 * 2 ** ((p - 69) / 12) if p else 0.0 for p in pitches], 50)
+
+    def test_off_and_missing_notes(self):
+        off, mute = check_song.off_notes(self.hz(60, 62.7, 64.2, 0), 100, self.notes)
+        self.assertEqual(([x[3] for x in off], [x[0] for x in mute]), ([0.7], [2]))
+
+    def test_the_melody_counted_by_notes(self):
+        """音から音へ移るあいだは外れても、音の数では数える。ほとんど外れた音と、促音・声の無い音は、別に扱う。"""
+        notes = [note(1, 0.0, 0.2), note(1, 0.2, 0.4), note(1, 0.4, 0.6, kana="っ"), note(1, 0.6, 0.8), note(1, 0.8, 1.0)]
+        same, sung = np.ones(100, bool), np.full(100, 69.0)
+        same[20:28] = False                                                             # 2 つめの音は、移るあいだだけ外れている
+        same[62:75] = False                                                             # 4 つめは、ほとんど別の高さ
+        same[80:], sung[80:] = False, np.nan                                            # 5 つめは、声が出ていない
+        self.assertAlmostEqual(check_song.right_notes(same, sung, 100, notes), 2 / 3)
+        self.assertEqual(check_song.right_notes(same, sung, 100, []), 0.0)
+
+    def test_a_voice_that_flips(self):
+        self.assertEqual(check_song.flips(self.hz(60, 62, 64, 65), 100, self.notes), [])
+        self.assertEqual([x[0] for x in check_song.flips(self.hz(60, 74, 64, 65), 100, self.notes)], [1])
+
+
+class Sample(unittest.TestCase):
+    def test_clean_and_correct_lines_from_the_low_side(self):
+        rows = [(70, 0, 5, -18, 0), (62, 5, 10, -3, 0), (63, 10, 15, -17, 2), (64, 15, 20, -16, 0), (66, 20, 25, -15, 0)]
+        self.assertEqual(voice_sample.pick(rows, seconds=9), [3, 4])
+        self.assertEqual(voice_sample.pick(rows, high=True, seconds=9), [0, 4])
+        self.assertEqual(voice_sample.pick(rows, seconds=16), [3, 4, 0, 1])           # 足りなければ、言葉の正しい行、雑音の少ない行の順
+
+
+if __name__ == "__main__":
+    unittest.main()

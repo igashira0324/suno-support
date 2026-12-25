@@ -152,7 +152,11 @@ export interface OverlayPlan {
         times: number;               // 歌詞を何回歌うか
         timed: boolean;              // 時刻がタグで指定してある
         ignored: boolean;            // 指定した時刻が前後の順番に合わず、使わなかった
+        unfit?: { line: string; morae: number; least: number; most: number }[];   // 主旋律の音の数と、文字の数が合わない行
+        readings?: { line: string; kana: string }[];   // 漢字のある行を、どう読んで歌うか
     }[];
+    tuned?: boolean;                 // 主旋律も見て置いたか (主旋律をなぞって歌うときだけ)
+    notice?: string;                 // 伴奏について知らせたいこと (もう歌が入っている、など)
 }
 
 export interface OverlayResult {

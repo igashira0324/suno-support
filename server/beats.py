@@ -127,6 +127,19 @@ def lay_grid(onset: np.ndarray, fps: float, tempo: float, duration: float) -> tu
     return beats[beats <= duration + 0.25 * period], clear
 
 
+def swings(y: np.ndarray, beats: np.ndarray, sr: int = RATE) -> bool:
+    """はねるリズム (シャッフル、3 連) か。裏拍の音が、拍の 1/2 でなく 2/3 に集まっている曲。
+
+    手元の 30 曲 (はねない) では、2/3 の強さは 1/2 の 0.05〜0.97 倍。作ったシャッフルの曲では、1/2 には何も無い (2026-12-25)。
+    """
+    from scipy.ndimage import gaussian_filter1d
+    onset, fps = gaussian_filter1d(onsets(y, sr), 1.0), sr / HOP
+    at = beats[:-1, None] + np.diff(beats)[:, None] * np.arange(24) / 24
+    around = np.interp(at * fps, np.arange(len(onset)), onset).mean(0)
+    quarter, half, late, dotted = (around[a:b].max() for a, b in ((5, 8), (11, 14), (15, 18), (18, 20)))
+    return bool(late > around.mean() and late > 2 * max(quarter, half) and late > 1.5 * dotted)
+
+
 def track(y: np.ndarray, sr: int = RATE) -> Optional[Pulse]:
     """モノラルの音声からテンポと拍を取る。拍の無い音・短すぎる音なら None。"""
     duration = len(y) / sr

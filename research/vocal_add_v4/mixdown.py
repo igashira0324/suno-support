@@ -3,8 +3,8 @@
     server/venv mixdown.py ov_xxxxxxxx --voice <v4 か v3 の版の名前> --out <名前> [--make-room 5] [--piano 4] [--piano-lead 8] [--space 0.10] [--level 3] [--harmony 版:dB:左右 …]
 
   --make-room  歌と重なる高さの音を下げる最大の量 (dB)。0 なら伴奏には触らない
-  --piano      歌っているあいだピアノだけを下げる量 (dB)。--stems のフォルダに分けておいたピアノの音を使う
-  --piano-lead 歌っているあいだ、ピアノの主旋律の音だけを下げる量 (dB)。歌が同じ旋律を歌うときに、ガイドメロディーのように重なるのを避ける。伴奏の和音は残る
+  --piano      歌っているあいだ、主旋律を弾いている楽器 (ピアノなど) だけを下げる量 (dB)。hear.py が選んだ楽器の音 (song.json) を使う。--stem で替えられる
+  --piano-lead 歌っているあいだ、その楽器の主旋律の音だけを下げる量 (dB)。歌が同じ旋律を歌うときに、ガイドメロディーのように重なるのを避ける。伴奏の和音は残る
   --space      歌に足す残響の量。0.35 秒の短い部屋ではなく、曲の広さに合わせた 1.5 秒ほどの響き
   --arc        曲全体の抑揚。区間ごとの力の入れ方 (singing_style.py) に合わせて、静かな区間を下げ、最後のサビを上げる幅 (dB)
   --phrase     フレーズの中の抑揚。山へ向けて少し大きくし、終わりで引く (音量だけ。音程と声の質には触らないので、雑音が出ない)。1 = 設計どおり、0.3 前後がひかえめ
@@ -235,7 +235,7 @@ def finish(mix: np.ndarray, parts: list, lufs: float = -14.0) -> tuple:
     return out, [(p * curve * np.float32(g)).astype(np.float32) for p in parts], float(got)
 
 
-def main() -> None:
+def arguments() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
     ap.add_argument("task")
     ap.add_argument("--voice", required=True)
@@ -244,7 +244,7 @@ def main() -> None:
     ap.add_argument("--make-room", type=float, default=5.0)
     ap.add_argument("--piano", type=float, default=0.0)
     ap.add_argument("--piano-lead", type=float, default=0.0)
-    ap.add_argument("--stems", default=str(ROOT / "diffsinger" / "voicebanks" / "input_test" / "separation"))
+    ap.add_argument("--stem", type=Path, help="主旋律を弾いている楽器の WAV。省くと song.json のもの")
     ap.add_argument("--space", type=float, default=0.10)
     ap.add_argument("--level", type=float, default=3.0)
     ap.add_argument("--arc", type=float, default=0.0)
@@ -252,7 +252,12 @@ def main() -> None:
     ap.add_argument("--harmony", nargs="*", default=[])
     ap.add_argument("--behind", type=float, default=0.0)
     ap.add_argument("--layer", nargs="*", default=[])
-    a = ap.parse_args()
+    return ap
+
+
+def main(given: list = None) -> None:
+    """given = コマンドの引数の並び。balance.py からは、同じプロセスのまま呼ぶ。"""
+    a = arguments().parse_args(given)
     import soundfile as sf
     from mix_utils import band_db, place_voice
     plan = json.loads((V3 / f"cs_{a.task}" / "plan.json").read_text(encoding="utf-8"))
@@ -292,7 +297,8 @@ def main() -> None:
     bed = backing
     if a.piano > 0 or a.piano_lead > 0:
         spans = [(n_["start"], n_["end"]) for sec in score_of(a.task, a.voice)["sections"] for n_ in sec["notes"]]
-        piano = fit_length(load(next(Path(a.stems).glob("*(Piano)*htdemucs_6s.wav"))), n)
+        song = HERE / "work" / a.task / "_lead" / "song.json"
+        piano = fit_length(load(a.stem or json.loads(song.read_text(encoding="utf-8"))["stem"]), n)
         if a.piano > 0:
             bed = thin_piano(bed, piano, spans, a.piano)
         if a.piano_lead > 0:

@@ -7,6 +7,7 @@
   - 3 度をいちばん好み、4〜6 度は伴奏に合わせるときだけ。どれも濁るときは、主旋律の 1 オクターブ下
   - 隣の音へなるべく滑らかに動く
   - --beside を渡すと、そのパート (先に決めた下ハモなど) との響きも見る。別々に決めると、上と下が短 7 度や増 4 度になる音が 1 割ほど出た
+  - 主旋律が低い曲 (まん中の高さが LOW_TUNE より下) では、下ハモは出せない低さになる。そのときは下ハモも主旋律の上に付け、--beside の上ハモはさらにその上に置く
 歌詞・時刻は主旋律と同じ。出力: v3 の work/fs_<ov_…>/<name>/score.json (sing_guide.py がそのまま歌わせる)
 """
 from __future__ import annotations
@@ -29,6 +30,7 @@ TASTE = {3: 0.0, 4: 0.0, 5: 0.4, 8: 0.6, 9: 0.6, 7: 0.8, 12: 1.2}
 # 上ハモと下ハモの間隔 (オクターブを除いた半音) ごとの濁り
 CLASH = {1: 2.0, 11: 1.2, 2: 1.0, 6: 0.7, 10: 0.6}
 LOWEST = 55                                      # これより低い音は歌わせない
+LOW_TUNE = 64
 
 
 class Heard:
@@ -65,7 +67,7 @@ def second_voice(notes: list, section: dict, family: int, side: str, heard, othe
                 continue
             there, rub = heard.look(n, p)
             beside = other.get((n.get("line"), n["start"]))
-            row[p] = taste + weight * (0.9 * (1 - there) + 2.0 * rub + (CLASH.get(abs(p - beside) % 12, 0.0) if beside else 0.0))
+            row[p] = taste + weight * (0.9 * (1 - there) + 2.0 * rub + (0.0 if not beside else 1.5 if p == beside else CLASH.get(abs(p - beside) % 12, 0.0)))
         table.append(row)
     best = [{p: (c, None) for p, c in table[0].items()}]
     for before, row, a, b in zip(table, table[1:], notes, notes[1:]):
@@ -83,27 +85,30 @@ def second_voice(notes: list, section: dict, family: int, side: str, heard, othe
     return out[::-1]
 
 
-def main() -> None:
+def main(given: list = None) -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("task")
     ap.add_argument("--score", default="vc_compose")
     ap.add_argument("--name", required=True)
     ap.add_argument("--side", default="low", choices=["low", "high"])
     ap.add_argument("--kinds", nargs="+", default=["chorus"])
-    ap.add_argument("--late", type=float, default=0.0, help="follow_lead.py に渡したのと同じ値")
+    ap.add_argument("--sections", nargs="*", type=int, help="作る区間の番号 (1 から)。渡すと --kinds は見ない")
+    ap.add_argument("--late", type=float, help="follow_lead.py に渡したのと同じ値。省くと song.json の値")
     ap.add_argument("--beside", help="先に決めた、もう 1 つのパートの楽譜の名前")
-    a = ap.parse_args()
+    a = ap.parse_args(given)
     plan = json.loads((V3 / "work" / f"cs_{a.task}" / "plan.json").read_text(encoding="utf-8"))
     score = json.loads((V3 / "work" / f"fs_{a.task}" / a.score / "score.json").read_text(encoding="utf-8"))
-    heard = Heard(plan, max(n["end"] for sec in score["sections"] for n in sec["notes"]), a.late)
+    from follow_lead import song_of
+    heard = Heard(plan, max(n["end"] for sec in score["sections"] for n in sec["notes"]), song_of(a.task)["late"] if a.late is None else a.late)
     other = {}
     if a.beside:
         near = json.loads((V3 / "work" / f"fs_{a.task}" / a.beside / "score.json").read_text(encoding="utf-8"))
         other = {(n["line"], n["start"]): n["pitch"] for sec in near["sections"] for n in sec["notes"]}
-    kept = []
-    for sec, section in zip(score["sections"], plan["sections"]):
-        if section["kind"] not in a.kinds:
-            continue
+    kept, wanted = [], [(sec, section) for sec, section in zip(score["sections"], plan["sections"]) if ((sec["section"] in a.sections) if a.sections else (section["kind"] in a.kinds))]
+    if a.side == "low" and np.median([n["pitch"] for sec, _ in wanted for n in sec["notes"]]) < LOW_TUNE:
+        print("主旋律が低いので、このパートも主旋律の上に付けます")
+        a.side = "high"
+    for sec, section in wanted:
         sec = copy.deepcopy(sec)
         pitches = second_voice(sec["notes"], section, plan["family"], a.side, heard, other)
         gaps, length = [abs(p - n["pitch"]) for p, n in zip(pitches, sec["notes"])], [n["end"] - n["start"] for n in sec["notes"]]

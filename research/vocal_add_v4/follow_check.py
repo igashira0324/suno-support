@@ -23,7 +23,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 V3 = HERE.parent / "vocal_add_v3" / "work"
 sys.path.insert(0, str(HERE))
-from follow_lead import lead_of  # noqa: E402
+from follow_lead import clock, lead_of, rounds  # noqa: E402
 
 
 def line_at(notes: list, seconds: np.ndarray) -> np.ndarray:
@@ -49,7 +49,8 @@ def voice_path(task: str, name: str) -> Path:
 
 
 def measure(task: str, name: str, plan: dict, lead: list) -> dict:
-    """1 つの歌ぶん。割合は 0〜1。"""
+    """1 つの歌ぶん。割合は 0〜1。pitch = 主旋律と同じ高さ、rest = 主旋律が休んでいる所で歌っている、traced = なぞった主旋律。
+    time・sung・same = コマごとの、時刻・歌の高さ (歌っていなければ nan)・主旋律と同じ高さか。"""
     from f0_track import track
     struck = json.loads((HERE / "work" / task / "_lead" / "piano_notes.json").read_text(encoding="utf-8"))
     hz, rate = track(voice_path(task, name))
@@ -88,10 +89,11 @@ def measure(task: str, name: str, plan: dict, lead: list) -> dict:
             continue
         moves[1] += 1
         moves[0] += abs((np.nanmedian(y) - np.nanmedian(x)) - (q - p)) < 1.0
-    part = lambda s: ok[live & (t >= s["start"] - .1) & (t < s["end"])]  # noqa: E731
-    return {"pitch": float(ok[live].mean()), "traced": traced[0] / max(1e-9, traced[1]), "struck": float(heard[live].mean()), "moves": moves[0] / max(1, moves[1]),
-            "places": moves[1], "chance": float(chance), "lag": lag, "seconds": live.sum() / rate, "sections": [(s["label"], float(part(s).mean()) if len(part(s)) else 0.0) for s in plan["sections"]],
-            "time": t, "sung": sung}
+    part = lambda start, end: ok[live & (t >= start - .1) & (t < end)]  # noqa: E731
+    silent = np.convolve(~np.isnan(line), np.ones(17), "same") == 0                 # 主旋律が休んでいる所 (前後 80 ms にも無い)
+    return {"pitch": float(ok[live].mean()), "rest": float((silent & live).sum() / live.sum()), "traced": traced[0] / max(1e-9, traced[1]), "struck": float(heard[live].mean()), "moves": moves[0] / max(1, moves[1]),
+            "places": moves[1], "chance": float(chance), "lag": lag, "seconds": live.sum() / rate, "parts": [(label, start, float(part(start, end).mean()) if len(part(start, end)) else 0.0) for label, start, end in rounds(plan)],
+            "time": t, "sung": sung, "same": ok}
 
 
 def main() -> None:
@@ -107,7 +109,7 @@ def main() -> None:
         print(f"{name:26s} 高さ {m['pitch']:4.0%} ({measure(a.task, name, plan, raw)['pitch']:.0%})  なぞり {m['traced']:4.0%}  打鍵 {m['struck']:4.0%}  動き {m['moves']:4.0%} ({m['places']} か所)  "
               f"偶然 {m['chance']:4.0%}  遅れ {m['lag']:+4.0f} ms  歌っている時間 {m['seconds']:.0f} 秒", flush=True)
         if a.by_section:
-            print("   " + "  ".join(f"{label} {x:.0%}" for label, x in m["sections"]))
+            print("   " + "  ".join(f"{clock(start)} {label} {x:.0%}" for label, start, x in m["parts"]))
 
 
 if __name__ == "__main__":

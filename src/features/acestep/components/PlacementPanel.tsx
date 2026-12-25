@@ -10,6 +10,7 @@ interface PlacementPanelProps {
     lyrics: string;
     repeatChorus?: boolean;
     disabled?: boolean;
+    waitNote?: string;                                        // 調べているあいだの説明
     onPlan: (lyrics: string) => Promise<OverlayPlan>;
     onLyrics: (lyrics: string) => void;
 }
@@ -17,7 +18,9 @@ interface PlacementPanelProps {
 const LEAD_SECONDS = 2;             // 歌い出しの少し前から聴かせる
 
 /** 歌付与を始める前に、歌詞のセクションを歌う位置を確かめて直す。直した位置は歌詞のタグに書くので、そのまま生成に使われる。 */
-export const PlacementPanel: React.FC<PlacementPanelProps> = ({ source, lyrics, repeatChorus = true, disabled = false, onPlan, onLyrics }) => {
+export const PlacementPanel: React.FC<PlacementPanelProps> = ({
+    source, lyrics, repeatChorus = true, disabled = false, waitNote = '伴奏を読んでいます（初めての曲は 20 秒ほど）', onPlan, onLyrics,
+}) => {
     const [shown, setShown] = useState<{ plan: OverlayPlan; lyrics: string; source: File | string | null; repeatChorus: boolean } | null>(null);
     const [isBusy, setIsBusy] = useState(false);
     const [error, setError] = useState<string | null>(null);
@@ -27,6 +30,7 @@ export const PlacementPanel: React.FC<PlacementPanelProps> = ({ source, lyrics, 
 
     const isStale = !!shown && (shown.lyrics !== lyrics || shown.source !== source || shown.repeatChorus !== repeatChorus);
     const isLocked = isBusy || disabled;
+    const readings = new Map(shown?.plan.sections.flatMap(section => section.readings ?? []).map(row => [row.line, row.kana]));       // くり返すサビは 1 回だけ
 
     const ask = async (text: string): Promise<OverlayPlan | null> => {
         setIsBusy(true);
@@ -82,7 +86,7 @@ export const PlacementPanel: React.FC<PlacementPanelProps> = ({ source, lyrics, 
                 className="w-full px-2 py-2 rounded-lg text-[10px] font-bold border border-emerald-500/30 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20 transition-all flex items-center justify-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
             >
                 {isBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <ListMusic className="w-3 h-3" />}
-                {isBusy ? '伴奏を読んでいます（初めての曲は 20 秒ほど）' : shown ? 'もう一度、歌う位置を確かめる' : '始める前に、歌う位置を確かめる'}
+                {isBusy ? waitNote : shown ? 'もう一度、歌う位置を確かめる' : '始める前に、歌う位置を確かめる'}
             </button>
             {error && <p role="alert" className="text-[10px] text-rose-300">{error}</p>}
             {shown && (
@@ -90,9 +94,13 @@ export const PlacementPanel: React.FC<PlacementPanelProps> = ({ source, lyrics, 
                     <p className="text-[10px] text-slate-400 leading-relaxed">
                         {isStale ? '歌詞・音源・設定が変わりました。もう一度確かめてください。'
                             : shown.plan.placement === 'map'
-                                ? `曲の構成に合わせて置きました${shown.plan.bpm ? `（${shown.plan.bpm} BPM）` : ''}。時刻を押すと、その 2 秒前から伴奏が鳴ります。ずれている行は、正しい所まで再生して「ここから歌う」を押すと、いちばん近い小節に直ります。ほかの行は自動で置き直します。`
+                                ? `曲の構成${shown.plan.tuned ? 'と主旋律' : ''}に合わせて置きました${shown.plan.bpm ? `（${shown.plan.bpm} BPM）` : ''}。時刻を押すと、その 2 秒前から伴奏が鳴ります。ずれている行は、正しい所まで再生して「ここから歌う」を押すと、いちばん近い小節に直ります。ほかの行は自動で置き直します。`
                                 : '曲の構成に合わせて置けなかったので（小節を読み取れない曲か、指定した時刻の間に歌詞が収まりません）、歌詞の量から割り振った仮の位置です。生成のときに下歌を作って置き直します。「ここから歌う」で決めた行は、その時刻から歌います。'}
                     </p>
+                    {shown.plan.notice && <p className="text-[10px] text-amber-300 leading-relaxed">{shown.plan.notice}</p>}
+                    {shown.plan.tuned === false && (
+                        <p className="text-[10px] text-amber-300 leading-relaxed">主旋律はまだ見ていません（GPU をほかの作業が使っているか、主旋律を読み取れない曲です）。作るときに主旋律も見て、指定のない行の位置を決め直すことがあります。</p>
+                    )}
                     <audio ref={audioRef} controls preload="metadata" src={toApiUrl(shown.plan.audio_url)} aria-label="伴奏の試聴" className="w-full h-8" />
                     <ul className={`space-y-1 ${isStale ? 'opacity-40' : ''}`}>
                         {shown.plan.sections.map((section, i) => (
@@ -112,6 +120,11 @@ export const PlacementPanel: React.FC<PlacementPanelProps> = ({ source, lyrics, 
                                     </span>
                                     <span className="block text-slate-400 truncate">{section.first_line}</span>
                                     {section.ignored && <span className="block text-amber-300">指定した時刻は前後の順番に合わないので、使っていません。</span>}
+                                    {section.unfit?.map((row, k) => (
+                                        <span key={k} className="block text-amber-300">
+                                            {row.morae > row.most ? '文字が多く、早口になりそうです' : '文字が少なく、間延びしそうです'}: 「{row.line}」{row.morae} 文字（主旋律の音は {row.least}〜{row.most}）
+                                        </span>
+                                    ))}
                                 </span>
                                 {section.row !== null && !isStale && (
                                     <span className="flex flex-col items-end gap-0.5 flex-shrink-0">
@@ -140,6 +153,20 @@ export const PlacementPanel: React.FC<PlacementPanelProps> = ({ source, lyrics, 
                             </li>
                         ))}
                     </ul>
+                    {readings.size > 0 && (
+                        <details className={`text-[10px] ${isStale ? 'opacity-40' : ''}`}>
+                            <summary className="cursor-pointer font-bold text-emerald-300 hover:underline">漢字の読みを確かめる（{readings.size} 行）</summary>
+                            <p className="mt-1 text-slate-400">このとおりに歌います（助詞の「は・へ・を」は、歌うときの音で「わ・え・お」と出ます）。違う読みになった言葉は、歌詞にかなで書いてください。</p>
+                            <ul className="mt-1 sm:columns-2">
+                                {[...readings].map(([line, kana]) => (
+                                    <li key={line} className="pb-1 break-inside-avoid">
+                                        <span className="block text-slate-200">{line}</span>
+                                        <span className="block text-slate-400">{kana}</span>
+                                    </li>
+                                ))}
+                            </ul>
+                        </details>
+                    )}
                 </div>
             )}
         </div>

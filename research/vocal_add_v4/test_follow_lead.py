@@ -1,9 +1,11 @@
 """follow_lead.py・piano_level.py・harmony.py の確かめ。1 秒で終わる。  server/venv test_follow_lead.py"""
+import sys
 import unittest
+from typing import Optional
 
 import numpy as np
 
-from follow_lead import Grid, agree, as_played, blocks_of, corrected, place, spread, syllables
+from follow_lead import EASY, RULES, SAFE, V3, Grid, agree, as_played, blocks_of, breaths, bridged, clock, corrected, gentle, level_out, matched, place, registers, rounds, same_songs, settle, spread, syllables
 from harmony import second_voice
 from piano_level import HIGH, LOW, Sound
 
@@ -63,6 +65,21 @@ class FollowLead(unittest.TestCase):
         self.assertGreater(got[9][0], got[8][1])           # 行のあいだに息継ぎ
         self.assertTrue(all(a % 2 == 0 for a, _ in got))   # 8 分より細かく刻まない
 
+    def test_a_fast_song_keeps_its_eighth_notes(self):
+        """倍の速さとみる曲。半分の速さの目盛りでは 8 分音符が 1 つおきに消える。小節を 2 つに分けても、歌う時刻は変わらない。"""
+        sys.path.append(str(V3.parent))
+        from compose_song import finer
+        p = plan([(2, 4, 0, [line("あかいとり", "あかい|とり|")] * 2)])
+        for s in p["sections"]:
+            s.update(bar=2, bars=4, per=2, chords=[["Em", "C"]] * 4, groups=[{"line": i, "bar": 2 * i, "bars": 2} for i in range(2)])
+        fine = finer(p)
+        slow, fast = Grid(p), Grid(fine)
+        self.assertEqual((fine["tempo"], fine["sections"][0]["per"], fine["sections"][0]["bars"], fine["sections"][0]["chords"][:2]), (240, 4, 8, [["Em", "Em"], ["C", "C"]]))
+        self.assertTrue(all(abs(slow.when(u) - fast.when(2 * u)) < 1e-3 for u in range(-16, 80)))
+        run = melody(TUNE, 2, length=1)
+        self.assertEqual((len(spread(run, slow)), len(spread(run, fast))), (4, 8))
+        self.assertEqual([b["planned"] for b in blocks_of(fine, fast)], [[2 * u for u in b["planned"]] for b in blocks_of(p, slow)])
+
     def test_repeats_share_the_words_and_fix_misreadings(self):
         lines = [line("さかなをやいた", "さかなを|やいた|"), line("たまごがならぶよ", "たまごが|ならぶよ|")]
         p = plan([(0, 8, 0, lines * 2), (8, 4, 1, lines)])
@@ -80,6 +97,85 @@ class FollowLead(unittest.TestCase):
         self.assertEqual([one[u] for u in range(0, 32, 4)], TUNE)
         for m in members:
             self.assertEqual([as_played(m, one, strike, notes, sound)[u] for u in range(0, 32, 4)], TUNE)
+
+    def test_a_repeat_with_another_tune_keeps_its_own(self):
+        """同じ歌詞でも、旋律を変えて弾いている回は、まとめない。少しの読み違いやオクターブのちがいなら、まとめる。"""
+        lines = [line("あかいとりがとんだ", "あかい|とりが|とんだ|")]
+        p = plan([(0, 2, 0, lines), (2, 2, 0, lines), (4, 2, 0, lines), (6, 2, 2, lines)])
+        nearly, other = [91, 91, 93, 95, 93, 91, 90, 90], [72, 74, 76, 74, 72, 71, 69, 67]
+        grid = Grid(p)
+        notes = spread([n for i, tune in enumerate((TUNE, nearly, other, [q + 2 for q in TUNE])) for n in melody(tune, 2 * i)], grid)
+        blocks = blocks_of(p, grid)
+        self.assertEqual([[blocks.index(b) for b in g] for g in same_songs(blocks, notes)], [[0, 1, 3], [2]])
+
+    def test_how_much_of_the_score_is_the_lead(self):
+        """主旋律と同じ高さ (オクターブ違いも) の時間を、区間ごとに数える。休みの中と、違う高さは、合っていない。"""
+        grid = Grid(plan([(0, 1, 0, []), (1, 1, 0, [])]))
+        note = lambda u, v, p, kana="あ": {"start": grid.when(u) + 0.03, "end": grid.when(v) + 0.03, "pitch": p, "kana": kana}  # noqa: E731
+        lead = [[grid.when(u) + 0.03, grid.when(v) + 0.03, p] for u, v, p in ((0, 8, 72), (8, 16, 74), (16, 24, 76))]
+        parts = [("A", 0.0, [note(0, 7, 60), note(7, 8, 60, "っ"), note(8, 16, 62)]), ("B", 2.04, [note(16, 20, 64), note(20, 24, 65), note(24, 32, 64)])]
+        self.assertEqual(matched(parts, lead, grid, 0.03), {"all": round(19 / 31, 3), "parts": [["A", 0.0, 1.0], ["B", 2.0, 0.25]]})
+
+    def test_a_chorus_sung_twice_in_a_row_is_counted_twice(self):
+        """続けて 2 回歌うサビは、1 つの区間に入っている。どちらの回の話かが分かるように、時刻つきで分ける。"""
+        p = plan([(0, 4, 0, [line("あかい", "あかい|")] * 2), (4, 2, 0, [line("さかな", "さかな|")])])
+        p["sections"][0]["groups"] = [{"line": i, "bar": 2 * i} for i in range(2)]
+        got, bar = rounds(p), 16 * Grid(p).unit
+        self.assertEqual([round((start - p["sections"][0]["times"][0]) / bar, 2) for _, start, _ in got], [0, 2, 4])
+        self.assertEqual([round((end - start) / bar, 2) for _, start, end in got], [2, 2, 2])
+        self.assertEqual((clock(0.4), clock(69.98), clock(600)), ("0:00", "1:09", "10:00"))
+
+    def test_a_long_rest_is_sung_through_only_to_avoid_a_rush(self):
+        """主旋律が 1 小節鳴って 1 小節休む所に、文字の多い行を置く。16 分に詰め込まずに、休みの中でも歌う。文字の少ない行は、休みに入らない。"""
+        one = {u: 72 + u // 4 for u in range(16)} | {u: 72 for u in range(32, 48)}
+        strike = {0, 4, 8, 12, 32, 36, 40, 44}
+        for words, ends, through in (("さかなをやいたあさにみた", "さかなを|やいた|あさに|みた|", True), ("さかなをやいた", "さかなを|やいた|", False)):
+            _, got, rest = settle(syllables([line(words, ends)]), one, strike, [0], 0, 30, 32, False, False, RULES["words"])
+            self.assertEqual((rest > 4, any(u >= 18 for u, _ in got)), (through, through), words)
+            self.assertGreaterEqual(min(v - u for u, v in got), 2, words)
+
+    @staticmethod
+    def quick_theme(times: int) -> tuple:
+        """曲 4 のサビの形。2 小節に 11 音で、頭と、フレーズのあいだは 8 分休符だけ。返すのは (11 文字の行の並び, 16 分ごとの高さ, 音の頭)"""
+        one, starts = {}, []
+        for at in range(2, 32 * times, 32):
+            for n, q in ((2, 77), (4, 80), (2, 79), (4, 82), (2, 80), (4, 84), (2, 82), (4, 85), (2, 84), (2, 80), (2, 77)):
+                starts.append(at)
+                one.update({u: q for u in range(at, at + n)})
+                at += n
+        return syllables([line("さかなをあしたのあさに", "さかなを|あしたの|あさに|")] * times), one, starts
+
+    def test_a_section_does_not_cut_into_the_phrase_before(self):
+        """曲 4 の終わり。休みなく駆け上がる前奏のあと、2 小節ずつ上る旋律が続く。息継ぎの休みを足すと、1 行目を 14 個 (1 小節近く) 前の、前奏の途中へ押し出していた。"""
+        one, starts = {}, []
+        run, climb = ((2, 72), (4, 75), (4, 75), (4, 78)), ((6, 53), (6, 55), (6, 56), (6, 58), (4, 60), (4, 63))
+        at = -14
+        for n, q in (*run, *climb, *((n, q + 12) for n, q in climb), *((n, q + 24) for n, q in climb[:4]), (8, 84)):
+            starts.append(at)
+            one.update({u: q for u in range(at, at + n)})
+            at += n
+        rows = [line("さかなをやくあさのうみ", "さかなをやく|あさのうみ|")] * 2 + [line("さかなやくあさのみ", "さかなやく|あさのみ|")]
+        first = lambda busy: settle(syllables(rows), one, set(starts), [0, 32, 64], -16, 96, 96, False, True, RULES["words"], (3, {2}), busy)[1][0][0]  # noqa: E731
+        self.assertEqual(first(set()), -14)                                               # 前が休みなら、長い弱起から入ってよい
+        self.assertGreaterEqual(first(set(range(-17, 0))), -4)                            # 前のフレーズが鳴っているなら、割り込まない
+
+    def test_a_phrase_begins_after_a_rest_on_the_downbeat(self):
+        """頭を 8 分休む 2 小節のフレーズを、くり返す旋律。休みをつないで数えると、前のフレーズの終わりの音から歌い始め、終わりの 3 音を歌わなくなる (曲 4 のサビ)。"""
+        units, one, starts = self.quick_theme(3)
+        _, got, _ = settle(units, one, set(starts), [0, 32, 64], 0, 96, 96, False, False, RULES["words"])
+        self.assertEqual([u for u, _ in got], starts)
+
+    def test_a_fast_song_breathes_every_other_line(self):
+        """8 分休符が 0.17 秒しかない速い曲 (曲 4 のサビは、21 秒のあいだ息を継げなかった)。1 行ごとに長く休むと旋律が崩れるので、6 秒までに 1 度だけ、しっかり休む。"""
+        self.assertEqual(breaths([0, 32, 64, 96], 128, 0.084), (3, {2}))
+        self.assertEqual(breaths([0, 64, 128], 192, 0.084), (3, {1, 2}))                  # 1 行が 5.4 秒なら、毎行
+        self.assertEqual(breaths([0, 32, 64, 96], 128, 0.117), (2, set()))                # 128 BPM までの曲は、8 分休符で足りる
+        units, one, starts = self.quick_theme(4)
+        for breath, long in (((2, set()), []), ((3, {2}), [2])):
+            _, got, _ = settle(units, one, set(starts), [0, 32, 64, 96], 0, 128, 128, False, False, RULES["words"], breath)
+            rests = {s["line"]: b[0] - a[1] for s, a, b in zip(units[1:], got, got[1:]) if s["first"]}
+            self.assertEqual([k for k, n in rests.items() if n > 2], long)
+            self.assertEqual([u for s, (u, _) in zip(units, got) if s["line"] == 0], starts[:11])        # 休みを延ばさない行は、1 音に 1 文字のまま
 
     def test_what_is_played_this_time_wins(self):
         lines = [line("さかなをやいた", "さかなを|やいた|")]
@@ -203,6 +299,76 @@ class FollowLead(unittest.TestCase):
         block["strike"] = {0, 6, 8, 12, 16}
         got = [(round(a / UNIT), round(b / UNIT), q) for a, b, q in corrected(raw, [block], grid, 0.0)]
         self.assertEqual(got, [(0, 6, 79), (6, 7, 81), (7, 8, 79), (8, 12, 78), (12, 16, 83), (16, 32, 81)])
+
+
+    def test_a_repeat_played_an_octave_higher_is_sung_like_the_others(self):
+        """最後のサビだけ 1 オクターブ上で弾く曲で、音ごとにオクターブが入れ替わらない。"""
+        lines = [line("さかなをやいた", "さかなを|やいた|")]
+        p = plan([(0, 2, 0, lines), (2, 2, 0, lines), (4, 2, 0, lines)])
+        lead = melody(TUNE) + melody(TUNE, 2) + melody([q + 12 for q in TUNE], 4)
+        grid = Grid(p)
+        notes, members, sound = spread(lead, grid), blocks_of(p, grid), Played(lead, grid)
+        level_out(members, notes)
+        self.assertEqual([m["lift"] for m in members], [0, 0, 12])
+        one, strike = agree(members, notes, sound)
+        self.assertEqual([one[u] for u in range(0, 32, 4)], TUNE)
+        for m in members:
+            self.assertEqual([as_played(m, one, strike, notes, sound)[u] for u in range(0, 32, 4)], TUNE)
+
+    @staticmethod
+    def note(length: float, line: int, pitch: int, inside: Optional[int] = None) -> tuple:
+        """registers に渡す 1 音。inside = 文字の途中の音なら、跳躍をならした高さ。"""
+        return length, line, [pitch], inside is None, [pitch if inside is None else inside]
+
+    def test_one_octave_for_the_whole_song_when_it_fits(self):
+        low, high = EASY
+        rows = [[self.note(0.5, 0, low + 12), self.note(0.5, 0, high + 12)], [self.note(0.5, 1, low + 14)]]
+        self.assertEqual(registers(rows), [[-12, -12], [-12]])
+
+    def test_the_octave_never_changes_inside_a_line(self):
+        """広い音域の旋律でも、移し方を替えるのは行の変わり目だけ。1 音だけ低くはみ出したくらいでは、替えない。"""
+        calm, deep = [64, 66, 67, 64, 66, 67], [45, 47, 48, 45, 47, 48]
+        rows = [[self.note(0.5, 0, q) for q in calm] + [self.note(0.5, 1, q) for q in deep]]
+        way = registers(rows)[0]
+        self.assertEqual((set(way[:6]), set(way[6:])), ({0}, {12}))
+        self.assertTrue(all(SAFE[0] <= q + s <= SAFE[1] for q, s in zip(calm + deep, way)))
+        one_low = [[self.note(0.2, 0, q) for q in calm[:3] + [54] + calm[3:]]]
+        self.assertEqual(set(registers(one_low)[0]), {0})
+
+    def test_fast_notes_do_not_flip_between_octaves(self):
+        """速い連打を、採譜が 1 オクターブ行き来して読んでも、歌は同じ高さで続ける (曲 4)。遅い曲の跳躍、速い 6 度の跳躍、1 文字の中の跳躍 (gentle が直す) では、移し方を替えない。"""
+        def sung(length: float, pitches: list, inside={}) -> list:  # noqa: B006
+            return [q + s for q, s in zip(pitches, registers([[self.note(length, 0, q, inside.get(k)) for k, q in enumerate(pitches)]])[0])]
+        self.assertEqual(sung(0.17, [65, 77, 77, 65, 77, 77, 65, 77, 65, 67, 68, 70, 68, 67]), [65] * 9 + [67, 68, 70, 68, 67])
+        for length, tune in ((0.33, [65, 77, 65, 67, 68]), (0.17, [60, 68, 60, 64, 65])):
+            self.assertEqual(sung(length, tune), tune)
+        self.assertEqual(sung(0.16, [64, 64, 76, 64, 66], {2: 64}), [64, 64, 76, 64, 66])
+        mixed = [65, 65, 67, 65, 70, 72, 61, 75, 61, 63, 63, 65, 67]                          # くり返しの 2 回を 1 オクターブちがえて読み、混ざった行
+        self.assertEqual(sung(0.17, mixed), [65, 65, 67, 65, 70, 72, 73, 75, 73, 75, 75, 77, 79])
+
+    def test_two_octaves_at_once_are_worse_than_one(self):
+        """3 オクターブを駆け上がる旋律。低い所から順に歌い、いちばん上だけを下げる。高い行のすぐあとに、2 オクターブ下から始めない (曲 4)。"""
+        rise = [7, 8, 10, 12, 15, 17]
+        rows = [[self.note(0.5, line, 48 + 12 * line + q) for line in range(3) for q in rise[:6 - 2 * (line == 2)]]]
+        self.assertEqual(registers(rows)[0], [0] * 12 + [-12] * 4)
+
+    def test_the_voice_does_not_leap_inside_a_syllable(self):
+        """1 文字を歌うあいだにインストが 1 オクターブ跳んでも、歌は跳ばない。"""
+        self.assertEqual(gentle([[0, 1, 64], [1, 2, 76]]), [[0, 2, 64]])                         # ミ4 → ミ5。同じ高さでのばす
+        self.assertEqual(gentle([[0, 1, 57], [1, 3, 69]]), [[0, 3, 69]])                         # 長いほうの高さにそろえる
+        self.assertEqual(gentle([[0, 1, 69], [1, 2, 59]]), [[0, 1, 69], [1, 2, 71]])             # ラ4 → シ3 は、隣のシ4 へ
+        for easy in ([[0, 1, 64], [1, 2, 59], [2, 3, 62]], [[0, 4, 67]], [[0, 2, 60], [2, 4, 67]]):
+            self.assertEqual(gentle(easy), easy)                                                 # 5 度までの動きは、そのまま
+        self.assertEqual(gentle([[0, 2, 77], [2, 3, 68]]), [[0, 2, 77], [2, 3, 68]])             # 出せない高さ (ラ♭5) へは移さない
+
+    def test_short_rests_do_not_break_the_words(self):
+        self.assertEqual(bridged({0: 79, 1: 79, 4: 81, 16: 83}, 4), {0: 79, 1: 79, 2: 79, 3: 79, 4: 81, 16: 83})
+
+    def test_the_loose_rule_ignores_where_words_begin(self):
+        """3・4 番の置き方。言葉の頭を特別に扱わず、拍のとおりに置く。"""
+        row = [line("あさがきた", "あさが|きた|")]
+        self.assertTrue(any(u["word"] for u in syllables(row)))
+        self.assertFalse(any(u["word"] or u["pause"] or u["same"] for u in syllables(row, RULES["loose"].words)))
 
 
 class Silence(unittest.TestCase):

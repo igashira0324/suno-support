@@ -1,7 +1,8 @@
 """主旋律をなぞる楽譜 (follow_lead.py の score.json) を、ACE Music v1 Flash に歌わせる。
 
     acemusic/.venv flash_lead.py sing ov_xxxxxxxx --score lead7 --name fl7 --styles piano --seeds 1 2 3 [--dry]     GPU
-    server/venv    flash_lead.py fit  ov_xxxxxxxx fl7_piano_1 [fl7_piano_2 …]                                      分離だけ GPU
+    server/venv    flash_lead.py split ov_xxxxxxxx fl7_piano_1 [fl7_piano_2 …]                                     歌だけを取り出す (GPU)
+    server/venv    flash_lead.py fit   ov_xxxxxxxx fl7_piano_1 [fl7_piano_2 …]                                     元の伴奏の拍へ合わせる (split がまだなら、分離もする)
 
 歌声合成 (DiffSinger) は音程と言葉が確かだが、歌い回しが平ら。Flash は人の歌に近い揺れ・しゃくり・強弱を自分で付けるので、
 同じ楽譜を ABC で渡して歌わせ、歌だけを分離して、行ごとに元の伴奏の拍へ合わせる。
@@ -157,12 +158,12 @@ def fit(task: str, name: str, level: float) -> dict:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("what", choices=["sing", "fit"])
+    ap.add_argument("what", choices=["sing", "split", "fit"])
     ap.add_argument("task")
     ap.add_argument("names", nargs="*")
     ap.add_argument("--score", nargs="+", help="楽譜の名前。いくつか並べると、モデルを読み込んだまま続けて歌わせる (--name と --styles も同じ数だけ並べる)")
     ap.add_argument("--name", nargs="+", default=["fl"])
-    ap.add_argument("--late", type=float, default=-0.034)
+    ap.add_argument("--late", type=float, help="follow_lead.py に渡したのと同じ値。省くと song.json の値")
     ap.add_argument("--styles", nargs="+", default=["piano"])
     ap.add_argument("--seeds", nargs="+", type=int, default=[1])
     ap.add_argument("--gap", type=int, default=2)
@@ -177,12 +178,17 @@ def main() -> None:
         if many and not len(a.score) == len(a.name) == len(a.styles):
             ap.error("--score・--name・--styles は同じ数だけ並べてください")
         flash_song.STYLES.update(STYLES)
+        a.late = read(HERE / "work" / a.task / "_lead" / "song.json")["late"] if a.late is None else a.late
         plans = [(n + "_", write_score(a.task, s, a.late, a.gap, a.lead, a.tags)) for s, n in zip(a.score, a.name)]
         flash_song.layout = lambda *_: plans[0][1]
         jobs = list(zip(plans, a.styles)) if many else [(plans[0], s) for s in a.styles]
         flash_song.generate(argparse.Namespace(task=a.task, styles=a.styles, seeds=a.seeds, sections=[], each=False, gap=a.gap, lead=a.lead, name=plans[0][0], dry=a.dry, jobs=jobs))
-    for name in a.names if a.what == "fit" else []:
-        fit(a.task, name, a.level)
+    for name in a.names:
+        if a.what == "split":
+            from flash_fit import take_voice
+            take_voice(V3 / f"fs_{a.task}" / name)
+        elif a.what == "fit":
+            fit(a.task, name, a.level)
 
 
 if __name__ == "__main__":

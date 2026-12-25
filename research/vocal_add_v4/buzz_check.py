@@ -43,13 +43,14 @@ def study(path: Path, limit: float = 90.0) -> dict:
         db, step, f = 20 * np.log10(S), sr / (SIZE * 2), hz[k]
         # RMVPE の高さの細かいずれを、低い倍音で合わせ直す
         near = np.linspace(f * 0.985, f * 1.015, 31)
-        f = near[int(np.argmax([sum(db[int(round(m * g / step))] for m in range(1, 16) if m * g < 6000) for g in near]))]
+        high = near[:, None] * np.arange(1, 16)                               # 高さの候補 × 倍音
+        f = near[np.argmax(np.where(high < 6000, db[np.minimum(np.rint(high / step).astype(int), SIZE)], 0).sum(1))]
         level.append(20 * np.log10(np.sqrt(np.mean(y[c - 512:c + 512] ** 2)) + 1e-9))
         for lo, hi in BANDS:
             ks = np.arange(int(np.ceil(lo / f)), int(hi / f) + 1)
-            on = [db[int(round(m * f / step)) - 2:int(round(m * f / step)) + 3].max() for m in ks]
-            off = [np.median(db[int(round((m + 0.5) * f / step)) - 3:int(round((m + 0.5) * f / step)) + 4]) for m in ks]
-            out[(lo, hi)].append(np.median(np.array(on) - np.array(off)))
+            on = db[np.rint(ks * f / step).astype(int)[:, None] + np.arange(-2, 3)].max(1)
+            off = np.sort(db[np.rint((ks + 0.5) * f / step).astype(int)[:, None] + np.arange(-3, 4)], axis=1)[:, 3]      # 7 つのまん中
+            out[(lo, hi)].append(np.median(on - off))
     keep = np.array(level) > np.percentile(level, 95) - 20
     return {b: float(np.median(np.array(v)[keep])) for b, v in out.items()} | {"frames": int(keep.sum())}
 

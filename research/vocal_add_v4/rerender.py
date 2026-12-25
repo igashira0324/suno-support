@@ -17,14 +17,15 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-import threading
 import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 V3 = ROOT / "research" / "vocal_add_v3" / "work"
-sys.path[:0] = [str(ROOT / "ace-step"), str(ROOT / "server")]
+sys.path[:0] = [str(ROOT / "ace-step"), str(ROOT / "server"), str(V3.parent)]
+from gpu_turn import Lease  # noqa: E402
+
 SR = 48000
 FRAME = 1920                                     # 潜在 1 フレーム = 48 kHz の 1920 サンプル (25 Hz)
 # turbo が覚えている時刻だけを使う (8 段の蒸留。shift 3)
@@ -33,30 +34,6 @@ BAND_CAPTION = ("The accompaniment of an emotional J-pop song: expressive piano,
                 "wide and uplifting in the chorus, leaving room for the lead vocal. Instrumental backing track, no vocals, clean studio mix.")
 CAPTION = ("An emotional J-pop song with a clear, expressive female lead vocal singing in Japanese, natural breathing and vibrato, "
            "polished studio production, warm vocal reverb, piano, guitars, strings, bass and drums.")
-
-
-class Lease:
-    """このワークスペース共通の GPU の利用予約。"""
-
-    def __enter__(self):
-        from gpu_lease_holder import BackendGpuLease, lease_paths
-        self.lease = BackendGpuLease(*lease_paths())
-        until = time.time() + 300
-        while not self.lease.acquire("歌付与の試作 (research/vocal_add_v4)"):
-            if time.time() > until:
-                raise SystemExit(f"GPU はほかの作業が使用中です: {self.lease.other_holder()}")
-            time.sleep(5)
-        self.stop = threading.Event()
-        threading.Thread(target=self._beat, daemon=True).start()
-        return self
-
-    def _beat(self):
-        while not self.stop.wait(20):
-            self.lease.refresh()
-
-    def __exit__(self, *_):
-        self.stop.set()
-        self.lease.release()
 
 
 def load_audio(path):

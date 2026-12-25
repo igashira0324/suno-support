@@ -20,6 +20,8 @@ import warnings
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
+import numpy as np
+
 warnings.filterwarnings("ignore")
 if os.name == "nt":
     ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x4000)
@@ -67,39 +69,38 @@ def tones_of(chord: str) -> Tuple[int, set]:
     return root, {root, (root + (3 if minor else 4)) % 12, (root + 7) % 12}
 
 
+def finer(p: dict) -> dict:
+    """倍の速さの曲として書き直した plan。1 小節を 2 小節に分けるだけで、歌う時刻は変わらない (song_map.finely)。"""
+    sections = []
+    for s in p["sections"]:
+        at = np.arange(2 * len(s["times"]) - 1) / 2
+        sections.append({**s, "bar": 2 * s["bar"], "bars": 2 * s["bars"], "per": 2 * s["per"], "chords": [[name, name] for pair in s["chords"] for name in pair],
+                         "groups": [{**g, "bar": 2 * g["bar"], "bars": 2 * g["bars"]} for g in s["groups"]],
+                         "times": [round(float(t), 4) for t in np.interp(at, np.arange(len(s["times"])), s["times"])]})
+    return {**p, "tempo": 2 * p["tempo"], "sections": sections}
+
+
 # ── 1. 伴奏の地図と歌詞から骨組みを作る ─────────────────────────────────────
 def plan(task: str) -> None:
     import song_map as sm
+    from lead_melody import LAB
+    from lead_placement import CannotPlace, lead_in, place_lyrics
     from map_check import cached_map
     from music_key import region_between, steps_between
-    from overlay_sections import MIN_CONFIDENCE, _blocks, set_times
     from resing import word_ends
     from routers.svs import svs_service
-    from svs_lyrics import LyricsError, parse_lyrics, split_lines
+    from svs_lyrics import LyricsError, parse_lyrics
 
     voice = svs_service.voice
     voice._load_dictionary()
     given = source(task)
-    song = cached_map(given["instrumental"], HERE / "work" / f"map_{task}.pkl")
-    if song.confidence < MIN_CONFIDENCE:
-        raise SystemExit("小節の頭が決まりません (3 拍子の曲など)。このやり方では 4 拍子の曲しか歌えません")
-    blocks, parsed, rest = [], [], False
-    written = _blocks(given["lyrics"])
-    for b in written:
-        if not b["lines"]:
-            rest = True
-            continue
-        text = "\n".join(b["lines"])
-        lines, texts = parse_lyrics(text, voice.phonemes_for), split_lines(text)
-        assert len(lines) == len(texts), "歌えない行があります"
-        blocks.append(sm.LyricBlock(b["label"], texts, [len(ln) for ln in lines], after_rest=rest))
-        rest = False
-        parsed.append([{"text": t, "morae": [{"kana": m.kana, "phonemes": list(m.phonemes)} for m in ln],
-                        "ends": word_ends(t, len(ln), voice.phonemes_for)} for t, ln in zip(texts, lines)])
-    set_times(blocks, written, song)
-    found = sm.place(song, blocks)
-    if found is None:
-        raise SystemExit("歌詞を置けませんでした")
+    heard = HERE.parent / "vocal_add_v4" / "work" / task / "_lead" / "sheetsage" / LAB          # 主旋律 (hear.py read)。あれば、それに合う所へ置く
+    lead = lead_in(heard) if heard.exists() else None
+    song = cached_map(given["instrumental"], HERE / "work" / f"map_{task}.pkl", lead=lead)
+    try:
+        sung = place_lyrics(given["lyrics"], song, voice.phonemes_for, lead)
+    except CannotPlace as problem:
+        raise SystemExit(str(problem)) from None
     def halves(line: dict, cut: int) -> List[str]:
         """行の文字を、cut モーラ目で 2 つに分ける (Flash には 1 フレーズを 1 行として見せる)。
         熟語の途中などで切れて読めないときは、かなで返す。"""
@@ -115,8 +116,9 @@ def plan(task: str) -> None:
 
     main_key = region_between(song.keys, 0.0, song.duration)
     sections = []
-    for p in found[0]:
-        block, lines = blocks[p.block], parsed[p.block]
+    for _, block, readings, p in sung:
+        lines = [{"text": t, "morae": [{"kana": m.kana, "phonemes": list(m.phonemes)} for m in ln], "ends": word_ends(t, len(ln), voice.phonemes_for)}
+                 for t, ln in zip(block.lines, readings)]
         first = song.bars[p.bar]
         steps = steps_between(main_key, first.key)
         chords = []
@@ -148,11 +150,15 @@ def plan(task: str) -> None:
               f"  +{steps}  " + " | ".join(" ".join(dict.fromkeys(c)) for c in chords))
         print("            " + " / ".join(str(g["to"] - g["from"]) for g in groups))
     key = sm.chord_name(main_key.tonic, main_key.mode == "minor", main_key)          # 楽譜の K: に書く形 (Ab、Fm)
-    write_json(folder(task) / "plan.json", {
+    made = {
         "task": task, "instrumental": given["instrumental"], "duration": song.duration, "tempo": song.tempo,
         # key_name は、モデルが自分の計画に書くときの綴り (A♭ major、F minor。acemusic/options.py の score_metas と同じ)
         "key": key, "key_name": f"{key.rstrip('m').replace('b', '♭')} {main_key.mode}", "family": main_key.family,
-        "lyrics": "\n\n".join(f"[{s['label']}]\n" + "\n".join(g["text"] for g in s["groups"]) for s in sections), "sections": sections})
+        "lyrics": "\n\n".join(f"[{s['label']}]\n" + "\n".join(g["text"] for g in s["groups"]) for s in sections), "sections": sections}
+    if sm.finely(song, lead) == 2:
+        made = finer(made)
+        print(f"主旋律がほとんど 16 分なので、倍の速さ ({made['tempo']:.0f} BPM) の曲として歌います")
+    write_json(folder(task) / "plan.json", made)
 
 
 # ── 2. 書かせて選ぶ ───────────────────────────────────────────────────────
