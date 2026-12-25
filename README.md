@@ -134,4 +134,4 @@ Get-ChildItem server\test_*.py | ForEach-Object { server\venv\Scripts\python.exe
 | DiffSinger 音源「コシラズ」 | 商用に使える。クレジットの表記が必要（歌い直しの結果に、表記する文を出している） |
 | SheetSage2（採譜） | CC BY-NC 4.0（非商用） |
 
-コードは MIT License です。ただし、ほかの人のソフトの計算を書き直した 4 つのプログラムと、1 つの差分は、もとのソフトのライセンスに従います（[THIRD_PARTY.md](THIRD_PARTY.md)）。
+コードは [MIT License](LICENSE) です。ただし、ほかの人のソフトの計算を書き直した 4 つのプログラムと、1 つの差分は、もとのソフトのライセンスに従います（[THIRD_PARTY.md](THIRD_PARTY.md)）。
