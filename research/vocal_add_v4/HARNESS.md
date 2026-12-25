@@ -245,7 +245,7 @@ $P/melody_chart.py <曲> best_words_e=5番 --at 1:09 --out outputs/melody.png   
 2. 「曲名」「歌詞の 1 行まるごと」と出たら、別の言葉に替える（読みのテストの例文に、歌詞の 1 行がそのまま入っていたことがある）。「歌詞と同じ言葉」は、目で見て、よくある言い回しなら `--accept` で覚えさせる
 3. ほかの人のソフトをもとにしたファイルには、先頭に SPDX の行、`THIRD_PARTY.md` の表に 1 行、`LICENSES/` に全文の 3 つを付ける。**Seed-VC（GPL-3.0）をもとにしたファイルは、GPL-3.0 で公開することになる**ので、ほかのファイルに写さず、別のプロセスとして呼び出す
 4. `acemusic/` のように git に入れていない所を直したら、差分を `.patch` で残す（`../acemusic_speed/`）。改行が CRLF に変わると当たらないので、`.gitattributes` で止めてある
-5. 取り消すかもしれない変更は、別のコミットにする。速くしたしくみだけを戻すなら、`perf: run the vocal chain faster …` のコミットを `git revert` し、`acemusic` に当てた差分も外す（`../acemusic_speed/README.md`）
+5. 取り消すかもしれない変更は、別のコミットにする。速くしたしくみだけを戻すなら、先に `acemusic` に当てた差分を外し（`../acemusic_speed/README.md`。差分のファイルは、次の手順で消える）、それから `perf: run the vocal chain faster …` のコミットを `git revert` する。プログラムはそのまま戻る（2026-12-25 に試した）。あとから書き足した `HARNESS.md` と `THIRD_PARTY.md` だけは、手で合わせる
 6. 手元に、コミットしていない変更が残っているときは、コミットだけを取り出して単体テストを回す（`git worktree add --detach <場所> HEAD`、済んだら `git worktree remove <場所>`）。入れ忘れたファイルは、手元で回すテストでは見つからない
 
 ## 7. 評価の記録
