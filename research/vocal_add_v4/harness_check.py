@@ -2,7 +2,7 @@
 
     server/venv harness_check.py [--quick]
 
-  1. 単体テスト (歌詞の置き場所・楽譜・工程・検査の道具・アプリの受け口)
+  1. 単体テスト (歌詞の置き場所・楽譜・工程・検査の道具・公開前の検査・アプリの受け口)
   2. 歌詞の割り付けと楽譜の再現: 認められた版のものが、今のプログラムでも 1 音も違わずに出るか
   3. 合格線の確かめ: 認められた版が全部通り、断られた版が、断られた理由の項目で落ちるか
 2 と 3 は、手元の曲の作業データを使う (公開しない)。どの版が認められたかは work/_references.json に書いておく。無ければ 1 だけを行う。
@@ -95,7 +95,7 @@ def main() -> None:
     ap.add_argument("--quick", action="store_true", help="単体テストだけ")
     a = ap.parse_args()
     began = time.time()
-    jobs = [(tests, (name,)) for name in ("test_follow_lead", "test_make_song", "test_checks", "test_hear", "server/test_lyrics_ja", "server/test_song_map", "server/test_lead_placement", "server/test_song_vocal")]
+    jobs = [(tests, (name,)) for name in ("test_follow_lead", "test_make_song", "test_checks", "test_hear", "test_publish_check", "server/test_lyrics_ja", "server/test_song_map", "server/test_lead_placement", "server/test_song_vocal")]
     if not a.quick and KNOWN.exists():
         known = json.loads(KNOWN.read_text(encoding="utf-8"))
         rows = [[*x[:3], []] for x in known.get("approved", [])] + known.get("rejected", [])

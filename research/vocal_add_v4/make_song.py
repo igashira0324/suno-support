@@ -3,7 +3,7 @@
     server/venv make_song.py <曲> --instrumental 伴奏.mp3 --lyrics 歌詞.txt [--version 5] [--no-chorus] [--caption "…"] [--until score]
     server/venv make_song.py <曲>                         作りかけの続き (番号を書かなければ、前に頼んだ番号)
     server/venv make_song.py <曲> --version 3             同じ曲の別の版 (済んだ工程はやり直さない)
-    server/venv make_song.py <曲> --list                  工程の一覧と、済んだかどうか
+    server/venv make_song.py <曲> --list                  工程の一覧と、済んだかどうか、かかった時間 (めやすよりずっと長ければ「遅い」と出る)
     server/venv make_song.py <曲> --again takes_words_e   その工程と、それを使う後の工程をやり直す
     server/venv make_song.py <曲> --stop                  別の窓や裏で動いているものを止める (続きから始められる)
 
@@ -65,6 +65,7 @@ DEFAULT_VERSION = 5                               # 好みの番号が決まっ�
 PATIENCE = 3 * 3600.0                             # ほかの作業が GPU を使い終わるのを待つ上限 (秒)
 GLIDE = 0.040                                     # 声の高さが、音から音へ移るのにかかる時間 (秒)。楽譜では主旋律と同じでも、1 音ごとにこのぶんは外れる (これまでの 9 つの歌で 0.029〜0.044)
 USUAL_NOTE = 0.30                                 # 1 音の長さが分からないときに使う、ふつうの長さ (秒)
+SLOW = 1.5                                        # めやすのこの倍より長くかかった工程を、--list が「遅い」と知らせる (ふだんは 1.1 倍まで)
 
 
 class Step(NamedTuple):
@@ -361,6 +362,21 @@ def outlook(task: str, version: int) -> str:
             "止めて歌詞を直すか、このまま作って、聴いて決めてください。")
 
 
+def scale_of(task: str) -> float:
+    """めやすの時間は 4 分の曲のもの。曲の長さが分かったら合わせる (準備の時間もあるので、短い曲でも半分までしか縮めない)。"""
+    plan = OLD / "work" / f"cs_{task}" / "plan.json"
+    return max(0.5, read(plan)["duration"] / 240) if plan.exists() else 1.0
+
+
+def pace(step: Step, seconds: float, scale: float) -> Tuple[str, bool]:
+    """(かかった時間の書き方, 遅いか)。めやすが 30 秒に満たない工程は、ばらつきのほうが大きいので比べない。"""
+    took, usual = seconds / 60, step.minutes * scale
+    if usual < 0.5:
+        return f"{took:.1f} 分", False
+    slow = took >= SLOW * usual
+    return f"{took:.1f} 分 (めやす {usual:.1f} 分" + (f"の {took / usual:.1f} 倍。遅い)" if slow else ")"), slow
+
+
 def minutes_left(steps: Sequence[Step], ok: Set[str], running: Dict[str, float], scale: float = 1.0) -> float:
     """あと何分か。running = {動いている工程: 経った分}。GPU と CPU を 1 つずつ同時に進めたときの見積もり。"""
     ends = {k: 0.0 for k in ok}
@@ -430,7 +446,7 @@ class Runner:
             del busy[step.lane]
             if error is None:
                 ok.add(step.key)
-                self._set_scale()
+                self.scale = scale_of(self.task)
                 self._tell("done", step, ok, busy, seconds=seconds)
             elif not self.stopped.is_set():
                 failure = failure or (step, error)              # 動いているもう片方は終わらせておく。続きから始めるときの待ち時間が減る
@@ -440,12 +456,6 @@ class Runner:
         if failure:
             raise Failed(f"「{failure[0].title}」で止まりました。{failure[1]}")
         return HERE / "work" / self.task / out_name(self.version, self.chorus)
-
-    def _set_scale(self) -> None:
-        """めやすの時間は 4 分の曲のもの。曲の長さが分かったら合わせる (準備の時間もあるので、短い曲でも半分までしか縮めない)。"""
-        plan = OLD / "work" / f"cs_{self.task}" / "plan.json"
-        if plan.exists():
-            self.scale = max(0.5, read(plan)["duration"] / 240)
 
     def _tell(self, what: str, step: Optional[Step], ok: Set[str], busy: Dict[str, Tuple[Step, float]], **more) -> None:
         now = time.time()
@@ -605,11 +615,14 @@ def main() -> None:
         if a.adopt:
             print("済んだことにした工程:", " ".join(adopt(a.task, steps)) or "なし")
         if a.list:
-            ok = finished(a.task, steps)
+            ok, scale, late = finished(a.task, steps), scale_of(a.task), []
             for s in steps:
-                m = mark_of(a.task, s.key)
-                print(f"{'済' if s.key in ok else '－'} {s.lane} {s.key:22s} {s.title}  " + (f"{m['seconds'] / 60:.1f} 分" if s.key in ok else f"めやす {s.minutes:g} 分"))
-            print(f"残り 約 {minutes_left(steps, ok, {}):.0f} 分 (4 分の曲で)")
+                said, slow = pace(s, mark_of(a.task, s.key)["seconds"], scale) if s.key in ok else (f"めやす {s.minutes * scale:.1f} 分", False)
+                late += [s.title] if slow else []
+                print(f"{'済' if s.key in ok else '－'} {s.lane} {s.key:22s} {s.title}  {said}")
+            print(f"残り 約 {minutes_left(steps, ok, {}, scale):.0f} 分" + (" (4 分の曲として)" if scale == 1 else ""))
+            if late:
+                print(f"★ めやすよりずっと長くかかった工程: {'、'.join(late)}。GPU のメモリーがあふれていないか、ほかの作業と重なっていないかを見てください (HARNESS.md の 6「遅いと思ったとき」)")
             return
 
         sys.path += [str(OLD), str(ROOT / "server")]

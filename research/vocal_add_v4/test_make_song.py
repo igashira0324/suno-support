@@ -182,6 +182,14 @@ class Steps(Folder):
         self.assertEqual(len(old), 3)
         self.assertTrue(all(ms.re.search(r"_v5(_vocals)?_\d{4}-\d{4}\.(mp3|wav)$", p.name) for p in old), old)
 
+    def test_slow_steps_are_named(self):
+        step = ms.Step("a", "歌う", "gpu", 6.0, ())
+        self.assertEqual(ms.pace(step, 200, 0.5), ("3.3 分 (めやす 3.0 分)", False))
+        said, slow = ms.pace(step, 490, 0.5)
+        self.assertTrue(slow)
+        self.assertIn("めやす 3.0 分の 2.7 倍。遅い", said)
+        self.assertEqual(ms.pace(step._replace(minutes=0.3), 60, 1.0), ("1.0 分", False))         # 短い工程は比べない
+
     def test_time_left(self):
         make = lambda key, lane, minutes, *needs: ms.Step(key, key, lane, minutes, (), needs)  # noqa: E731
         steps = [make("a", "gpu", 2), make("b", "cpu", 5, "a"), make("c", "gpu", 4, "a"), make("d", "cpu", 1, "b", "c")]
