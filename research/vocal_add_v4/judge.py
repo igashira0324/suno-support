@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 import warnings
@@ -142,14 +143,36 @@ def windows(lines: dict, room: float = 0.3) -> dict:
     return out
 
 
+_listeners: dict = {}                    # 読み込んである聴き取りモデル {名前: モデル}
+
+
+def listener(name: str):
+    """聴き取りモデル。重みはファイルのものですぐ上書きされるので、先に乱数で埋める手間 (読み込みの半分の時間) を省く。"""
+    import torch
+    import whisper
+    from v2lib import WHISPER_DIR
+    if name not in _listeners:
+        kinds = (torch.nn.Linear, torch.nn.Conv1d, torch.nn.Embedding)
+        before = [kind.reset_parameters for kind in kinds]
+        try:
+            for kind in kinds:
+                kind.reset_parameters = lambda self: None
+            _listeners[name] = whisper.load_model(name, device="cuda", download_root=str(WHISPER_DIR))      # 足りない重みがあれば、ここで止まる
+        finally:
+            for kind, was in zip(kinds, before):
+                kind.reset_parameters = was
+    return _listeners[name]
+
+
 def read_words(files: list, score: dict, models: list, say=print, batch: int = 16) -> dict:
     """files = [(名前, WAV)] を 1 行ずつ書き起こす → {名前: {モデル: {cer, lines}}}。行をまとめて GPU に渡すので、1 本 5 秒ほど。"""
     import torch
     import whisper
     from concurrent.futures import ThreadPoolExecutor
-    from v2lib import WHISPER_DIR, kana_of
+    from v2lib import kana_of
     lines, found = lines_of(score), {name: {} for name, _ in files}
-    audio = {name: whisper.load_audio(str(path)) for name, path in files}
+    with ThreadPoolExecutor(4) as pool:                                 # 1 本ずつ読むと、8 本で 4 秒 GPU を待たせる
+        audio = dict(zip((name for name, _ in files), pool.map(lambda f: whisper.load_audio(str(f[1])), files)))
     wants = {lid: kana_of("".join(n["kana"] for n in ns if n["kana"] != "ー")) for lid, ns in lines.items()}
     spans = windows(lines)
     jobs = [(name, lid) for name, _ in files for lid in lines]
@@ -165,11 +188,13 @@ def read_words(files: list, score: dict, models: list, say=print, batch: int = 1
             out += ["" if r.no_speech_prob > 0.6 and r.avg_logprob < -1 else r.text for r in got]      # 歌がない所の思い込みは捨てる
         return out
 
-    loaded = {m: whisper.load_model(m, device="cuda", download_root=str(WHISPER_DIR)) for m in models}
+    loaded = {m: listener(m) for m in models}
     with ThreadPoolExecutor(len(models)) as pool:
         heard_by = dict(zip(models, pool.map(texts, models)))
     loaded.clear()
-    torch.cuda.empty_cache()
+    if os.environ.get("VOCAL_ADD_GPU_HELD") != "1":                     # 親が GPU を持っているあいだは、次の聴き取りのために残しておく
+        _listeners.clear()
+        torch.cuda.empty_cache()
     for model_name, heard_all in heard_by.items():
         rows = {name: [] for name, _ in files}
         for (name, lid), text in zip(jobs, heard_all):

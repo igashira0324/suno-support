@@ -14,11 +14,13 @@ from __future__ import annotations
 import gc
 import logging
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Tuple
 
 from core.config import settings
+from roformer_speed import speed_up
 
 logger = logging.getLogger("SunoArchitect.Separation")
 
@@ -63,6 +65,21 @@ def _release_cuda() -> None:
         logger.warning(f"Could not release CUDA cache after separation: {exc}")
 
 
+_kept: Optional[dict] = None             # keep_loaded() のあいだだけ、読み込んだモデルを入れておく {モデルのファイル: Separator}
+
+
+@contextmanager
+def keep_loaded():
+    """何曲も続けて歌声を取り出すあいだ、読み込んだモデルを使い回す (2 曲目から、読み込みの 3〜5 秒が要らない)。抜けると GPU のメモリーを返す。"""
+    global _kept
+    _kept = {}
+    try:
+        yield
+    finally:
+        _kept = None
+        _release_cuda()
+
+
 def _stem_files(out_dir: Path, names: List[str]) -> Tuple[Optional[Path], List[Path]]:
     """書き出されたファイルを (歌声, それ以外) に分ける。ファイル名は「曲名_(Vocals)_モデル名.wav」の形。"""
     vocal, rest = None, []
@@ -89,14 +106,20 @@ def _run_model(model_file: str, input_path: Path, out_dir: Path, both: bool = Fa
         # batch_size 1 with overlap 8 reproduced the library default bit-exactly (measured 2026-11-15).
         kwargs["mdxc_params"] = {"segment_size": 256, "override_model_segment_size": False,
                                  "batch_size": 1, "overlap": int(settings.separator_overlap), "pitch_shift": 0}
-    separator = None
+    separator = None if both or _kept is None else _kept.pop(model_file, None)
     try:
         # 歌声だけ書き出す (伴奏ステムは使わないので時間とディスクの節約)。
         # モデルによってはステム名を解決できず失敗するので、その場合は全ステム出力で再試行する。
         try:
-            separator = Separator(output_single_stem=None if both else "Vocals", **kwargs)
-            separator.load_model(model_filename=model_file)
+            if separator is None:
+                separator = Separator(output_single_stem=None if both else "Vocals", **kwargs)
+                separator.load_model(model_filename=model_file)
+                speed_up(separator)
+            else:
+                separator.output_dir = separator.model_instance.output_dir = str(out_dir)
             names = separator.separate(str(input_path))
+            if _kept is not None and not both:
+                _kept[model_file] = separator
         except Exception as single_exc:  # noqa: BLE001
             if both:
                 raise

@@ -16,6 +16,7 @@ To install again (acemusic/ is not in git):
     git clone https://github.com/ACE-Music/ACE-Music-V1-Flash.git acemusic
     cd acemusic && uv sync --extra vllm --locked --python 3.13   (set UV_HTTP_TIMEOUT=900 on a slow line)
     hf download ACE-Music/ACE-Music-V1-Flash --local-dir models --include config.json "lm-int8/*" "dit/*" "decoder/*"
+    git apply ../research/acemusic_speed/acemusic_speed.patch     (faster on the RTX 3060, same calculation; see the README there)
 The checked commit is f2a5da7254dd8721c67af88935448150e75cb853.
 """
 

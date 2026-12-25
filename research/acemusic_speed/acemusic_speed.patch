@@ -1,0 +1,856 @@
+SPDX-License-Identifier: Apache-2.0
+Changes to ACE Music V1 Flash (https://github.com/ACE-Music/ACE-Music-V1-Flash, commit f2a5da7), made on 2026-12-25 to run faster on an RTX 3060.
+Files shown as new were added by us; the others are theirs, with our changes. Licence: LICENSES/Apache-2.0.txt, list: THIRD_PARTY.md
+
+diff --git a/acemusic/backend/pytorch/dit_tower.py b/acemusic/backend/pytorch/dit_tower.py
+--- a/acemusic/backend/pytorch/dit_tower.py
++++ b/acemusic/backend/pytorch/dit_tower.py
+@@ -11,6 +11,7 @@
+ 
+ from ...dit_refiner import MISSING_REFINER
+ from ...host.accelerator import is_gpu_type
++from . import gated_delta_rule
+ 
+ 
+ def _implementation(function):
+@@ -47,6 +48,7 @@
+     """
+     if is_gpu_type(device.type):
+         cap_gdn_chunk_size(device)
++        use_sequence_kernel(device)
+         return qwen.causal_conv1d_fn, getattr(qwen, "chunk_gated_delta_rule", None) or qwen.torch_chunk_gated_delta_rule
+     return None, qwen.torch_chunk_gated_delta_rule
+ 
+@@ -66,6 +68,21 @@
+         # Without fla the wrapper's own torch fallback runs; it is exact at every size.
+         return None
+     return chunk_gated_delta_rule
++
++
++def use_sequence_kernel(device):
++    """Without fla, run the towers' delta rule as one Triton launch instead of the PyTorch chunks.
++
++    The layer calls the module-level ``torch_chunk_gated_delta_rule`` of Transformers, so that is
++    what is replaced, once per process; shapes the kernel does not cover still reach the original.
++    """
++    ready = device.type == "cuda" and gated_delta_rule.triton is not None and gated_delta_rule.ENABLED
++    if not ready or _fla_delta_rule() is not None:
++        return False
++    current = qwen.torch_chunk_gated_delta_rule
++    if current.__name__ != "gated_delta_rule_sequence":
++        qwen.torch_chunk_gated_delta_rule = gated_delta_rule.with_fallback(current)
++    return True
+ 
+ 
+ def cap_gdn_chunk_size(device):
+diff --git a/acemusic/backend/pytorch/gated_delta_rule.py b/acemusic/backend/pytorch/gated_delta_rule.py
+new file mode 100644
+--- /dev/null
++++ b/acemusic/backend/pytorch/gated_delta_rule.py
+@@ -0,0 +1,180 @@
++"""The gated delta rule over a whole sequence, as one Triton launch in float32.
++
++Transformers (the audio worker's towers) and ``nanovllm/gdn.py`` (the language model's prefill)
++both look for flash-linear-attention. Without it they fall back to PyTorch: the language model
++launches about ten kernels per token and visit, so reading a 1 600-token score took 13 s on an
++RTX 3060 with an idle GPU, and the towers launch several kernels per 64-token chunk.
++
++This module is the same recurrence, token by token and in float32, written as one kernel:
++
++    S <- S * exp(g_t);  d = (v_t - k_t S) * beta_t;  S <- S + k_t d;  out_t = q_t S
++
++One program owns a few value columns of one head and walks the sequence, so nothing is
++approximated and only the order of the additions differs from the PyTorch loop. The packages
++stay the first choice where they are installed; ``ACEMUSIC_GDN_SEQUENCE=0`` switches this off.
++"""
++
++import os
++
++import torch
++
++try:
++    import triton
++    import triton.language as tl
++except ImportError:  # a build without Triton keeps the PyTorch recurrence
++    triton = None
++
++ENABLED = os.environ.get("ACEMUSIC_GDN_SEQUENCE", "1") not in ("", "0")
++# Value columns per program and warps per program, measured on an RTX 3060 (128 x 128 heads).
++COLUMNS = int(os.environ.get("ACEMUSIC_GDN_SEQUENCE_BV", "8"))
++WARPS = int(os.environ.get("ACEMUSIC_GDN_SEQUENCE_WARPS", "1"))
++
++
++if triton is not None:
++
++    @triton.jit
++    def _sequence_kernel(
++        q_ptr,
++        k_ptr,
++        v_ptr,
++        decay_ptr,
++        beta_ptr,
++        out_ptr,
++        first_ptr,
++        last_ptr,
++        LENGTH,
++        KD: tl.constexpr,
++        VD: tl.constexpr,
++        BV: tl.constexpr,
++        LAST: tl.constexpr,
++    ):
++        """Row ``row`` is one head of one sequence; its tensors are ``[row, token, width]``.
++
++        Four tokens per loop step: their rows are requested together, so the memory latency is
++        paid once per four tokens instead of once per token. The caller pads the sequence to a
++        multiple of four with ``beta = 0`` and ``decay = 1``, which leaves the state as it is.
++        """
++        row = tl.program_id(0).to(tl.int64)
++        k_off = tl.arange(0, KD)
++        v_off = tl.program_id(1) * BV + tl.arange(0, BV)
++
++        tile = row * KD * VD + (k_off[:, None] * VD + v_off[None, :])
++        state = tl.load(first_ptr + tile)
++
++        for token in range(0, LENGTH, 4):
++            at = row * LENGTH + token
++            q0 = tl.load(q_ptr + at * KD + k_off)
++            q1 = tl.load(q_ptr + (at + 1) * KD + k_off)
++            q2 = tl.load(q_ptr + (at + 2) * KD + k_off)
++            q3 = tl.load(q_ptr + (at + 3) * KD + k_off)
++            k0 = tl.load(k_ptr + at * KD + k_off)
++            k1 = tl.load(k_ptr + (at + 1) * KD + k_off)
++            k2 = tl.load(k_ptr + (at + 2) * KD + k_off)
++            k3 = tl.load(k_ptr + (at + 3) * KD + k_off)
++            v0 = tl.load(v_ptr + at * VD + v_off)
++            v1 = tl.load(v_ptr + (at + 1) * VD + v_off)
++            v2 = tl.load(v_ptr + (at + 2) * VD + v_off)
++            v3 = tl.load(v_ptr + (at + 3) * VD + v_off)
++            d0 = tl.load(decay_ptr + at)
++            d1 = tl.load(decay_ptr + at + 1)
++            d2 = tl.load(decay_ptr + at + 2)
++            d3 = tl.load(decay_ptr + at + 3)
++            b0 = tl.load(beta_ptr + at)
++            b1 = tl.load(beta_ptr + at + 1)
++            b2 = tl.load(beta_ptr + at + 2)
++            b3 = tl.load(beta_ptr + at + 3)
++
++            state = state * d0
++            state = state + k0[:, None] * ((v0 - tl.sum(state * k0[:, None], axis=0)) * b0)[None, :]
++            tl.store(out_ptr + at * VD + v_off, tl.sum(state * q0[:, None], axis=0))
++            state = state * d1
++            state = state + k1[:, None] * ((v1 - tl.sum(state * k1[:, None], axis=0)) * b1)[None, :]
++            tl.store(out_ptr + (at + 1) * VD + v_off, tl.sum(state * q1[:, None], axis=0))
++            state = state * d2
++            state = state + k2[:, None] * ((v2 - tl.sum(state * k2[:, None], axis=0)) * b2)[None, :]
++            tl.store(out_ptr + (at + 2) * VD + v_off, tl.sum(state * q2[:, None], axis=0))
++            state = state * d3
++            state = state + k3[:, None] * ((v3 - tl.sum(state * k3[:, None], axis=0)) * b3)[None, :]
++            tl.store(out_ptr + (at + 3) * VD + v_off, tl.sum(state * q3[:, None], axis=0))
++
++        if LAST:
++            tl.store(last_ptr + tile, state)
++
++
++def usable(query, key, value):
++    """Whether the kernel covers these shapes: one key head per value head, sizes it can tile."""
++    if triton is None or not ENABLED or not query.is_cuda:
++        return False
++    k_heads, k_dim = key.shape[-2:]
++    v_heads, v_dim = value.shape[-2:]
++    return k_heads == v_heads and query.shape[-2] == k_heads and k_dim & (k_dim - 1) == 0 and v_dim % COLUMNS == 0
++
++
++def gated_delta_rule(query, key, value, g, beta, initial_state=None, output_final_state=False, **_):
++    """``[batch, length, heads, width]`` in, the same out, plus the state when it is asked for.
++
++    Inputs and result follow ``torch_recurrent_gated_delta_rule`` of Transformers with
++    ``use_qk_l2norm_in_kernel=True``: queries and keys are normalized with an epsilon of 1e-6,
++    queries scaled by ``width ** -0.5``, and everything is computed in float32.
++    """
++    dtype = query.dtype
++    batch, length, heads, k_dim = key.shape
++    v_dim = value.shape[-1]
++    padding = -length % 4
++    rows = batch * heads
++
++    def by_head(tensor):
++        """``[batch, length, heads, ...]`` to ``[batch * heads, padded length, ...]`` in float32.
++
++        ``contiguous`` and not a memory format of ``to``, which returns a float32 view as it is;
++        the kernel reads plain rows.
++        """
++        tensor = tensor.transpose(1, 2).float().contiguous()
++        if padding:
++            pads = (0, 0, 0, padding) if tensor.ndim == 4 else (0, padding)
++            tensor = torch.nn.functional.pad(tensor, pads)
++        return tensor.reshape(rows, length + padding, *tensor.shape[3:])
++
++    query, key, value, beta, decay = (by_head(tensor) for tensor in (query, key, value, beta, g))
++    query = query * torch.rsqrt((query * query).sum(-1, keepdim=True) + 1e-6)
++    key = key * torch.rsqrt((key * key).sum(-1, keepdim=True) + 1e-6)
++    query = query / (k_dim**0.5)
++    decay = decay.exp()  # padded rows hold zero, so their factor is one
++
++    out = torch.empty_like(value)
++    if initial_state is None:
++        first = torch.zeros((rows, k_dim, v_dim), dtype=torch.float32, device=value.device)
++    else:
++        first = initial_state.to(torch.float32).reshape(rows, k_dim, v_dim).contiguous()
++    last = torch.empty((rows, k_dim, v_dim), dtype=torch.float32, device=value.device) if output_final_state else None
++    _sequence_kernel[(rows, v_dim // COLUMNS)](
++        query,
++        key,
++        value,
++        decay,
++        beta,
++        out,
++        first,
++        first if last is None else last,  # not written without LAST
++        length + padding,
++        KD=k_dim,
++        VD=v_dim,
++        BV=COLUMNS,
++        LAST=last is not None,
++        num_warps=WARPS,
++    )
++    out = out.reshape(batch, heads, length + padding, v_dim)[:, :, :length].transpose(1, 2).contiguous().to(dtype)
++    return out, (None if last is None else last.reshape(batch, heads, k_dim, v_dim))
++
++
++def with_fallback(original):
++    """``original`` (Transformers' chunked rule) behind the kernel, for the shapes it covers."""
++
++    def rule(query, key, value, g, beta, *args, **kwargs):
++        fits = not args and kwargs.get("use_qk_l2norm_in_kernel") and usable(query, key, value)
++        if not fits or torch.compiler.is_compiling():
++            return original(query, key, value, g, beta, *args, **kwargs)
++        return gated_delta_rule(query, key, value, g, beta, **kwargs)
++
++    rule.__name__ = rule.__qualname__ = "gated_delta_rule_sequence"
++    return rule
+diff --git a/acemusic/backend/pytorch/lm_nanovllm.py b/acemusic/backend/pytorch/lm_nanovllm.py
+--- a/acemusic/backend/pytorch/lm_nanovllm.py
++++ b/acemusic/backend/pytorch/lm_nanovllm.py
+@@ -24,7 +24,7 @@
+ import argparse
+ import os
+ from pathlib import Path
+-from time import perf_counter
++from time import perf_counter, sleep
+ 
+ from ...host.accelerator import enable_gpu_compatibility
+ 
+@@ -38,6 +38,7 @@
+ from ...host.logging_setup import get_logger
+ from .lm_transformers import SAMPLES, penalize, truncate
+ from .nanovllm import NanoVLLMRunner
++from .nanovllm.lanes import Lanes
+ 
+ try:
+     import triton
+@@ -48,6 +49,12 @@
+ # gfx1200 is outside PyTorch's default ROCm flash list; without this the AOTriton prefill
+ # kernels are never used. Set before the first CUDA call, which is why it is module level.
+ os.environ.setdefault("TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "1")
++
++
++# Songs written side by side report this many tokens at a time.
++REPORT_EVERY = 8
++# As in ``lm.py``: a pause never outlasts this, so a lost "resume" cannot hang a song.
++PAUSE_LIMIT_SECONDS = 15.0
+ 
+ 
+ if triton is not None:
+@@ -85,7 +92,9 @@
+     """Serve the shared stage protocol from the captured-graph runner."""
+ 
+     # One sequence, one graph: the runner keeps a single KV cache and a single recurrence.
+-    max_batch = 1
++    # ACEMUSIC_NANOVLLM_LANES=N lets the music stage of up to N songs of a group be written side by
++    # side (``nanovllm/lanes.py``); every other stage still runs one song at a time.
++    max_batch = max(1, int(os.environ.get("ACEMUSIC_NANOVLLM_LANES", "1")))
+ 
+     def __init__(self, checkpoint, *, device=None, dtype="bfloat16", context=None, eager=None):
+         from transformers import AutoTokenizer
+@@ -276,6 +285,158 @@
+         return self.ring
+ 
+     def sample(self, state: dict, *, seed: int, limit: int, cancel: Path, emit):
++        """One song's stage: decoded here, or handed to the group it runs in."""
++        request = dict(state=state, seed=seed, limit=limit, cancel=cancel, emit=emit)
++        group = getattr(self.rows, "group", None)
++        if group is None:
++            return self.sample_one(**request)
++        recipe = self.sampling[state["stage"]]
++        return group.decode({**request, "stage": state["stage"], "sampling": tuple(sorted(recipe.items()))})
++
++    def decode_rows(self, requests):
++        """The stage requests of a group: music side by side, anything else one after another."""
++        rows = [{k: r[k] for k in ("state", "seed", "limit", "cancel", "emit")} for r in requests]
++        if len(rows) > 1 and requests[0]["stage"] == "music":
++            return self.sample_lanes(rows)
++        results = []
++        for row in rows:
++            try:
++                results.append(self.sample_one(**row))
++            except Paused as paused:
++                results.append(paused)
++        return results
++
++    @torch.inference_mode()
++    def sample_lanes(self, rows):
++        """The music stage of several songs, a token of each per step.
++
++        Each song is sampled as ``sample_one`` samples it: its own window, its own generator, the
++        same rule. The next step is launched before the tokens of this one are read back, so the
++        card does not wait for this process; the one step too many at the end is not used.
++        """
++        runner, device, recipe = self.runner, self.runner.device, self.sampling["music"]
++        ids = self.stage_ids("music")
++        vocabulary = runner.set_vocabulary(ids)
++        self.row_of = {int(token): row for row, token in enumerate(ids)}
++        count, window = len(rows), int(recipe["window"] or 0)
++        prefixes = [row["state"]["prefix"] + row["state"]["ids"] for row in rows]
++        left = [row["limit"] - len(row["state"]["ids"]) for row in rows]
++        room = min(runner.context, max(map(len, prefixes)) + max(left) + 8)
++        left = [min(n, room - len(prefix) - 8) for n, prefix in zip(left, prefixes)]
++        results = [("length", None) if n <= 0 else None for n in left]
++        generators = [torch.Generator(device=device).manual_seed(int(row["seed"])) for row in rows]
++        started = perf_counter()
++        lanes = Lanes(runner, count, room)
++        read, logits = {}, []
++        for lane, prefix in enumerate(prefixes):
++            # Songs with the same prefix share one reading.
++            twin = read.setdefault(tuple(prefix), lane)
++            if twin == lane:
++                logits.append(lanes.read(lane, prefix).clone())
++            else:
++                lanes.copy(twin, lane)
++                logits.append(logits[twin])
++        logits = torch.stack(logits)
++        lanes.capture()
++        # The penalty's windows: every step overwrites one column, so a resumed song's tokens stand
++        # at the end and its oldest one is the first to go.
++        rings = torch.full((count, max(window, 1)), -1, dtype=torch.int64, device=device)
++        for lane, row in enumerate(rows):
++            tail = [self.row_of.get(int(token), -1) for token in row["state"]["ids"][-window:]] if window else []
++            if tail:
++                rings[lane, -len(tail) :] = torch.tensor(tail, dtype=torch.int64, device=device)
++        log.info("music: {} songs side by side, prefixes read in {:.2f} s", count, perf_counter() - started)
++        for row, prefix in zip(rows, prefixes):
++            row["emit"]("cache", stage="music", candidate=len(prefix), hit=None, enabled=False)
++        waiting = [[] for _ in rows]  # tokens read back and not reported yet
++
++        def report(lane):
++            tokens, waiting[lane] = waiting[lane], []
++            if tokens:
++                row = rows[lane]
++                codes = contract.raw_music_tokens_from_ids(
++                    tokens, music_token_id_offset=self.first, music_token_id_max=self.last
++                )
++                row["state"]["music_tokens"].extend(codes)
++                row["emit"]("delta", stage="music", ids=tokens, music_tokens=codes)
++
++        def accept(chosen, step):
++            for lane, picked in enumerate(chosen):
++                if results[lane] is not None:
++                    continue
++                token = ids[picked]
++                rows[lane]["state"]["ids"].append(token)
++                waiting[lane].append(token)
++                if token in self.stops:
++                    results[lane] = ("stop", token)
++                elif step + 1 >= left[lane]:
++                    results[lane] = ("length", None)
++                if results[lane] is not None or len(waiting[lane]) >= REPORT_EVERY:
++                    report(lane)
++
++        pinned = [torch.empty(count, dtype=torch.int64, pin_memory=device.type == "cuda") for _ in range(2)]
++        before = None
++        try:
++            for step in range(max(left)):
++                if self.controls.hold.is_set():
++                    self.hold(rows[0]["cancel"])
++                for lane, row in enumerate(rows):
++                    if results[lane] is None and row["cancel"].exists():
++                        report(lane)
++                        results[lane] = Paused()
++                if all(result is not None for result in results):
++                    break
++                picked = self.pick_lanes(logits, recipe, rings if window else None, generators)
++                if window:
++                    rings[:, step % window] = picked
++                host = pinned[step % 2]
++                host.copy_(picked, non_blocking=True)
++                copied = torch.cuda.Event()
++                copied.record()
++                logits = lanes.decode(vocabulary[picked])
++                if before is not None:
++                    before[1].synchronize()
++                    accept(before[0].tolist(), step - 1)
++                before = host, copied
++            if before is not None and any(result is None for result in results):
++                before[1].synchronize()
++                accept(before[0].tolist(), max(left) - 1)
++        finally:
++            del lanes, logits
++            torch.cuda.empty_cache()
++        return [result if result is not None else ("length", None) for result in results]
++
++    def pick_lanes(self, logits, recipe, rings, generators):
++        """``pick`` for every song at once: ``[songs, rows]`` scores in, ``[songs]`` rows out.
++
++        The last line is what ``torch.multinomial`` computes for one draw (the largest ``p / q``
++        with ``q`` exponential), without its two checks that stop the card at every token.
++        """
++        logits = logits.float()
++        if rings is not None and recipe["penalty"] != 1:
++            window = rings.shape[1]
++            table = self._penalty_factors(recipe["penalty"], window)
++            width = triton.next_power_of_2(window)
++            for row, ring in zip(logits, rings):
++                _penalty_kernel[(width,)](row, ring, table, window, W=width, num_warps=1)
++        probs = torch.softmax(logits / max(float(recipe["temperature"]), 1e-5), dim=-1)
++        size, top_p = probs.shape[-1], 1.0 if recipe["top_p"] is None else float(recipe["top_p"])
++        limit = min(int(recipe["top_k"] or 0) or size, size)
++        if limit < size or top_p < 1.0:
++            values, indices = torch.sort(probs, dim=-1, descending=True, stable=True)
++            order = torch.arange(size, device=probs.device)
++            keep = order < limit
++            if top_p < 1.0:
++                before = torch.cumsum(values, -1) - values
++                keep = keep & ((before < top_p * values.sum(-1, keepdim=True)) | (order == 0))
++            kept = values * keep
++            probs = torch.zeros_like(probs).scatter_(1, indices, kept / kept.sum(-1, keepdim=True))
++        noise = torch.empty_like(probs)
++        for row, generator in zip(noise, generators):
++            row.exponential_(1.0, generator=generator)
++        return (probs / noise).argmax(-1)
++
++    def sample_one(self, state: dict, *, seed: int, limit: int, cancel: Path, emit):
+         """Prefill the stage's prefix once, capture, then replay one token per step."""
+         stage = state["stage"]
+         prefix = state["prefix"] + state["ids"]
+@@ -303,6 +464,8 @@
+         emit("cache", stage=stage, candidate=len(prefix), hit=None, enabled=False)
+         self.runner.capture()
+         for index in range(remaining):
++            if self.controls.hold.is_set():
++                self.hold(cancel)
+             if cancel.exists():
+                 raise Paused
+             row = self.pick(logits.float(), stage, recipe, history, generator)
+@@ -333,6 +496,18 @@
+             if index + 1 < remaining:
+                 logits = self.runner.decode(token)
+         return "length", None
++
++    def hold(self, cancel):
++        """Wait between the coordinator's "pause" and "resume": a window renders on the same GPU.
++
++        In low-VRAM mode the coordinator pauses the language model for every window
++        (``Pipeline.render_ready``), because the two workers time-slicing one small GPU double
++        each other's times. Nothing of the song changes: the next token waits, that is all.
++        """
++        started = perf_counter()
++        while self.controls.hold.is_set() and not cancel.exists() and perf_counter() - started < PAUSE_LIMIT_SECONDS:
++            sleep(0.002)
++        self.paused_seconds += perf_counter() - started
+ 
+     def close(self):
+         """Release the graph, the caches and the weights."""
+diff --git a/acemusic/backend/pytorch/nanovllm/gdn.py b/acemusic/backend/pytorch/nanovllm/gdn.py
+--- a/acemusic/backend/pytorch/nanovllm/gdn.py
++++ b/acemusic/backend/pytorch/nanovllm/gdn.py
+@@ -32,6 +32,7 @@
+ import torch.nn.functional as F
+ from torch import nn
+ 
++from ..gated_delta_rule import ENABLED as SEQUENCE, gated_delta_rule, usable
+ from .layers import Qwen35RMSNormGated, fuse
+ 
+ try:
+@@ -83,7 +84,7 @@
+     """What actually runs, for the worker's start-up log."""
+     return {
+         "conv": "causal_conv1d" if _CONV_FN is not None else "torch",
+-        "delta": "fla" if _CHUNK is not None else "torch",
++        "delta": "fla" if _CHUNK is not None else "triton" if triton is not None and SEQUENCE else "torch",
+         "step": "triton" if triton is not None and GDN_FUSED else "torch",
+     }
+ 
+@@ -129,6 +130,12 @@
+         out[:, :, index] = (state * q.unsqueeze(-1)).sum(dim=-2)
+     out = out.transpose(1, 2).contiguous().to(dtype)
+     return out, (state if output_final_state else None)
++
++
++def _whole_sequence(query, key, value, **kwargs):
++    """The rule over many tokens without ``fla``: one launch, or the token loop where it does not fit."""
++    rule = gated_delta_rule if usable(query, key, value) else _torch_recurrent
++    return rule(query, key, value, **kwargs)
+ 
+ 
+ if triton is not None:
+@@ -371,7 +378,7 @@
+             # kernel is a Python loop over the sequence, though, so a block of nine rows costs
+             # nine times the launches. A block therefore takes the chunked rule the prefill
+             # already uses, so a verified row and the same row in a prefill agree.
+-            rule = self._chunk if (length > 1 and self._chunk is not None) else _torch_recurrent
++            rule = _torch_recurrent if length == 1 else self._chunk or _whole_sequence
+             core, last = rule(
+                 *self._split(mixed),
+                 g=g,
+@@ -383,7 +390,7 @@
+         else:
+             conv_state.copy_(F.pad(mixed, (self.conv_kernel_size - 1, 0))[:, :, -(self.conv_kernel_size - 1) :])
+             mixed = self._conv(mixed)
+-            rule = self._chunk if self._chunk is not None else _torch_recurrent
++            rule = self._chunk or _whole_sequence
+             core, last = rule(
+                 *self._split(mixed),
+                 g=g,
+diff --git a/acemusic/backend/pytorch/nanovllm/lanes.py b/acemusic/backend/pytorch/nanovllm/lanes.py
+new file mode 100644
+--- /dev/null
++++ b/acemusic/backend/pytorch/nanovllm/lanes.py
+@@ -0,0 +1,339 @@
++"""Several songs written side by side: one pass over the weights serves a token of every song.
++
++A one-song step is bound by the weight bytes it streams (2.4 GiB for INT8, 6.4 of its 9 ms on an
++RTX 3060). The multiplications themselves are a small part of what the card can do, so the same
++stream can serve several songs. Each song ("lane") keeps its own key/value rows, convolution and
++recurrent state, length and position; nothing of one lane is read by another. The songs may have
++prefixes of different lengths: every prefix is read by the ordinary one-song prefill, and its
++caches are copied into the lane.
++
++The layers' own modules are used, with the lanes standing where a block's rows stand
++(``[1, lanes, width]``): norms, projections, rotary kernel and MLP work row by row. Only the two
++mixers read state, and they have kernels here that find it by lane. The step is captured as a CUDA
++graph, as the one-song step is.
++"""
++
++import torch
++import torch.nn.functional as F
++import triton
++import triton.language as tl
++
++from ....host.logging_setup import get_logger
++from ..loop_boundary import inject
++from .gdn import GDN_BV, GDN_WARPS, SOFTPLUS_THRESHOLD, _gated_norm_kernel
++from .layers import _add_norm_kernel, qk_norm_rope_gate
++
++log = get_logger("lm/nanovllm")
++
++BLOCK = 128
++
++
++@triton.jit
++def _lanes_attention_kernel(
++    q_ptr,
++    k_ptr,
++    v_ptr,
++    o_ptr,
++    ctx_ptr,
++    stride_lane,
++    stride_t,
++    stride_kb,
++    scale,
++    HEADS: tl.constexpr,
++    D: tl.constexpr,
++    GQA: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    """``attention._decode_kernel`` for one (lane, head): the lane's own rows and length."""
++    program = tl.program_id(0)
++    lane = program // HEADS
++    head = program % HEADS
++    ctx = tl.load(ctx_ptr + lane)
++    offs_d = tl.arange(0, D)
++    q = tl.load(q_ptr + program * D + offs_d).to(tl.float32)
++    base = lane.to(tl.int64) * stride_lane + (head // GQA) * stride_kb
++    acc = tl.zeros([D], dtype=tl.float32)
++    m_i = -float("inf")
++    l_i = 0.0
++    start = 0
++    while start < ctx:
++        offs_t = start + tl.arange(0, BLOCK)
++        mask_t = offs_t < ctx
++        rows = base + offs_t[:, None] * stride_t + offs_d[None, :]
++        k = tl.load(k_ptr + rows, mask=mask_t[:, None], other=0.0).to(tl.float32)
++        s = tl.sum(k * q[None, :], axis=1) * scale
++        s = tl.where(mask_t, s, -float("inf"))
++        m_new = tl.maximum(m_i, tl.max(s, axis=0))
++        alpha = tl.exp(m_i - m_new)
++        p = tl.exp(s - m_new)
++        l_i = l_i * alpha + tl.sum(p, axis=0)
++        v = tl.load(v_ptr + rows, mask=mask_t[:, None], other=0.0).to(tl.float32)
++        acc = acc * alpha + tl.sum(v * p[:, None], axis=0)
++        m_i = m_new
++        start += BLOCK
++    tl.store(o_ptr + program * D + offs_d, (acc / l_i).to(o_ptr.dtype.element_ty))
++
++
++@triton.jit
++def _lanes_delta_kernel(
++    mixed_ptr,
++    beta_ptr,
++    a_ptr,
++    out_ptr,
++    state_ptr,
++    A_log_ptr,
++    dt_bias_ptr,
++    mixed_stride,
++    beta_stride,
++    a_stride,
++    HEADS: tl.constexpr,
++    KD: tl.constexpr,
++    VD: tl.constexpr,
++    BV: tl.constexpr,
++    EPS: tl.constexpr,
++    QSCALE: tl.constexpr,
++    THRESHOLD: tl.constexpr,
++    INPUT_DTYPE: tl.constexpr,
++):
++    """``gdn._gdn_decode_kernel`` for one (lane, head, block of value columns), same arithmetic."""
++    lane = tl.program_id(0).to(tl.int64)
++    head = tl.program_id(1)
++    block = tl.program_id(2)
++    k_off = tl.arange(0, KD)
++    v_off = block * BV + tl.arange(0, BV)
++    row = mixed_ptr + lane * mixed_stride
++
++    q = tl.load(row + head * KD + k_off).to(tl.float32)
++    k = tl.load(row + HEADS * KD + head * KD + k_off).to(tl.float32)
++    v = tl.load(row + 2 * HEADS * KD + head * VD + v_off).to(tl.float32)
++    q = q * (1.0 / tl.sqrt(tl.sum(q * q, axis=0) + EPS)) * QSCALE
++    k = k * (1.0 / tl.sqrt(tl.sum(k * k, axis=0) + EPS))
++
++    beta = 1.0 / (1.0 + tl.exp(-tl.load(beta_ptr + lane * beta_stride + head).to(tl.float32)))
++    beta = beta.to(INPUT_DTYPE).to(tl.float32)
++    argument = tl.load(a_ptr + lane * a_stride + head).to(tl.float32) + tl.load(dt_bias_ptr + head).to(tl.float32)
++    softplus = tl.where(argument > THRESHOLD, argument, tl.log(1.0 + tl.exp(tl.minimum(argument, THRESHOLD))))
++    decay = tl.exp(-tl.exp(tl.load(A_log_ptr + head).to(tl.float32)) * softplus)
++
++    tile = state_ptr + (lane * HEADS + head) * KD * VD + k_off[:, None] * VD + v_off[None, :]
++    state = tl.load(tile) * decay
++    delta = (v - tl.sum(state * k[:, None], axis=0)) * beta
++    state = state + k[:, None] * delta[None, :]
++    tl.store(tile, state)
++    tl.store(
++        out_ptr + (lane * HEADS + head) * VD + v_off, tl.sum(state * q[:, None], axis=0).to(out_ptr.dtype.element_ty)
++    )
++
++
++class Lanes:
++    """The caches of several songs and the captured step that advances all of them by one token."""
++
++    def __init__(self, runner, lanes, room):
++        model, kv, gdn = runner.model, runner.kv, runner.gdn
++        self.runner, self.model, self.lanes, self.room = runner, model, lanes, room
++        device, dtype = runner.device, runner.dtype
++        shape = (kv.slots, lanes, room, kv.kv_heads, kv.head_dim)
++        self.k = torch.zeros(shape, dtype=dtype, device=device)
++        self.v = torch.zeros(shape, dtype=dtype, device=device)
++        slots, _, conv_dim, width = gdn.conv.shape
++        self.conv = torch.zeros(slots, lanes, conv_dim, width, dtype=gdn.conv.dtype, device=device)
++        self.rec = torch.zeros(slots, lanes, *gdn.rec.shape[2:], dtype=torch.float32, device=device)
++        # The number of rows each lane holds, on the card: the captured graph reads and advances it.
++        self.ctx = torch.zeros(lanes, dtype=torch.int32, device=device)
++        self.length = [0] * lanes
++        self.tokens = torch.zeros(1, lanes, dtype=torch.int64, device=device)
++        self.lane = torch.arange(lanes, device=device)
++        self.graph = self.hidden = None
++
++    @torch.inference_mode()
++    def read(self, lane, prefix):
++        """Read a lane's prefix with the one-song prefill; the logits of its last token."""
++        logits = self.runner.prefill(prefix)
++        self.take(lane, len(prefix))
++        return logits
++
++    @torch.inference_mode()
++    def take(self, lane, length):
++        """Copy what the one-song caches hold now into a lane."""
++        if length >= self.room:
++            raise ValueError(f"the prefix is {length} tokens, a lane holds {self.room}")
++        kv, gdn = self.runner.kv, self.runner.gdn
++        self.k[:, lane, :length] = kv.k[:, :length]
++        self.v[:, lane, :length] = kv.v[:, :length]
++        self.conv[:, lane] = gdn.conv[:, 0]
++        self.rec[:, lane] = gdn.rec[:, 0]
++        self.ctx[lane] = length
++        self.length[lane] = length
++
++    @torch.inference_mode()
++    def copy(self, source, lane):
++        """Give a lane what another lane holds now (songs with the same prefix)."""
++        for cache in (self.k, self.v, self.conv, self.rec):
++            cache[:, lane] = cache[:, source]
++        self.ctx[lane] = self.ctx[source]
++        self.length[lane] = self.length[source]
++
++    def _add_norm(self, norm, residual, x):
++        """``Qwen35RMSNorm.add_norm`` with its fused kernel for every lane."""
++        width = x.shape[-1]
++        total, normed = torch.empty_like(x), torch.empty_like(x)
++        block = triton.next_power_of_2(width)
++        _add_norm_kernel[(self.lanes,)](
++            residual,
++            x,
++            norm.weight,
++            total,
++            normed,
++            WIDTH=width,
++            BLOCK=block,
++            EPS=norm.eps,
++            BETA=1.0,
++            INPUT_DTYPE=tl.bfloat16 if x.dtype is torch.bfloat16 else tl.float16,
++            num_warps=max(1, block // 256),
++        )
++        return total, normed
++
++    def _delta(self, mixer, x, slot):
++        """One token of a gated delta rule layer for every lane."""
++        lanes, heads, vd, kd = self.lanes, mixer.num_v_heads, mixer.head_v_dim, mixer.head_k_dim
++        mixed, z, beta, a = mixer.projected(x)[0].split(mixer.rows, dim=-1)
++        state = self.conv[slot]
++        joined = torch.cat([state, mixed[:, :, None]], dim=-1).to(mixer.conv1d.weight.dtype)
++        state.copy_(joined[:, :, 1:])
++        mixed = F.silu(F.conv1d(joined, mixer.conv1d.weight, None, groups=mixer.conv_dim))[:, :, 0].contiguous()
++        out = torch.empty((lanes * heads, vd), dtype=x.dtype, device=x.device)
++        half = tl.bfloat16 if x.dtype is torch.bfloat16 else tl.float16
++        _lanes_delta_kernel[(lanes, heads, triton.cdiv(vd, GDN_BV))](
++            mixed,
++            beta,
++            a,
++            out,
++            self.rec[slot],
++            mixer.A_log,
++            mixer.dt_bias,
++            mixed.stride(0),
++            beta.stride(0),
++            a.stride(0),
++            HEADS=heads,
++            KD=kd,
++            VD=vd,
++            BV=GDN_BV,
++            EPS=1e-6,
++            QSCALE=float(kd) ** -0.5,
++            THRESHOLD=SOFTPLUS_THRESHOLD,
++            INPUT_DTYPE=half,
++            num_warps=GDN_WARPS,
++        )
++        block = triton.next_power_of_2(vd)
++        normed = torch.empty((1, lanes, heads * vd), dtype=x.dtype, device=x.device)
++        _gated_norm_kernel[(lanes * heads,)](
++            out,
++            z.contiguous(),
++            mixer.norm.weight,
++            normed,
++            VD=vd,
++            BLOCK=block,
++            EPS=mixer.norm.eps,
++            DTYPE=half,
++            num_warps=max(1, block // 128),
++        )
++        return mixer.out_proj(normed)
++
++    def _attention(self, attn, x, cos, sin, slot):
++        """One token of a full-attention layer for every lane."""
++        lanes, heads, dim = self.lanes, attn.heads, attn.head_dim
++        gated, key, value = attn.projected(x).split(attn.rows, dim=-1)
++        query, key, gate = qk_norm_rope_gate(
++            gated,
++            key,
++            attn.q_norm,
++            attn.k_norm,
++            cos,
++            sin,
++            heads=heads,
++            kv_heads=attn.kv_heads,
++            head_dim=dim,
++            rotary_dim=2 * cos.shape[-1],
++        )
++        keys, values = self.k[slot], self.v[slot]
++        at = (self.lane, self.at)
++        keys.index_put_(at, key[0])
++        values.index_put_(at, value[0].reshape(lanes, attn.kv_heads, dim))
++        out = torch.empty((1, lanes, heads * dim), dtype=x.dtype, device=x.device)
++        _lanes_attention_kernel[(lanes * heads,)](
++            query.contiguous(),
++            keys,
++            values,
++            out,
++            self.ctx,
++            keys.stride(0),
++            keys.stride(1),
++            keys.stride(2),
++            attn.scale,
++            HEADS=heads,
++            D=dim,
++            GQA=heads // attn.kv_heads,
++            BLOCK=BLOCK,
++        )
++        return attn.o_proj(out * torch.sigmoid(gate))
++
++    def step(self):
++        """One token of every lane: ``self.tokens`` in, the last hidden rows out."""
++        model = self.model
++        self.at = self.ctx.long()
++        self.ctx.add_(1)
++        hidden = model.embed(self.tokens)
++        cos, sin = model.table(self.at[None])
++        cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
++        injection, write = model.injection, None
++        for visit, physical in enumerate(model.layout):
++            if visit in model.boundary_visits:
++                if write is None:
++                    write = F.linear(hidden, injection.projection) * injection.scale
++                    state = injection.initial_state[self.at[None]]
++                else:
++                    state = hidden
++                hidden = inject(state, injection.decay, write, injection.ortho_eps)
++            layer = model.blocks[physical]
++            x = layer.input_layernorm(hidden)
++            if layer.block_type == "linear_attention":
++                x = self._delta(layer.linear_attn, x, model.gdn_slots[visit])
++            else:
++                x = self._attention(layer.self_attn, x, cos, sin, model.kv_slots[visit])
++            residual, x = self._add_norm(layer.post_attention_layernorm, hidden, x)
++            hidden = residual + layer.mlp(x)
++        return model.norm(hidden)
++
++    @torch.inference_mode()
++    def capture(self, warmups=2):
++        """Capture the step and put back what the warm-up steps advanced (``runner.capture``)."""
++        saved = self.conv.clone(), self.rec.clone(), self.ctx.clone()
++        torch.cuda.synchronize()
++        try:
++            with torch.cuda.stream(torch.cuda.Stream()):
++                for _ in range(warmups):
++                    self.step()
++                torch.cuda.synchronize()
++                graph = torch.cuda.CUDAGraph()
++                with torch.cuda.graph(graph):
++                    self.hidden = self.step()
++                torch.cuda.synchronize()
++            self.graph = graph
++        except Exception as error:
++            log.warning("nanovllm: the step of {} songs could not be captured ({}); it runs eagerly", self.lanes, error)
++        finally:
++            self.conv.copy_(saved[0])
++            self.rec.copy_(saved[1])
++            self.ctx.copy_(saved[2])
++            torch.cuda.synchronize()
++
++    @torch.inference_mode()
++    def decode(self, tokens):
++        """Advance every lane by its token (a ``[lanes]`` tensor); the logits, ``[lanes, rows]``."""
++        self.tokens[0].copy_(tokens)
++        self.length = [n + 1 for n in self.length]
++        if self.graph is not None:
++            self.graph.replay()
++        else:
++            self.hidden = self.step()
++        return self.runner.logits(self.hidden[0])

@@ -183,11 +183,14 @@ def main() -> None:
         flash_song.layout = lambda *_: plans[0][1]
         jobs = list(zip(plans, a.styles)) if many else [(plans[0], s) for s in a.styles]
         flash_song.generate(argparse.Namespace(task=a.task, styles=a.styles, seeds=a.seeds, sections=[], each=False, gap=a.gap, lead=a.lead, name=plans[0][0], dry=a.dry, jobs=jobs))
-    for name in a.names:
-        if a.what == "split":
-            from flash_fit import take_voice
-            take_voice(V3 / f"fs_{a.task}" / name)
-        elif a.what == "fit":
+    if a.what == "split":
+        from flash_fit import take_voice
+        from separation import keep_loaded
+        with keep_loaded():                                     # モデルの読み込みは 1 回で済ませる
+            for name in a.names:
+                take_voice(V3 / f"fs_{a.task}" / name)
+    elif a.what == "fit":
+        for name in a.names:
             fit(a.task, name, a.level)
 
 

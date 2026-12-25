@@ -13,6 +13,8 @@ import argparse
 import json
 import sys
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
@@ -64,7 +66,10 @@ def main() -> None:
     ap.add_argument("--stay", type=float, default=0.02, help="テイクを替えることへの減点。同じ元の声から作ったテイクは声が似ているので、小さくてよい")
     ap.add_argument("--check", default="large-v3-turbo")
     a = ap.parse_args()
+    import librosa  # noqa: F401    下で 2 つのスレッドが使う。初めての読み込みが重なると失敗することがあるので、先に 1 度だけ読む
     import soundfile as sf
+    import torch  # noqa: F401
+    import whisper  # noqa: F401
     from check_song import flips, notes_in
     from f0_track import track
     from flash_song import Lease
@@ -78,13 +83,15 @@ def main() -> None:
     heard = lambda t, model: base / t / f"comp_{model}.json"  # noqa: E731    前に聴き取った結果 (同じテイクを何度も聴かない)
     spans = {str(lid): [round(x, 3) for x in span] for lid, span in judge.windows(lines).items()}
     fresh = {model: [t for t in a.takes if not heard_before(heard(t, model), base / t / "render.wav", spans)] for model in a.pick}
-    if any(fresh.values()):
-        with Lease():
-            for model, takes in fresh.items():
-                found = judge.read_words([(t, base / t / "render.wav") for t in takes], score, [model], say=lambda *_a, **_k: None) if takes else {}
-                for t, got in found.items():
-                    track(base / t / "render.wav")
-                    heard(t, model).write_text(json.dumps({**got[model], "spans": spans}, ensure_ascii=False), encoding="utf-8")
+    with Lease() if any(fresh.values()) else nullcontext(), ThreadPoolExecutor(4) as pool:
+        # 言葉を聞き取っているあいだに、声の高さ (GPU) を読み、そのあと雑音 (CPU で 1 本 1.5 秒) を 3 本ずつ調べる
+        pitched = pool.submit(lambda: [track(base / t / "render.wav")[1] for t in a.takes])
+        noisy = {t: pool.submit(lambda t=t: pitched.result() and share_by_line(base / t / "render.wav", lines)) for t in a.takes} if mode == "voice" else {}
+        for model, takes in fresh.items():
+            found = judge.read_words([(t, base / t / "render.wav") for t in takes], score, [model], say=lambda *_a, **_k: None) if takes else {}
+            for t, got in found.items():
+                heard(t, model).write_text(json.dumps({**got[model], "spans": spans}, ensure_ascii=False), encoding="utf-8")
+        pitched.result()
     first = V3 / f"fs_{a.task}" / voice / "vocal.wav"
     before = track(first)[0] if first.exists() else None
     read = {}
@@ -95,7 +102,7 @@ def main() -> None:
         wrong = [{r["line"]: r["err"] / length[r["line"]] for r in found["lines"]} for found in words]
         read[t] = {"cer": np.mean([found["cer"] for found in words]), "wrong": {lid: np.mean([w[lid] for w in wrong]) for lid in lines},
                    "off": {str(i): off_pitch(f0, rate, ns, before) for i, ns in lines.items()},
-                   "noise": share_by_line(base / t / "render.wav", lines) if mode == "voice" else dict.fromkeys(lines, 0.0),
+                   "noise": noisy[t].result() if mode == "voice" else dict.fromkeys(lines, 0.0),
                    "cut": clear_breaks(base / t / "render.wav", score) if mode == "voice" else {},
                    "flip": Counter(line for line, *_ in flips(f0, rate, notes_in(score))) if mode == "voice" else {}}
     ids, pick = list(lines), "・".join(a.pick)

@@ -6,6 +6,8 @@
 お手本の声は、--like に WAV を渡せばそれを、版の名前を渡せば、その版のうち 2 つの聞き取りモデルのどちらでも誤りの無かった行をつないで 12 秒ほどにする
 (Seed-VC は歌とお手本を合わせて 30 秒ずつ処理するので、お手本が長いほど、一度に見える歌が短くなる)。
 BREAK 秒より長い休みは変換に渡さず、あとで無音として戻す (変換は 1.2 秒の声に 1 秒ほどかかるので、歌の少ないコーラスほど早く済む)。
+歌付与の仕事 (make_song.py) から呼ばれたときは、続けて頼まれている変換もここで一緒に済ませる (モデルの読み込みが 1 回で済み、コーラス 4 本で 45 秒ほど早い)。
+次に呼ばれたときは、その声を使って重ねる所だけを行う。1 本ずつ変換させるには、環境変数 VOICE_TOGETHER=0。
 出力: work/fs_<ov_…>/<out>/{like.wav, short.wav, kept.json, voice.wav, vocal.wav, mix.wav, score.json}。言葉は flash_words.py で測る。
 """
 from __future__ import annotations
@@ -30,6 +32,7 @@ import numpy as np  # noqa: E402
 LIKE_SECONDS = 12.0
 REST_DB = 50.0                    # いちばん大きい所よりこれだけ小さければ、黙っているとみる
 LEAD, TAIL = 0.08, 0.3            # 歌う前と後に残す秒数 (息継ぎと余韻)
+READY = "ready.json"              # まだ使っていない、変換した声の印
 BREAK, MARGIN = 2.0, 0.4          # これより長く黙っている所は、変換に渡さない。前後に残す秒数
 
 
@@ -117,11 +120,8 @@ def only_where_sung(voice: np.ndarray, source: np.ndarray, sr: int, hop: float =
     return voice * np.interp(np.arange(len(voice)) / size, np.arange(n) + 0.5, gain).astype(np.float32)
 
 
-def main() -> None:
-    import librosa
-    import soundfile as sf
+def options() -> argparse.ArgumentParser:
     import resing
-    from flash_song import Lease
     ap = argparse.ArgumentParser()
     ap.add_argument("task")
     ap.add_argument("--of", default="ds_compose")
@@ -130,32 +130,83 @@ def main() -> None:
     ap.add_argument("--steps", type=int, default=50)
     ap.add_argument("--level", type=float, default=resing.DEFAULT_LEVEL_DB)
     ap.add_argument("--remix", action="store_true", help="前に変換した声を使い、重ねる所だけやり直す")
-    a = ap.parse_args()
-    base = HERE / "work" / f"fs_{a.task}"
-    out, made = base / a.out, base / a.out / "seed_vc"
-    source = base / a.of / "voice.wav"
-    dry = source.exists()                                   # 音作りの前の声が無ければ、音作りの後の声を使う
-    source = source if dry else base / a.of / "vocal.wav"
-    if not a.remix:
+    return ap
+
+
+def sung_by(a: argparse.Namespace) -> Tuple[Path, bool]:
+    """変換する声と、それが音作りの前のものか。音作りの前の声が無ければ、音作りの後の声を使う。"""
+    source = HERE / "work" / f"fs_{a.task}" / a.of / "voice.wav"
+    return (source, True) if source.exists() else (source.with_name("vocal.wav"), False)
+
+
+def mark_of(a: argparse.Namespace) -> str:
+    """何を、何に似せて、何段で変換したか。声を先に変換しておいたとき、頼まれたものと同じかを確かめる。"""
+    like = Path(a.like) if a.like.lower().endswith(".wav") else HERE / "work" / f"fs_{a.task}" / a.like / "vocal.wav"
+    seen = [(str(f), f.stat().st_size, f.stat().st_mtime_ns) if f.exists() else str(f) for f in (sung_by(a)[0], like)]
+    return json.dumps([seen, a.steps], ensure_ascii=False)
+
+
+def converted(a: argparse.Namespace) -> bool:
+    """前の変換と一緒に、もう変換してあるか。"""
+    made = HERE / "work" / f"fs_{a.task}" / a.out / "seed_vc"
+    return (made / READY).exists() and (made / READY).read_text(encoding="utf-8") == mark_of(a) and any(made.glob("vc_*.wav"))
+
+
+def asked_next() -> List[argparse.Namespace]:
+    """このあと続けて頼まれている変換 (make_song.py が VOCAL_ADD_NEXT に、残りのコマンドを書いて渡す)。"""
+    found = []
+    if os.environ.get("VOICE_TOGETHER") != "0":
+        for command in json.loads(os.environ.get("VOCAL_ADD_NEXT") or "[]"):
+            at = next((k for k, part in enumerate(command) if Path(part).name == Path(__file__).name), None)
+            if at is not None:
+                found.append(options().parse_args(command[at + 1:]))
+    return [b for b in found if not b.remix and sung_by(b)[0].exists()]
+
+
+def convert(jobs: List[argparse.Namespace]) -> None:
+    """声を続けて変換する。どれも、できた声の隣に印 (ready.json) を置く。"""
+    import soundfile as sf
+    from flash_song import Lease
+    started, lengths, command = time.time(), [], [sys.executable, str(HERE / "voice_batch.py"), "--steps", str(jobs[0].steps)]
+    for a in jobs:
+        base = HERE / "work" / f"fs_{a.task}"
+        out, made = base / a.out, base / a.out / "seed_vc"
         shutil.rmtree(made, ignore_errors=True)
         made.mkdir(parents=True)
         if a.like.lower().endswith(".wav"):
             shutil.copy(a.like, out / "like.wav")
         else:
             sf.write(str(out / "like.wav"), clear_lines(base / a.like), 48000, subtype="PCM_16")
-        started, (whole, rate) = time.time(), sf.read(str(source), dtype="float32", always_2d=True)
+        whole, rate = sf.read(str(sung_by(a)[0]), dtype="float32", always_2d=True)
         short, kept = without_breaks(whole.mean(1), rate)
         sf.write(str(out / "short.wav"), short, rate, subtype="PCM_24")
         (out / "kept.json").write_text(json.dumps(kept), encoding="utf-8")
-        with Lease():
-            done = subprocess.run(
-                [sys.executable, "inference.py", "--source", str(out / "short.wav"), "--target", str(out / "like.wav"), "--output", str(made),
-                 "--diffusion-steps", str(a.steps), "--f0-condition", "True", "--auto-f0-adjust", "False", "--semi-tone-shift", "0", "--fp16", "True"],
-                cwd=str(ROOT / "seed-vc"), env={**os.environ, "HF_HUB_OFFLINE": "1", "PYTHONUTF8": "1"}, capture_output=True, text=True,
-                encoding="utf-8", errors="replace")
-        if done.returncode:
-            raise SystemExit(done.stderr[-1500:])
-        print(f"変換 {time.time() - started:.0f}s ({len(whole) / rate:.0f} 秒のうち、歌のある {len(short) / rate:.0f} 秒)", flush=True)
+        lengths.append(f"{len(whole) / rate:.0f} 秒のうち、歌のある {len(short) / rate:.0f} 秒")
+        command += ["--job", str(out / "short.wav"), str(out / "like.wav"), str(made)]
+    with Lease():
+        done = subprocess.run(command, cwd=str(ROOT / "seed-vc"), env={**os.environ, "HF_HUB_OFFLINE": "1", "PYTHONUTF8": "1"}, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace")
+    if done.returncode:
+        raise SystemExit(done.stderr[-1500:])
+    for a in jobs:
+        (HERE / "work" / f"fs_{a.task}" / a.out / "seed_vc" / READY).write_text(mark_of(a), encoding="utf-8")
+    print(f"変換 {time.time() - started:.0f}s ({' / '.join(lengths)})", flush=True)
+
+
+def main() -> None:
+    import librosa
+    import soundfile as sf
+    import resing
+    a = options().parse_args()
+    base = HERE / "work" / f"fs_{a.task}"
+    out, made = base / a.out, base / a.out / "seed_vc"
+    source, dry = sung_by(a)
+    if not a.remix:
+        if converted(a):
+            print("変換は、前の声と一緒に済んでいます", flush=True)
+        else:
+            convert([a] + [b for b in asked_next() if b.steps == a.steps and b.out != a.out and not converted(b)])
+        (made / READY).unlink(missing_ok=True)              # 使ったら印を消す。もう一度頼まれたら、変換からやり直す
     voice, sung = (librosa.load(str(f), sr=resing.MIX_SR, mono=True)[0] for f in (next(made.glob("vc_*.wav")), source))
     if (out / "kept.json").exists():
         voice = put_back(voice, resing.MIX_SR, read(out / "kept.json"), len(sung))

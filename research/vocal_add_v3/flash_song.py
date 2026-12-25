@@ -4,6 +4,8 @@
 
 曲をそのまま再現するのではなく、歌の無い所を詰めた短い版 (前奏 2 小節、間奏 2 小節まで) を作らせる。
 歌は後で行ごとに元の伴奏へ合わせ直す (flash_fit.py)。モデルは読み込んだまま、続けて何本も作る。
+何本も作るときは、全部の曲の「書く」段を横に並べて一度に進め、そのあと 1 本ずつ音にする (74 秒の歌 6 本で 402 → 188 秒。2026-12-25、RTX 3060)。
+並べる仕組みは acemusic に足した部品 (research/acemusic_speed)。部品が無いときや失敗したときは、1 本ずつ作る。FLASH_TOGETHER=0 でも同じ。
 出力: work/fs_<ov_…>/<style>_<seed>/{score.abc, layout.json, music.wav}
 """
 from __future__ import annotations
@@ -13,6 +15,7 @@ import json
 import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import List, Sequence, Tuple
 
@@ -43,6 +46,7 @@ NAMES = {"sharp": [("C", ""), ("C", "^"), ("D", ""), ("D", "^"), ("E", ""), ("F"
          "flat": [("C", ""), ("D", "_"), ("D", ""), ("E", "_"), ("E", ""), ("F", ""), ("G", "_"), ("G", ""), ("A", "_"),
                   ("A", ""), ("B", "_"), ("B", "")]}
 Note = Tuple[int, int, int]                              # (始まり, 長さ, MIDI)  1/16 単位
+AT_ONCE = 8                                              # 横に並べて書く曲の数の上限 (GPU のメモリーは 1 本 130 MB ほど)
 
 
 def read(path: Path):
@@ -152,6 +156,53 @@ def layout(task: str, wanted: Sequence[int], gap: int, lead: int) -> dict:
 
 
 # ── 歌わせる ────────────────────────────────────────────────────────────
+def write_first(Pipeline):
+    """全部の曲を書き終えてから、1 曲ずつ音にする。途中を聴く人はいないので、2 つのモデルが GPU を取り合わないほうが早い。"""
+    from threading import Lock
+    turn = Lock()
+
+    class WriteFirst(Pipeline):
+        def render_ready(self, session, closed, **more):
+            if closed:
+                with turn:
+                    super().render_ready(session, closed, **more)
+
+    return WriteFirst
+
+
+def sing(pipeline, start, count: int):
+    """曲を count 本作り、できたものから (番号, session) を返す。start(番号) が、その曲の session を用意する。"""
+    pipeline.workers["lm"].wait_ready()
+    at_once, waiting = min(count, pipeline.max_batch), list(range(count))
+    while at_once > 1 and len(waiting) > 1:
+        group, waiting = waiting[:at_once], waiting[at_once:]
+        sessions = [start(k) for k in group]
+        pipeline.run_group(sessions)
+        for k, session in zip(group, sessions):
+            if session.status == "complete":
+                yield k, session
+            else:                                               # まとめて作れなかった曲は、1 本ずつ作り直す
+                print(f"{k + 1} 本目: まとめて作れませんでした ({trouble(session)})。1 本だけで作り直します", flush=True)
+                forget(session)
+                waiting.append(k)
+                at_once = 1
+    for k in waiting:
+        session = start(k)
+        pipeline.run(session)
+        yield k, session
+
+
+def trouble(session) -> str:
+    return " / ".join(str(e.get("message")) for e in session.events if e["event"] == "error") or session.status
+
+
+def forget(session) -> None:
+    """途中経過を消す。"""
+    for f in session.directory.iterdir():
+        f.unlink()
+    session.directory.rmdir()
+
+
 def generate(a) -> None:
     import numpy as np
     from transformers import AutoTokenizer
@@ -176,51 +227,59 @@ def generate(a) -> None:
                                                   f"--target={models / 'lm-int8'}"]))
     base = HERE / "work" / f"fs_{a.task}"
     base.mkdir(parents=True, exist_ok=True)
+    songs = [(name, plan, style, seed) for (name, plan), style in getattr(a, "jobs", None) or [(p, s) for p in plans for s in a.styles] for seed in a.seeds]
+
+    def start(k: int) -> Session:
+        _, plan, style, seed = songs[k]
+        caption = STYLES[style]
+        options = validate_options(dict(caption=caption, lyrics=plan["lyrics"], seed=seed, duration=plan["seconds"] + 4,
+                                        abc=True, music=True, sampler="ab3", steps=15, cfg_scale=1, fixed_window=True,
+                                        streaming=True))
+        fields = {"bpm": plan["tempo"], "caption": caption, "duration": round(plan["seconds"]),
+                  "keyscale": plan["key_name"], "language": "ja", "timesignature": "4"}
+        written = "<think>\n" + "".join(f"{key}: {v}\n" for key, v in fields.items()) + "</think>"
+        chat = contract.build_chat_prompt(contract.prepare_user_prompt(caption, plan["lyrics"])
+                                          + "\n\n# Reference\nnone\nuse_abc: true")
+        prefix = tokenizer.encode(chat + written + "\n<abc>\n" + plan["score"] + "\n</abc>\n\n", add_special_tokens=False)
+        session = Session(base, options)
+        session.state = {
+            "stage": "music", "prefix": prefix, "ids": [], "music_tokens": [], "plan": written, "metadata": fields,
+            "condition": {"caption": caption, "lyrics": plan["lyrics"], "duration_seconds": plan["seconds"],
+                          "bpm": plan["tempo"], "timesignature": "4", "keyscale": plan["key_name"],
+                          "vocal_language": "ja", "caption_source": "cot"}}
+        return session
+
+    def finish(k: int, session: Session) -> None:
+        """できた曲の音量をそろえて書き出す (CPU で 3 秒)。途中経過は要らないので消す。"""
+        name, plan, style, seed = songs[k]
+        out = base / f"{name}{style}_{seed}"
+        out.mkdir(exist_ok=True)
+        audio = np.array(committed_pcm(session.pcm))            # 開いたままだと途中経過を消せない
+        peak = float(np.abs(audio).max())
+        audio /= max(1.0, peak)                                 # 1 を超えた波形をそのまま書くと音が割れる
+        write_wav(audio, out / "music.wav")
+        (out / "score.abc").write_text(plan["score"], encoding="utf-8")
+        (out / "layout.json").write_text(json.dumps({**plan, "style": style, "seed": seed, "caption": STYLES[style]}, ensure_ascii=False), encoding="utf-8")
+        forget(session)
+        print(f"{out.name}: {len(audio) / 48000:.1f} s of music, peak {peak:.2f} ({time.time() - began:.0f}s)\n", end="", flush=True)
+
+    together = len(songs) > 1 and os.environ.get("FLASH_TOGETHER") != "0"
+    os.environ["ACEMUSIC_NANOVLLM_LANES"] = str(min(len(songs), AT_ONCE) if together else 1)
     with Lease():
-        started = time.time()
-        pipeline = Pipeline(commands, base / "logs", quiet=True)
-        print(f"models loaded in {time.time() - started:.0f}s", flush=True)
-        try:
-            for (name, plan), style in getattr(a, "jobs", None) or [(p, s) for p in plans for s in a.styles]:
-                for seed in a.seeds:
-                    t0 = time.time()
-                    caption = STYLES[style]
-                    options = validate_options(dict(caption=caption, lyrics=plan["lyrics"], seed=seed, duration=plan["seconds"] + 4,
-                                                    abc=True, music=True, sampler="ab3", steps=15, cfg_scale=1, fixed_window=True,
-                                                    streaming=True))
-                    fields = {"bpm": plan["tempo"], "caption": caption, "duration": round(plan["seconds"]),
-                              "keyscale": plan["key_name"], "language": "ja", "timesignature": "4"}
-                    written = "<think>\n" + "".join(f"{k}: {v}\n" for k, v in fields.items()) + "</think>"
-                    chat = contract.build_chat_prompt(contract.prepare_user_prompt(caption, plan["lyrics"])
-                                                      + "\n\n# Reference\nnone\nuse_abc: true")
-                    prefix = tokenizer.encode(chat + written + "\n<abc>\n" + plan["score"] + "\n</abc>\n\n", add_special_tokens=False)
-                    session = Session(base, options)
-                    session.state = {
-                        "stage": "music", "prefix": prefix, "ids": [], "music_tokens": [], "plan": written, "metadata": fields,
-                        "condition": {"caption": caption, "lyrics": plan["lyrics"], "duration_seconds": plan["seconds"],
-                                      "bpm": plan["tempo"], "timesignature": "4", "keyscale": plan["key_name"],
-                                      "vocal_language": "ja", "caption_source": "cot"}}
-                    pipeline.run(session)
-                    if session.status != "complete":
-                        errors = [e.get("message") for e in session.events if e["event"] == "error"]
-                        print(f"{style}_{seed}: {session.status} {errors}", flush=True)
-                        continue
-                    out = base / f"{name}{style}_{seed}"
-                    out.mkdir(exist_ok=True)
-                    audio = np.array(committed_pcm(session.pcm))    # 開いたままだと途中経過を消せない
-                    peak = float(np.abs(audio).max())
-                    audio /= max(1.0, peak)                         # 1 を超えた波形をそのまま書くと音が割れる
-                    write_wav(audio, out / "music.wav")
-                    (out / "score.abc").write_text(plan["score"], encoding="utf-8")
-                    (out / "layout.json").write_text(json.dumps({**plan, "style": style, "seed": seed, "caption": caption},
-                                                                ensure_ascii=False), encoding="utf-8")
-                    print(f"{out.name}: {len(audio) / 48000:.1f} s of music in {time.time() - t0:.0f}s, "
-                          f"peak {peak:.2f}", flush=True)
-                    for f in session.directory.iterdir():       # 途中経過は要らない
-                        f.unlink()
-                    session.directory.rmdir()
-        finally:
-            pipeline.close()
+        began = time.time()
+        pipeline = (write_first(Pipeline) if together else Pipeline)(commands, base / "logs", quiet=True)
+        with ThreadPoolExecutor(3) as pool:                     # 書き出しは 3 本ずつ、裏で行う。GPU はそのあいだに次の曲か片づけに進む
+            saved = []
+            try:
+                for k, session in sing(pipeline, start, len(songs)):
+                    if session.status == "complete":
+                        saved.append(pool.submit(finish, k, session))
+                    else:
+                        print(f"{songs[k][2]}_{songs[k][3]}: {session.status} {trouble(session)}", flush=True)
+            finally:
+                pipeline.close()
+            for one in saved:
+                one.result()                                    # 書き出しで起きた失敗を、ここで伝える
 
 
 if __name__ == "__main__":

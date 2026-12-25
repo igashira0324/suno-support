@@ -2,3 +2,6 @@
 # so batch scripts must always be checked out with CRLF line endings.
 *.bat text eol=crlf
 *.cmd text eol=crlf
+
+# A patch must keep its line endings byte for byte: with CRLF, git apply refuses it.
+*.patch -text

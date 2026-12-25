@@ -134,6 +134,8 @@ def main() -> None:
         if not ok:
             raise SystemExit(said)
         h.disable_tqdm = True
+        from dit_speed import speed_up                          # 同じ計算を、GPU に合う順番で行う (1 回 940 → 800 ミリ秒。ACE_DIT_SPEED=0 で元のまま)
+        speed_up(h.model.decoder)
         lyrics = "[Instrumental]" if a.mode in ("band", "layer") and not a.kana else tagged_lyrics(plan, a.kana, words.get("kana" if a.kana else "lyrics"), {int(k): v for k, v in (m.split("=", 1) for m in a.moods)})
         meta = {"bpm": round(plan["tempo"]), "timesignature": "4", "keyscale": plan["key_name"].replace("♭", "b"),
                 "duration": n / SR}
@@ -170,10 +172,12 @@ def main() -> None:
         for start in a.start:
             for guidance in (a.guidance if a.model == "base" else [1.0]):
                 for seed in a.seeds:
+                    torch.cuda.empty_cache()                    # 使い終わったメモリーを返す。ためたままだと 10.6 GB を持ち続け、画面の分と合わせて GPU からあふれる (あふれると 1 本 24 → 62 秒)
                     t0 = time.time()
                     rest = start if a.rest is None else min(a.rest, start)
                     latents = sample(h.model, a.model, clean, enc, enc_mask, context, start, noise_levels(plan, clean.shape[1], start, rest),
                                      a.steps, a.shift, guidance, seed)
+                    torch.cuda.empty_cache()
                     with torch.inference_mode():
                         wav = h.tiled_decode(latents.transpose(1, 2).to(h.vae.dtype)).float().cpu()[0]
                     name = f"{a.mode}_{a.model}_{a.voice}_t{start:.2f}" + (f"_r{rest:.2f}" if rest != start else "") + (

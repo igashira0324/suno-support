@@ -8,7 +8,7 @@
     server/venv make_song.py <曲> --stop                  別の窓や裏で動いているものを止める (続きから始められる)
 
 <曲> は英数字の名前。歌詞は [Verse 1] [Chorus] のような見出しで区切り、歌い出しの時刻を [Verse 1 @0:15] のように書いておける。
-4 分の曲で 45 分ほど、コーラスなしなら 25 分ほど (RTX 3060)。GPU の工程と CPU の工程を 1 つずつ同時に進める。工程の決まり・合格線・直し方は HARNESS.md。
+4 分の曲で 30 分ほど、コーラスなしなら 22 分ほど (RTX 3060)。GPU の工程と CPU の工程を 1 つずつ同時に進める。工程の決まり・合格線・直し方は HARNESS.md。
 
   版 (VERSIONS) は、歌い回しと言葉の置き方だけが違う。どれを標準にするかは DEFAULT_VERSION の 1 か所で決まる
   工程ごとに work/<曲>/_steps/<工程>.json (使ったコマンド・元にした工程・時間) と <工程>.log を残す。止まっても、続きから始められる
@@ -41,6 +41,7 @@ ACESTEP = ROOT / "ace-step" / ".venv" / "Scripts" / "python.exe"
 VOICES = ROOT / "diffsinger" / "voices"           # 声の見本 (lead・alto・soprano)。作り方は HARNESS.md
 OUTPUTS = ROOT / "outputs" / "song_vocal"
 CORES = 8                                         # 使う論理コアの数。残りは、ほかの作業のために空けておく
+GPU_CORES = 12                                    # GPU の工程は、あと 4 つ使える。並んで動く歌声合成などとコアを取り合うと、モデルの読み込みが 25 秒から 47 秒に延び、GPU が待つことになる
 BELOW_NORMAL, NO_WINDOW = 0x4000, 0x08000000
 WANTED = "wanted.json"                            # 最後に頼まれた版。途中で止まった曲を、続きから始めるとき用
 STOP = "stop"                                     # このファイルができたら止まる (--stop)
@@ -219,27 +220,27 @@ def steps_of(task: str, version: int = DEFAULT_VERSION, chorus: bool = True) -> 
                     *(py("tune.py", task, n + x, "--out", n + x + "t", "--least", 0.4) for x in "AB"))
 
         steps += [
-            Step(f"choir_{rule}", "コーラスを歌う (アルト・ソプラノを 3 回ずつ)", "gpu", 14.0,
+            Step(f"choir_{rule}", "コーラスを歌う (アルト・ソプラノを 3 回ずつ)", "gpu", 5.0,
                  one((str(FLASH), "-X", "utf8", str(HERE / "flash_lead.py"), "sing", task, "--score", f"low_{rule}", f"high_{rule}", "--name", rule, rule,
                       "--styles", "alto", "soprano", "--seeds", "1", "2", "3")), (f"parts_{rule}",), tuple(sung_in / n / "music.wav" for n in choir), 9500),
-            Step(f"unmix_{rule}", "コーラスの声だけを取り出す", "gpu", 3.3, one(py("flash_lead.py", "split", task, *choir)), (f"choir_{rule}",), tuple(sung_in / n / "vocals.wav" for n in choir), 6000),
+            Step(f"unmix_{rule}", "コーラスの声だけを取り出す", "gpu", 1.9, one(py("flash_lead.py", "split", task, *choir)), (f"choir_{rule}",), tuple(sung_in / n / "vocals.wav" for n in choir), 6000),
             Step(f"fit_{rule}", "コーラスを曲の拍に合わせる", "cpu", 1.8, tuple((py("flash_lead.py", "fit", task, *choir[k::2]),) for k in (0, 1)), (f"unmix_{rule}",),
                  tuple(sung_in / n / "vocal.wav" for n in choir)),
             Step(f"hear_{rule}", "コーラスの言葉を確かめる", "gpu", 1.2, one(old("flash_words.py", task, *choir)), (f"fit_{rule}",), tuple(sung_in / n / "words.json" for n in choir), 5000),
             Step(f"pick_{rule}", "コーラスを選んで、外れた音を直す", "cpu", 4.2, tuple(choose_takes(part) for part in ("alto", "soprano")), (f"hear_{rule}",),
                  tuple(sung_in / f"{rule}_{part}{x}t" / "vocal.wav" for part in ("alto", "soprano") for x in "AB")),
-            Step(f"clean_{rule}", "コーラスの雑音を取る", "gpu", 7.0,
+            Step(f"clean_{rule}", "コーラスの雑音を取る", "gpu", 4.5,
                  one(*(old("voice_swap.py", task, "--of", f"{rule}_{part}{x}t", "--like", VOICES / f"{part}.wav", "--out", f"{rule}_{part}{x}v", "--steps", 50) for part in ("alto", "soprano") for x in "AB")),
                  (f"pick_{rule}",), tuple(sung_in / f"{rule}_{part}{x}v" / "vocal.wav" for part in ("alto", "soprano") for x in "AB"), 6000),
         ]
     steps += [
-        Step(f"voice_{tail}", "主役の声に変える", "gpu", 2.7, one(old("voice_swap.py", task, "--of", f"ds_{tail}", "--like", VOICES / "lead.wav", "--out", f"vc_{tail}", "--steps", 50)),
+        Step(f"voice_{tail}", "主役の声に変える", "gpu", 2.3, one(old("voice_swap.py", task, "--of", f"ds_{tail}", "--like", VOICES / "lead.wav", "--out", f"vc_{tail}", "--steps", 50)),
              (f"sing_{tail}",), (sung_in / f"vc_{tail}" / "vocal.wav",), 6000),
-        Step(f"takes_{tail}", "伴奏を聞きながら歌い直す (8 回)", "gpu", 6.7,
+        Step(f"takes_{tail}", "伴奏を聞きながら歌い直す (8 回)", "gpu", 5.5,
              one((str(ACESTEP), "-X", "utf8", str(HERE / "rerender.py"), task, "--kana", "--mode", "voice", "--model", "base", "--voice", f"vc_{tail}", "--start", "0.65", "0.72",
                   "--steps", "24", "--seeds", "1", "2", "3", "4", *(("--caption", caption) if caption else ()))),
              (f"voice_{tail}",), tuple(work / t / "render.wav" for t in takes), 9500),
-        Step(f"comp_{tail}", "行ごとに、いちばん良い歌を選んでつなぐ", "gpu", 1.8, one(py("comp.py", task, *takes, "--out", f"comp_{tail}")), (f"takes_{tail}",),
+        Step(f"comp_{tail}", "行ごとに、いちばん良い歌を選んでつなぐ", "gpu", 1.6, one(py("comp.py", task, *takes, "--out", f"comp_{tail}")), (f"takes_{tail}",),
              (work / f"comp_{tail}" / "render.wav", work / f"comp_{tail}" / "judge.json"), 5000),
         Step(f"more_{tail}", "残った誤りを確かめ、あれば歌い直しを足す", "gpu", 4.0,                    # GPU の空きは、歌い直すときだけ中で待つ
              one(py("more_takes.py", task, "--of", f"comp_{tail}", "--out", f"best_{tail}", *(("--caption", caption) if caption else ()))), (f"comp_{tail}",),
@@ -247,9 +248,9 @@ def steps_of(task: str, version: int = DEFAULT_VERSION, chorus: bool = True) -> 
     ]
     name = out_name(version, chorus)
     steps += [
-        Step(f"mix_{name}", "音量を整えて混ぜる", "cpu", 2.4,
+        Step(f"mix_{name}", "音量を整えて混ぜる", "gpu", 1.0,                                               # 混ぜるのは CPU だが、声の高さを読むのは GPU のほうがずっと早い
              one(py("balance.py", task, "mix", "--score", lead, "--voice", f"best_{tail}", *(("--choir", rule) if chorus else ()), "--out", name, "--phrase", v.phrase)),
-             (f"more_{tail}",) + ((f"clean_{rule}",) if chorus else ()), (work / name / "render.wav", work / name / "balance.json")),
+             (f"more_{tail}",) + ((f"clean_{rule}",) if chorus else ()), (work / name / "render.wav", work / name / "balance.json"), 5000),
         Step(f"check_{name}", "できを確かめる", "cpu", 0.4, one(py("check_song.py", task, name, "--score", lead)), (f"mix_{name}",), (work / name / "check.json",)),
     ]
     return steps
@@ -484,9 +485,10 @@ class Runner:
             env["CUDA_VISIBLE_DEVICES"] = "-1"                  # 空の値では、Windows では GPU が見えたままになる
         elif self.gpu:
             env["VOCAL_ADD_GPU_HELD"] = "1"
-        for command in chain:
+        for k, command in enumerate(chain):
             if self.stopped.is_set():
                 raise Stopped()
+            env["VOCAL_ADD_NEXT"] = json.dumps(chain[k + 1:])   # このあと続けて動かすもの。voice_swap.py は、同じ仕事をまとめて済ませる
             with open(log, "a", encoding="utf-8") as f:
                 f.write("$ " + shown(command) + "\n")
                 f.flush()
@@ -497,8 +499,9 @@ class Runner:
                 if self.stopped.is_set():                       # 起動しているあいだに止められた
                     kill_tree(child)
                 try:
-                    if (os.cpu_count() or 1) > CORES:
-                        psutil.Process(child.pid).cpu_affinity(list(range(CORES)))
+                    cores = GPU_CORES if step.lane == "gpu" else CORES
+                    if (os.cpu_count() or 1) > cores:
+                        psutil.Process(child.pid).cpu_affinity(list(range(cores)))
                 except psutil.Error:
                     pass
                 code = child.wait()
