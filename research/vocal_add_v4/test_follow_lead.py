@@ -5,7 +5,7 @@ from typing import Optional
 
 import numpy as np
 
-from follow_lead import EASY, RULES, SAFE, V3, Grid, agree, as_played, blocks_of, breaths, bridged, clock, corrected, gentle, level_out, matched, place, registers, rounds, same_songs, settle, spread, syllables
+from follow_lead import EASY, RULES, SAFE, V3, Grid, agree, as_played, blocks_of, breaths, bridged, clock, corrected, gentle, level_out, matched, place, registers, ring, rounds, same_keys, same_songs, settle, spread, stays, syllables
 from harmony import second_voice
 from piano_level import HIGH, LOW, Sound
 
@@ -369,6 +369,66 @@ class FollowLead(unittest.TestCase):
         row = [line("あさがきた", "あさが|きた|")]
         self.assertTrue(any(u["word"] for u in syllables(row)))
         self.assertFalse(any(u["word"] or u["pause"] or u["same"] for u in syllables(row, RULES["loose"].words)))
+
+
+class Flow(unittest.TestCase):
+    """歌をつなげる置き方 (--rule flow)。"""
+    FAST = 0.075                                                              # 200 BPM の 16 分 (秒)
+
+    def sing(self, rule: str, times: int = 3) -> tuple:
+        """のびやかな旋律。2 小節に 6 音で、休みがない。行は 6 文字。返すのは (文字, 割り当て, 音の頭)"""
+        one, starts, at = {}, [], 0
+        for _ in range(times):
+            for n, q in ((6, 72), (6, 74), (4, 76), (6, 77), (6, 76), (4, 74)):
+                starts.append(at)
+                one.update({u: q for u in range(at, at + n)})
+                at += n
+        units, planned = syllables([line("さかなのあさ", "さかなの|あさ|")] * times), [32 * k for k in range(times)]
+        breath = breaths(planned, 32 * times, self.FAST, RULES[rule].flow)
+        return units, settle(units, one, set(starts), planned, 0, 32 * times, 32 * times, False, False, RULES[rule], breath, unit=self.FAST)[1], starts
+
+    def test_a_fast_song_with_long_notes_is_not_rushed(self):
+        """200 BPM の付点 8 分は 0.45 秒。16 分の数で数えると、のばしすぎに見えて、言葉を詰めて歌い終え、残りの旋律のあいだ黙っていた (曲 5 のサビ)。"""
+        rests, kept = {}, {}
+        for rule in ("words", "flow"):
+            units, got, starts = self.sing(rule)
+            kept[rule] = sum(u in starts for u, _ in got) / len(got)                            # 主旋律の音の頭で歌い始める文字
+            rests[rule] = [b[0] - a[1] for s, a, b in zip(units[1:], got, got[1:]) if s["first"]]
+        self.assertGreater(max(rests["words"]), 4)
+        self.assertLessEqual(max(rests["flow"]), 3)
+        self.assertGreater(kept["flow"], max(0.8, kept["words"]))
+
+    def test_a_breath_is_still_taken(self):
+        units, got, _ = self.sing("flow", 4)
+        self.assertEqual(breaths([0, 32, 64, 96], 128, self.FAST, True), (3, {2}))
+        self.assertGreaterEqual(next(b[0] - a[1] for s, a, b in zip(units[1:], got, got[1:]) if s["first"] and s["line"] == 2), 3)
+        self.assertEqual(breaths([0, 32, 64, 96], 128, 0.125, True), (2, {1, 2, 3}))             # ゆっくりした曲でも、続けて歌うのは 6 秒まで
+
+    def test_the_last_syllable_waits_through_a_pickup(self):
+        """行の終わりぎわに一瞬だけ動く音へは、ついていかない。長く動くなら、ついていく。"""
+        tune = {**dict.fromkeys(range(0, 6), 72), **dict.fromkeys(range(6, 12), 74)}
+        self.assertEqual([stays(0, v, tune, self.FAST) for v in (6, 8, 9)], [6, 6, 9])
+        self.assertEqual(stays(0, 7, tune, 0.25), 7)
+
+    def test_the_end_of_a_verse_rings(self):
+        """しばらく歌が無い所の前では、主旋律が同じ高さを打ち直すあいだ、のばし続ける。違う音へ進むなら、短すぎない所まで。次の歌の前には息を残す。"""
+        same, moves = dict.fromkeys(range(0, 60), 69), {**dict.fromkeys(range(0, 6), 69), **dict.fromkeys(range(6, 60), 72)}
+        self.assertEqual(ring(0, 6, same, 60, self.FAST), 29)
+        self.assertEqual(ring(0, 6, moves, 60, self.FAST), 16)
+        self.assertEqual(ring(0, 6, same, 10, self.FAST), 10)
+        self.assertEqual(ring(0, 6, same, 4, self.FAST), 6)
+
+    def test_the_same_tune_read_in_another_key_is_one_tune(self):
+        """和音から読んだ調だけが違って、鳴っている旋律は同じサビ。"""
+        rows = [line("さかなをやいた", "さかなを|やいた|")]
+        p = plan([(0, 2, 0, rows), (2, 2, 5, rows), (4, 2, 5, rows)])
+        grid, tune = Grid(p), [72, 74, 76, 77, 79, 77, 76, 74]
+        notes = spread(melody(tune) + melody(tune, 2) + melody([q + 1 + k % 3 for k, q in enumerate(tune)], 4), grid)
+        blocks = blocks_of(p, grid)
+        self.assertEqual(len(same_songs(blocks, notes)), 3)
+        same_keys(blocks, notes)
+        self.assertEqual([b["transpose"] for b in blocks], [0, 0, 5])
+        self.assertEqual([len(g) for g in same_songs(blocks, notes)], [2, 1])
 
 
 class Silence(unittest.TestCase):

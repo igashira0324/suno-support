@@ -3,10 +3,12 @@
 
     server/venv more_takes.py <曲> --of comp_words_e --out best_words_e [--seeds 5 6 7 8] [--caption "…"]
 
-1. 言葉の誤りなら、まず、いまあるテイクから選び直す (1 分)。はじめの選び方は聞き取りモデルを 1 つしか使わないので、もう 1 つが聞き違える行を選んでいることがある
+1. 言葉の誤りか外れた音なら、まず、いまあるテイクから選び直す (1 分)。はじめの選び方は、聞き取りモデルを 1 つしか使わず、外れた音の数も見ていない
+   外れた音が線を超えているあいだは、どの選び直しでも、その数を減点する (MISS)。いつも減点すると、言葉の誤りが少し増える (10 件で試して、2 件が言葉の線を超えた)
 2. それでも残っていたら、歌い直しを足して、全部から選び直す (8 本で 6 分ほど)。足すのは同じ設定で、種だけを変えたもの。良かった行はそのまま残る
 3. 雑音が残ったら、深めの (元の声から、より離れる) 歌い直しを足して、選び直す (4 分ほど)。低く短い音の続く速い曲で起きる。深いほど雑音は減るが、音程が外れるので、良い行だけを使う
 4. 雑音だけがまだ残ったら、雑音を 2 倍重く見て、もう一度だけ選び直す (1 分)。言葉と音程に余裕があるとき
+5. 言葉を直したせいで、外れた音だけが残ったら、その数を減点して、もう一度だけ選び直す (1 分)
 どれも、2 つの聞き取りモデルの両方で正しく聞こえる行を選ぶ。良くならなかったときは、前のほうを使う。
 出力: work/<曲>/<out>/{render.wav, job.json, judge.json, more.json}
 """
@@ -27,6 +29,7 @@ ROOT = HERE.parents[1]
 sys.path[:0] = [str(HERE), str(HERE.parent / "vocal_add_v3"), str(ROOT / "server")]
 ACESTEP = ROOT / "ace-step" / ".venv" / "Scripts" / "python.exe"
 DEEP = 0.80                                                          # 深めの歌い直しの始め方 (ふだんは 0.65 と 0.72)。0.76 では雑音がほとんど減らず、0.88 では旋律も言葉も崩れる
+MISS = 0.1                                                           # 外れた音 1 つの減点。曲 5 で 19 → 8 音、言葉の誤りは 0.6・0.8 → 0.8・0.8 %
 BY_TAKE = ("words", "noise", "flips", "pitch", "mute", "phrase")      # テイクを替えれば直るかもしれないもの。旋律と息継ぎは、楽譜で決まる
 
 
@@ -77,10 +80,14 @@ def main() -> None:
     a = ap.parse_args()
     base = HERE / "work" / a.task
     takes, rows = read(base / a.of / "job.json")["takes"], check_voice(a.task, a.of)
+    counted = False                                                     # 最後の選び直しで、外れた音の数を減点したか
     kept = {"used": a.of, "added": [], "tried": [{"name": a.of, "takes": len(takes), "checks": rows}]}
 
     def choose(name: str, *weights: str) -> List[dict]:
         """いまの takes から選び直す。返すのは、使うほうの検査の答え。"""
+        nonlocal counted
+        counted = any(r["key"] == "pitch" for r in left_over(rows))
+        weights = (*weights, *(("--miss", str(MISS)) if counted else ()))
         subprocess.run([sys.executable, "-X", "utf8", "-W", "ignore", str(HERE / "comp.py"), a.task, *takes, "--out", name, "--pick", *WORDS, *weights], check=True)
         now = check_voice(a.task, name)
         kept["tried"].append({"name": name, "takes": len(takes), "checks": now})
@@ -91,7 +98,7 @@ def main() -> None:
         return now if better else rows
 
     print("直したい所: " + said(left_over(rows)) if left_over(rows) else "直したい所はありません。そのまま使います", flush=True)
-    if any(r["key"] == "words" for r in left_over(rows)):
+    if any(r["key"] in ("words", "pitch") for r in left_over(rows)):
         rows = choose(a.out + "_again")
     if left_over(rows):
         kept["added"] = sing_again(a.task, takes, a.seeds, a.caption)
@@ -103,6 +110,8 @@ def main() -> None:
         rows = choose(a.out + "_deep")
     if [r["key"] for r in left_over(rows)] == ["noise"]:
         rows = choose(a.out + "_quiet", "--noise", "1.0")
+    if [r["key"] for r in left_over(rows)] == ["pitch"] and not counted:
+        rows = choose(a.out + "_tune")
     into = base / a.out
     into.mkdir(parents=True, exist_ok=True)
     for name in ("render.wav", "job.json", "judge.json", "render.f0.npy"):                  # 高さの読み取りは、写した WAV より新しくないと使われないので最後に写す

@@ -192,6 +192,13 @@ class Pitch(unittest.TestCase):
         self.assertAlmostEqual(check_song.right_notes(same, sung, 100, notes), 2 / 3)
         self.assertEqual(check_song.right_notes(same, sung, 100, []), 0.0)
 
+    def test_the_melody_left_unsung_between_lines(self):
+        """行のあいだで、旋律が鳴っているのに黙っている時間。旋律も休んでいる所と、2 行しかない区間は数えない。"""
+        sung = [note(1, 0.0, 1.0), note(2, 2.0, 3.0), note(3, 4.0, 5.0)]
+        found = check_song.unsung([{"label": "サビ", "notes": sung}, {"label": "短い", "notes": sung[:2]}], [(0.0, 1.8, 60), (3.0, 3.2, 62), (4.0, 9.0, 64)])
+        self.assertEqual([(round(share, 3), begin, label) for share, begin, label, _ in found], [(0.2, 0.0, "サビ")])
+        self.assertEqual([(t, round(m, 2)) for t, m in found[0][3]], [(1.0, 0.8), (3.0, 0.2)])
+
     def test_a_voice_that_flips(self):
         self.assertEqual(check_song.flips(self.hz(60, 62, 64, 65), 100, self.notes), [])
         self.assertEqual([x[0] for x in check_song.flips(self.hz(60, 74, 64, 65), 100, self.notes)], [1])

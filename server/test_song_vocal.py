@@ -131,6 +131,17 @@ class Running(Case):
         self.assertEqual((seen[0].get("notice"), "もう歌が入っている" in seen[1]["notice"]), (None, True))         # 採譜が済んだら、すぐに知らせる
         self.assertEqual((end["status"], end["progress"], end["result"]["version"], end["result"]["ok"]), ("completed", 100, 5, True))
 
+    def test_waiting_for_memory_is_shown(self) -> None:
+        seen = []
+
+        def behave(r):
+            for waiting, more in ((True, ()), (True, (("c", "混ぜる", 1.0),)), (True, ()), (False, ())):
+                r.say({**self.event(running=[("b", "歌う", 1.0), *more]), "waiting": waiting})
+                seen.append(tasks["t1"]["stage"])
+        self.go(behave)
+        self.assertEqual(seen, [service.NO_ROOM, "歌う、混ぜる", service.NO_ROOM, "歌う"])
+        self.assertTrue(service.NO_ROOM.startswith(service.WAITING))
+
     def test_words_that_will_not_fit_are_told_before_the_long_steps(self) -> None:
         seen = []
 

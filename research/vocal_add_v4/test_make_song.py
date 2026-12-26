@@ -50,6 +50,7 @@ class Steps(Folder):
         keys = lambda v: {s.key for s in ms.steps_of("t", v)}  # noqa: E731
         self.assertTrue({"split", "read", "plan", "choose", "choir_loose", "clean_loose"} <= keys(3) & keys(4))
         self.assertTrue(keys(5).isdisjoint({"choir_loose", "sing_loose_e"}))
+        self.assertEqual(keys(6) & keys(5), {"split", "read", "plan", "choose"})                        # つなげる置き方は、楽譜から先が別
         self.assertFalse(any("choir" in k or "clean" in k for k in {s.key for s in ms.steps_of("t", 5, False)}))
 
     def test_new_words_redo_only_what_uses_them(self):
@@ -290,6 +291,39 @@ class Running(Folder):
         self.assertEqual((order, a.makes[0].read_text(), b.makes[0].read_text()), (["in a", "out"], "1 -", "- -1"))
 
 
+    def test_waits_as_long_for_memory_as_for_its_turn(self):
+        """順番を取らずに GPU を使うプログラムがいるときも、数分であきらめない。待っていることを知らせ、かかった時間には数えない。"""
+        import gpu_turn
+        a = self.step("a", "made.write_text('')", lane="gpu")._replace(room=6000)
+        run, asked, told = self.runner(a), [], []
+        real = run._chain
+
+        def chain(step, commands, log):
+            if "gpu_turn.py" in str(commands):
+                asked.append(commands[0][-2:])
+                told.append(run.waiting)
+                time.sleep(1.5)
+            else:
+                real(step, commands, log)
+        run._chain = chain
+        with mock.patch.object(gpu_turn, "free_mib", lambda: 1200):
+            run.run()
+        self.assertEqual((asked, told, run.waiting), ([("6000", str(ms.PATIENCE))], [True], False))
+        self.assertLess(next(e["seconds"] for e in self.said if e["what"] == "done"), 9)
+        self.assertIn("waiting", self.said[0])
+
+    def test_no_turn_when_the_instrumental_was_heard_before(self):
+        """前に分けた音と採譜を借りるだけなら、GPU がふさがっていても進む。"""
+        turns = []
+
+        def gpu(step):
+            turns.append(step.key)
+            raise AssertionError("順番を取りに行った")
+        run = self.runner(self.step("a", "made.write_text('')", lane="gpu")._replace(room=6000, spare=lambda: True), gpu=gpu)
+        run.run()
+        self.assertEqual((turns, self.said[-1]["what"]), ([], "done"))
+
+
 class Blocked(Folder):
     def test_only_if_a_gpu_step_is_left(self):
         """GPU を使う工程が済んでいれば、GPU が空いていなくても続きを作れる。"""
@@ -311,7 +345,7 @@ class Repairs(Folder):
         """answers = 検査の答え (はじめ、歌い直したあと)。返すのは more.json"""
         import check_song
         base = ms.HERE / "work" / "t"
-        for name in ("comp", "best_again", "best_all", "best_deep", "best_quiet"):
+        for name in ("comp", "best_again", "best_all", "best_deep", "best_quiet", "best_tune"):
             (base / name).mkdir(parents=True, exist_ok=True)
             for f in ("render.wav", "judge.json", "render.f0.npy"):
                 (base / name / f).write_text(name)
@@ -338,6 +372,18 @@ class Repairs(Folder):
         self.assertEqual((self.ran, self.kept), ([["t", "a", "b", "--out", "best_again", "--pick", "large-v3-turbo", "small"]], "best_again"))
         kept = self.used([self.row("words", False, 0.05)], [self.row("words", False, 0.03)], [self.row("words", False, 0.04)])
         self.assertEqual((self.ran[1], kept["used"], len(kept["tried"])), ([5, 6, 7, 8], "best_again", 3))                        # 足したほうが悪ければ、その前のものを使う
+
+    def test_notes_off_pitch_are_counted_only_while_they_fail(self):
+        """外れた音の数を減点するのは、線を超えているあいだだけ。言葉を直して外れた音だけが残ったら、もう一度だけ選び直す。"""
+        off, words = lambda value: self.row("pitch", False, value, 0.04), self.row("words", False, 0.05)
+        self.used([off(0.05)], [self.row("pitch", True)])                             # いまあるテイクで足りれば、歌い直さない
+        self.assertEqual((len(self.ran), self.ran[0][-2:], self.kept), (1, ["--miss", str(more_takes.MISS)], "best_again"))
+        self.used([words], [self.row("words", False, 0.04)], [off(0.05)], [self.row("pitch", True)])
+        self.assertEqual((len(self.ran), self.kept), (4, "best_tune"))
+        self.assertNotIn("--miss", self.ran[0] + self.ran[2])
+        self.assertIn("--miss", self.ran[3])
+        self.used([off(0.07)], [off(0.06)], [off(0.05)])                              # もう減点して選んだあとなら、同じことはくり返さない
+        self.assertEqual((len(self.ran), self.kept), (3, "best_all"))
 
     def test_keeps_the_first_if_the_second_is_not_better(self):
         self.used([self.row("phrase", False, 0.05)], [self.row("phrase", False, 0.05), self.row("flips", False, 1, 0)])

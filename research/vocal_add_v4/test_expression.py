@@ -281,6 +281,9 @@ class TuneTest(unittest.TestCase):
 class KeepClearTest(unittest.TestCase):
     def test_other_readings_of_the_same_word_are_not_errors(self):
         self.assertEqual(judge.kana_errors("からだのなか", "しんたいのなか"), 0)
+        self.assertEqual(judge.kana_errors("つるぎのまい", "けんのまい"), 0)
+        self.assertEqual(judge.kana_errors("ふえのね", "ふえのおと"), 0)
+        self.assertGreater(judge.kana_errors("ふえのこえ", "ふえのおと"), 0)
         self.assertEqual(judge.kana_errors("あめのあとも", "あめののちも"), 0)
         self.assertEqual(judge.kana_errors("はしっていく", "はしってゆく"), 0)
         self.assertEqual(judge.kana_errors("ありがとう", "ありまとま"), 2)

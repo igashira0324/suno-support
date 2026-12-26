@@ -3,7 +3,7 @@
     server/venv comp.py ov_xxxxxxxx テイク [テイク …] --out <名前> [--pick small [large-v3-turbo]]
 
 行ごとの点 = 言葉の誤り (かな 1 文字あたり、--pick のモデルの平均) + 音程の外れ (--pitch 倍) + 雑音が目立つ時間 (--noise 倍) + 言葉の途中ではっきり切れた所 (1 つにつき --cut)
-          + 声が裏返った所 (1 つにつき --flip) + 前の行と違うテイクに替える手間 (--stay)。
+          + 声が裏返った所 (1 つにつき --flip) + 外れた音 (1 つにつき --miss) + 前の行と違うテイクに替える手間 (--stay)。
 言葉の数字は、large-v3-turbo でも測り直して出す (選ぶのに使っていなければ、甘くならない数字)。つなぎ目は行と行のあいだの、いちばん静かな所 (50 ms で重ねる)。
 出力: work/<ov_…>/<out>/{render.wav, job.json}   (歌だけなら mixdown.py --voice にそのまま渡せる)
 """
@@ -63,14 +63,16 @@ def main() -> None:
     ap.add_argument("--noise", type=float, default=0.5, help="雑音が目立つ時間 (noise_check.py) の割合の重み")
     ap.add_argument("--cut", type=float, default=0.3, help="言葉の途中ではっきり切れた所 (phrase_check.py) 1 つの減点。かな 12 文字の行で、4 文字を聞き違えられるのと同じ")
     ap.add_argument("--flip", type=float, default=0.3, help="声が裏返った所 (check_song.flips) 1 つの減点。--pitch は音の頭と終わりを見ないので、短い音の裏返りはこちらで数える")
+    ap.add_argument("--miss", type=float, default=0.0, help="高さの中央値が半音の半分以上ずれた音 (check_song.off_notes) 1 つの減点。--pitch は時間の割合なので、短い音が丸ごと外れてもほとんど効かない")
     ap.add_argument("--stay", type=float, default=0.02, help="テイクを替えることへの減点。同じ元の声から作ったテイクは声が似ているので、小さくてよい")
+    ap.add_argument("--tight", type=float, default=0.10, help="行のあいだがこれ (秒) より短い所では、なるべくテイクを替えない (--stay の 5 倍)。歌がつながっている所で声が変わると、つなぎ目が聞こえる")
     ap.add_argument("--check", default="large-v3-turbo")
     a = ap.parse_args()
     import librosa  # noqa: F401    下で 2 つのスレッドが使う。初めての読み込みが重なると失敗することがあるので、先に 1 度だけ読む
     import soundfile as sf
     import torch  # noqa: F401
     import whisper  # noqa: F401
-    from check_song import flips, notes_in
+    from check_song import flips, notes_in, off_notes
     from f0_track import track
     from flash_song import Lease
     from noise_check import share_by_line
@@ -104,18 +106,20 @@ def main() -> None:
                    "off": {str(i): off_pitch(f0, rate, ns, before) for i, ns in lines.items()},
                    "noise": noisy[t].result() if mode == "voice" else dict.fromkeys(lines, 0.0),
                    "cut": clear_breaks(base / t / "render.wav", score) if mode == "voice" else {},
-                   "flip": Counter(line for line, *_ in flips(f0, rate, notes_in(score))) if mode == "voice" else {}}
+                   "flip": Counter(line for line, *_ in flips(f0, rate, notes_in(score))) if mode == "voice" else {},
+                   "miss": Counter(line for line, *_ in off_notes(f0, rate, notes_in(score))[0]) if mode == "voice" else {}}
     ids, pick = list(lines), "・".join(a.pick)
     cost = np.zeros((len(ids), len(a.takes)))
     for j, t in enumerate(a.takes):
         for i, lid in enumerate(ids):
             cost[i, j] = read[t]["wrong"][lid] + a.pitch * read[t]["off"][str(lid)] + a.noise * read[t]["noise"][lid] \
-                + a.cut * read[t]["cut"].get(lid, 0) + a.flip * read[t]["flip"].get(lid, 0)
+                + a.cut * read[t]["cut"].get(lid, 0) + a.flip * read[t]["flip"].get(lid, 0) + a.miss * read[t]["miss"].get(lid, 0)
         print(f"{t}: {pick} の誤り {100 * read[t]['cer']:.1f}%  音程の外れ {100 * np.mean(list(read[t]['off'].values())):.1f}%  雑音 {100 * np.mean(list(read[t]['noise'].values())):.0f}%  切れ {sum(read[t]['cut'].values())}  裏返り {sum(read[t]['flip'].values())}  点の平均 {cost[:, j].mean():.3f}", flush=True)
     best = cost[0] + 0.0
     back = []
     for i in range(1, len(ids)):
-        step = best[:, None] + a.stay * (1 - np.eye(len(a.takes)))
+        gap = min(x["start"] for x in lines[ids[i]]) - max(x["end"] for x in lines[ids[i - 1]])
+        step = best[:, None] + a.stay * (5 if gap < a.tight else 1) * (1 - np.eye(len(a.takes)))
         back.append(step.argmin(0))
         best = step.min(0) + cost[i]
     at = int(best.argmin())

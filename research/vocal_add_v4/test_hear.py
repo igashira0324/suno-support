@@ -81,6 +81,10 @@ class Kept(unittest.TestCase):
                 self.assertEqual((len(self.runs), (stems / "bass.wav").read_bytes()), (heard, self.audio.read_bytes()))
                 (stems / "lead.wav").write_bytes(b"made from the stems")
             self.assertFalse(hear.replaced(stems, self.audio))
+            self.assertTrue(hear.heard("one", "split") and hear.heard("one", "read"))         # 借りるだけなので、GPU の順番は要らない
+            self.audio.write_bytes(b"RIFF third")
+            self.assertFalse(hear.heard("one", "split") or hear.heard("one", "read"))
+            self.audio.write_bytes(b"RIFF other")
             (stems / hear.FROM).unlink()                                                       # 印のない、前に作ったものは、そのまま使う
             self.assertFalse(hear.replaced(stems, self.again))
             hear.split("one")

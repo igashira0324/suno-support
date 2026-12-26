@@ -47,6 +47,9 @@ def versions() -> List[Dict[str, Any]]:
     return [{"number": n, "title": v.title, "about": v.about, "default": n == make_song.DEFAULT_VERSION} for n, v in make_song.VERSIONS.items()]
 
 
+NO_ROOM = f"{WAITING}。空いたら自動で続けます。ほかのプログラムが、GPU のメモリーを使っています"
+
+
 def song_name(instrumental: Path, lyrics: str, caption: str) -> str:
     """同じ伴奏と歌詞なら、同じ名前。別の版を頼んだとき、共通の工程をやり直さずに済む。"""
     digest = hashlib.sha1(instrumental.read_bytes())
@@ -175,7 +178,9 @@ def show(entry: Dict[str, Any], steps: list, event: Dict[str, Any]) -> None:
         entry["notice"] = " ".join(filter(None, (notices(hear.HERE / "work" / entry["song"] / "_lead" / "sheetsage"), make_song.outlook(entry["song"], entry["version"]) if len(known) == 2 else "")))
     if event["what"] == "failed":
         entry["stage"] = f"「{event['title']}」で止まりました。動いているほかの工程が終わるのを待っています"
-    elif busy and not (len(busy) == 1 and str(entry.get("stage", "")).startswith(WAITING)):      # 1 つだけで、それが順番待ちなら、その知らせを残す
+    elif len(busy) == 1 and event.get("waiting"):
+        entry["stage"] = NO_ROOM
+    elif busy and not (len(busy) == 1 and str(entry.get("stage", "")).startswith(WAITING) and entry["stage"] != NO_ROOM):      # 1 つだけで、それが順番待ちなら、その知らせを残す
         entry["stage"] = "、".join(title for _, title, _ in event["running"])
 
 

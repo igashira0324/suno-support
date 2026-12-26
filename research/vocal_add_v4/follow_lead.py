@@ -56,9 +56,17 @@ class Rule(NamedTuple):
     whole: Optional[float]                       # 文節の途中の文字を、4 分音符 1 つにちょうど乗せる (None = 下の stretch と同じに数える)
     stretch: float                               # 文節の途中の文字を、付点 8 分より長くのばす (16 分 1 つごと)
     unsettled: float                             # 行を、フレーズが落ち着かない音で終える
+    flow: bool = False                           # 歌をつなげる。長さを秒で数え、旋律を歌わずに飛ばさず、行の終わりを次の行の手前までのばす
 
 
-RULES = {"words": Rule(True, 0.25, 0.20, 0.10, 0.50, 1.2), "loose": Rule(False, 0.40, 0.35, None, 0.30, 0.7)}
+RULES = {"words": Rule(True, 0.25, 0.20, 0.10, 0.50, 1.2), "loose": Rule(False, 0.40, 0.35, None, 0.30, 0.7), "flow": Rule(True, 0.25, 0.20, 0.05, 0.50, 1.2, True)}
+USUAL = 0.125                                    # flow で、のばす長さを数える目盛り (秒)。120 BPM の 16 分。200 BPM の付点 4 分は 0.45 秒で、のばしすぎではない
+ONE_NOTE = 0.65                                  # flow で、主旋律の 1 音にちょうど 1 文字を乗せるなら、のばしすぎと数えない長さ (秒)
+SKIP = 0.6                                       # flow で、行のあいだに歌わずに飛ばした主旋律の、1 音ごとの減点
+SLIP = 0.2                                       # flow で、行の終わりの文字を、主旋律が次へ動いたあとも同じ高さでのばすこと (stays) の減点
+MOMENT = 0.2                                     # これ (秒) より短い動きは、一瞬の滑りに聞こえる (stays)
+JOIN = 0.15                                      # flow で、息を継がない行のあいだを、16 分 1 つ詰めるごとの減点
+HOLD, REACH = 2.2, 1.2                           # flow で、しばらく歌の無い所の前の、最後の文字の長さ (秒)。主旋律が同じ高さを打ち直すあいだは HOLD まで、違う音へ進む所では REACH まで
 
 
 def song_of(task: str) -> dict:
@@ -298,6 +306,14 @@ def same_songs(blocks: List[dict], notes: list) -> List[List[dict]]:
     return groups
 
 
+def same_keys(blocks: List[dict], notes: list) -> None:
+    """同じ歌詞の回で、書かれた調だけが違い、鳴っている主旋律は同じとき (和音から調を読み違えた) は、はじめの回の調で読む。そうしないと、同じ旋律なのに、回ごとに別の置き方になる。"""
+    for k, b in enumerate(blocks):
+        first = next((x for x in blocks[:k] if words_of(x) == words_of(b)), None)
+        if first and first["transpose"] != b["transpose"] and alike(first, b, notes) < SAME_TUNE <= alike(first, {**b, "transpose": first["transpose"]}, notes):
+            b["transpose"] = first["transpose"]
+
+
 def level_out(members: List[dict], notes: list) -> None:
     """同じ歌詞を、回によってオクターブを変えて弾いている曲がある (最後のサビだけ 1 オクターブ上など)。いちばん多い高さを基準に、違いを m["lift"] に書く。
     歌は、どの回も同じ高さで歌う。"""
@@ -378,25 +394,37 @@ def syllables(lines: List[dict], words: bool = True) -> List[dict]:
     return out
 
 
-def breaths(planned: List[int], size: int, unit: float) -> Tuple[int, Set[int]]:
+def breaths(planned: List[int], size: int, unit: float, flow: bool = False) -> Tuple[int, Set[int]]:
     """行のあいだの休みは 16 分いくつぶんか (8 分 1 つ以上で、BREATH 秒より長く) と、その前で必ず休む行。
     速い曲の旋律は、フレーズのあいだが 8 分休符 1 つしかないことが多い。毎回長く休むと旋律が崩れるので、続けて歌うのが RUN 秒を超える前に 1 度だけ、行を早めに切り上げて息を継ぐ。
-    8 分 1 つで足りる速さの曲では、どの行も同じに扱う。"""
+    8 分 1 つで足りる速さの曲では、どの行も同じに扱う。flow では、どの速さでも、息を継ぐ行を決める (ほかの行は、つなげて歌ってよい)。"""
     between, must, began, starts = max(2, int(np.ceil(BREATH / unit))), set(), planned[0], [*planned, size]
     for k in range(1, len(planned)):
-        if between > 2 and (starts[k + 1] - began) * unit > RUN:
+        if (between > 2 or flow) and (starts[k + 1] - began) * unit > RUN:
             must.add(k)
             began = planned[k]
     return between, must
 
 
+def stays(u: int, v: int, pitch: Dict[int, int], unit: float) -> int:
+    """行の終わりの文字 u〜v のうち、主旋律が動いても、前の高さのままのばすのはどこからか (無ければ v)。
+    終わりぎわに MOMENT 秒より短く次の音へ動くと、声が一瞬すべって切れたように聞こえる。旋律は次のフレーズへの助走なので、歌は前の音で待つ。"""
+    now = v
+    for k in range(v - 1, u, -1):
+        if (v - k) * unit >= MOMENT:
+            break
+        if pitch.get(k) != pitch.get(k - 1):
+            now = k
+    return now
+
+
 def place(units: List[dict], pitch: Dict[int, int], head: set, planned: List[int], low: int, high: int, free: bool = False,
           pin: Optional[Dict[int, int]] = None, rule: Rule = RULES["words"], gaps: Set[int] = frozenset(), between: int = 2, must: Set[int] = frozenset(),
-          busy: Set[int] = frozenset()) -> Tuple[float, List[Tuple[int, int]]]:
+          busy: Set[int] = frozenset(), unit: float = USUAL) -> Tuple[float, List[Tuple[int, int]]]:
     """1 かたまりぶん。返すのは (点, [(始まり, 終わり), …])。low〜high の外では歌わない。小さい点ほど良い。
     free = このあとしばらく歌がないので、最後の音は high を越えてのばしてよい。pin = 歌い始めを決め打ちする文字 {何文字目: 16 分の番号}。
     gaps = 前の音をのばしてつないだ、主旋律の短い休み (16 分の番号)。between = 行のあいだの休み、must = その前で必ず休む行 (breaths)。
-    busy = かたまりの頭より前で、主旋律が鳴っている所 (16 分の番号)"""
+    busy = かたまりの頭より前で、主旋律が鳴っている所 (16 分の番号)。unit = 16 分の長さ (秒。flow で使う)"""
     grid = [u for u in sorted(pitch) if low <= u < high]
     heads = sorted(head)
     here = {u: max((h for h in heads if h <= u), default=u) for u in grid}                 # その時に鳴っている音の頭
@@ -428,12 +456,12 @@ def place(units: List[dict], pitch: Dict[int, int], head: set, planned: List[int
 
     def held(s: dict, u: int, v: int) -> float:
         d = v - u
-        cost = {1: 2.6, 2: 0.0, 3: 0.35, 4: 0.0, 5: 0.25, 6: 0.15, 7: 0.4, 8: 0.4}.get(d, 0.4 + 0.25 * (d - 8))
+        cost = {1: 2.6, 2: 0.0, 3: 0.35, 4: 0.0, 5: 0.25, 6: 0.15, 7: 0.4, 8: 0.4}.get(d, 0.4 + 0.25 * (max(0.0, d * unit / USUAL - 8) if rule.flow else d - 8))
         if s["stop"]:
             cost += {1: 3.0, 2: 0.7, 3: 0.2}.get(d, 0.0)                      # っ の付く文字は、つまる間がいるので 4 分音符に
         elif d >= 4 and not s["end"]:
-            whole = rule.whole is not None and d == 4 and u in head and v == after[u]      # 4 分音符 1 つに 1 文字なら、旋律どおり
-            cost += rule.whole if whole else rule.stretch * (d - 3)           # それ以外で伸ばすのは、文節の終わりの文字 (「さかーなの」を避ける)
+            whole = rule.whole is not None and (d == 4 or rule.flow and d * unit <= ONE_NOTE) and u in head and v == after[u]      # 4 分音符 1 つに 1 文字なら、旋律どおり
+            cost += rule.whole if whole else rule.stretch * (max(0.0, d * unit / USUAL - 3) if rule.flow else d - 3)           # それ以外で伸ばすのは、文節の終わりの文字 (「さかーなの」を避ける)
         if s["kana"] == "ん":
             cost += {1: -1.6, 2: 0.0}.get(d, 0.5 * (d - 2))
         return cost + moves(u, v, s["end"])
@@ -452,6 +480,24 @@ def place(units: List[dict], pitch: Dict[int, int], head: set, planned: List[int
             return moves(u, stop, True), stop
         settled = any(here.get(k) in goals for k in range(u, stop))
         return {2: 0.9, 3: 0.5}.get(d, 0.0) + (0.0 if settled else rule.unsettled) + moves(u, stop, True), stop
+
+    def joined(p: int, u: int, li: int = -1, same: bool = False) -> Tuple[float, int]:
+        """flow の、行の最後の文字の終わり。主旋律が続くあいだ、次の行 (u から) の手前までのばす。返すのは (点, 終わり)。"""
+        lacking, ways = 2.0 if li in must or li < 0 else JOIN, []
+        for gap in range(0, between + 1):
+            limit = u - gap
+            if limit - p < 2 or gap < between and li < 0 or gap == 0 and (same or li in must):
+                continue
+            for stop in {limit, *(h for h in heads if p + 2 <= h < limit)}:
+                rest = next((k for k in range(p + 1, stop) if k not in pitch), stop)
+                stop = min(stop, max(rest, min(limit, p + 4)))
+                d = stop - p
+                settled = any(here.get(k) in goals for k in range(p, stop))
+                turn = stays(p, stop, pitch, unit)
+                slip = SLIP if turn < stop else 0.0
+                ways.append(({2: 0.9, 3: 0.5}.get(d, 0.0) + (0.0 if settled else 0.5 * rule.unsettled) + moves(p, turn, True) + slip
+                             + lacking * (between - gap) + SKIP * sum(stop <= h < u - between for h in heads), stop))
+        return min(ways, default=(9.0, max(p + 1, u - 1)))
 
     def opening(li: int, u: int) -> float:
         """行の始まり。フレーズの切れ目 (長い音のあと、または予定の小節の頭) から入る。フレーズの途中や、落ち着く音そのものからは始めない。
@@ -496,8 +542,11 @@ def place(units: List[dict], pitch: Dict[int, int], head: set, planned: List[int
                     if u - p < 3:
                         continue
                     lacking = 2.0 if s["line"] in must else 0.7                                            # 息継ぎの休みが、16 分 1 つ足りないごとの減点
-                    extra, stop = min((close(p, u - g)[0] + lacking * (between - g), close(p, u - g)[1]) for g in range(1, between + 1) if u - g > p)
-                    extra += skipped(stop, u)
+                    if rule.flow:
+                        extra, stop = joined(p, u, s["line"], len(s["phonemes"]) == 1 and s["phonemes"][0] == back["phonemes"][-1])
+                    else:
+                        extra, stop = min((close(p, u - g)[0] + lacking * (between - g), close(p, u - g)[1]) for g in range(1, between + 1) if u - g > p)
+                        extra += skipped(stop, u)
                 else:
                     if any(t not in pitch for t in range(p, u)):
                         continue
@@ -507,11 +556,12 @@ def place(units: List[dict], pitch: Dict[int, int], head: set, planned: List[int
                     pick = (c + extra, p, stop)
             if pick:
                 best[i][u] = (pick[0] + (opening(s["line"], u) if s["first"] else 0.0), pick[1], pick[2])
-    ends = {u: best[-1][u][0] + close(u, high)[0] for u in best[-1]}
+    finish = lambda u: joined(u, high + between) if rule.flow and not free else close(u, high)  # noqa: E731
+    ends = {u: best[-1][u][0] + finish(u)[0] for u in best[-1]}
     if not ends:
         return float("inf"), []
     u = min(ends, key=ends.get)
-    total, stop, out = ends[u], close(u, high)[1], []
+    total, stop, out = ends[u], finish(u)[1], []
     for row in reversed(best):
         out.append((u, stop))
         _, u, stop = row[u]
@@ -519,7 +569,7 @@ def place(units: List[dict], pitch: Dict[int, int], head: set, planned: List[int
 
 
 def settle(units: List[dict], one: Dict[int, int], strike: set, planned: List[int], low: int, high: int, size: int, again: bool, free: bool,
-           rule: Rule, breath: Tuple[int, Set[int]] = (2, frozenset()), busy: Set[int] = frozenset()) -> Optional[Tuple[float, List[Tuple[int, int]], int]]:
+           rule: Rule, breath: Tuple[int, Set[int]] = (2, frozenset()), busy: Set[int] = frozenset(), unit: float = USUAL) -> Optional[Tuple[float, List[Tuple[int, int]], int]]:
     """行の置き方を決める。返すのは (点, 置き方, つないだ休みの長さ)。again = 続けてもう 1 回歌うので、次の歌い始めまでに終える。
     4 分休符までの休みは、いつもつなぐ。もっと長い休みは、つながないと早口になる (置けない) ときだけつないで、前の音の高さのまま歌う。"""
     near, ways, line = bridged(one, 4), [], None
@@ -529,14 +579,23 @@ def settle(units: List[dict], one: Dict[int, int], strike: set, planned: List[in
             continue
         line = bridged(one, rest)
         if again:
-            tries = [place(units, line, strike, planned, u, min(high, u + size - breath[0] + 1), rule=rule, gaps=gaps, between=breath[0], must=breath[1], busy=busy) for u in range(low, 17)]
+            tries = [place(units, line, strike, planned, u, min(high, u + size - breath[0] + 1), rule=rule, gaps=gaps, between=breath[0], must=breath[1], busy=busy, unit=unit) for u in range(low, 17)]
             tries = [t for t in tries if t[1] and t[1][-1][1] < t[1][0][0] + size]
         else:
-            tries = [t for t in [place(units, line, strike, planned, low, high, free and high == size, rule=rule, gaps=gaps, between=breath[0], must=breath[1], busy=busy)] if t[1]]
+            tries = [t for t in [place(units, line, strike, planned, low, high, free and high == size, rule=rule, gaps=gaps, between=breath[0], must=breath[1], busy=busy, unit=unit)] if t[1]]
         if tries:
             cost, got = min(tries, key=lambda t: t[0])
             ways.append((cost + IN_REST * sum(k not in near for u, v in got for k in range(u, v)), cost, got, rest))
     return min(ways, key=lambda w: w[0])[1:] if ways else None
+
+
+def ring(u: int, v: int, tune: Dict[int, int], room: int, unit: float) -> int:
+    """flow で、しばらく歌の無い所の前の、最後の文字の終わり。主旋律が同じ高さを打ち直しているあいだは、のばし続ける。
+    違う音へ進む所では、歌の終わりとして短すぎない長さ (REACH) まで、同じ高さのままのばす。room = ここまでなら、次の歌の前に息を継げる (16 分の番号)。"""
+    now, most = tune.get(v - 1), min(room, u + round(HOLD / unit))
+    while v < most and (tune.get(v) == now or v not in tune and any(tune.get(k) == now for k in range(v + 1, v + 3))):
+        v += 1
+    return max(v, min(room, u + round(REACH / unit)))
 
 
 def matched(parts: List[Tuple[str, float, List[dict]]], lead: list, grid: Grid, late: float) -> dict:
@@ -574,6 +633,8 @@ def main() -> None:
     grid = Grid(plan)
     notes = spread(raw, grid)
     blocks = blocks_of(plan, grid)
+    if rule.flow:
+        same_keys(blocks, notes)
     first, last = blocks[0]["at"] - BEFORE, blocks[-1]["at"] + blocks[-1]["size"] + 8
     sound = sound_of(a.stem or Path(song["stem"]), HERE / "work" / a.task / "_lead" / "levels.npz", np.array([grid.when(u) + late for u in range(first, last)]), first,
                      tuple(song["band"]))
@@ -590,7 +651,7 @@ def main() -> None:
         level_out(members, notes)
         one, strike = agree(members, notes, sound)
         units, size = syllables(members[0]["lines"], rule.words), members[0]["size"]
-        breath = breaths(members[0]["planned"], size, grid.unit)
+        breath = breaths(members[0]["planned"], size, grid.unit, rule.flow)
         taken = [(b["at"] + b["got"][0][0], b["at"] + b["got"][-1][1]) for b in blocks if "got" in b]
         low = max([-BEFORE] + [e - m["at"] + 1 for m in members for s, e in taken if s < m["at"]])
         high = min([size] + [s - m["at"] - 1 for m in members for s, e in taken if s > m["at"]]
@@ -600,7 +661,7 @@ def main() -> None:
         free = all(n is None or n["at"] + n["planned"][0] - m["at"] - size >= 8 for m, n in zip(blocks, blocks[1:] + [None]) if any(m is x for x in members))
         rings = [{k - m["at"] for u, v, _ in notes for k in range(u, v)} for m in members]
         busy = {u for u in range(-BEFORE - 1, 0) if 2 * sum(u in r for r in rings) >= len(members)}
-        settled = settle(units, one, strike, members[0]["planned"], low, high, size, again, free, rule, breath, busy)
+        settled = settle(units, one, strike, members[0]["planned"], low, high, size, again, free, rule, breath, busy, grid.unit)
         if settled is None:
             raise SystemExit(f"{plan['sections'][members[0]['section']]['label']}: 歌詞を主旋律に乗せられませんでした (文字が多すぎるか、旋律の無い所です)")
         cost, got, rest = settled
@@ -617,6 +678,17 @@ def main() -> None:
             here, then = b["pitch"][v - 1], lead.get(b["at"] + v, 0) - b["transpose"] - b["lift"]
             hold = then if abs(then - here) <= 2 else here
             b["got"], b["pitch"] = b["got"][:-1] + [(u, u + 6)], {**b["pitch"], **{k: hold for k in range(v, u + 6)}}
+        (u, v), last = b["got"][-1], b["pitch"].get(b["got"][-1][1] - 1)
+        if rule.flow and room >= 8 and last is not None:                       # 歌の終わりを、ぷつりと切らない
+            tune = {**{k - b["at"]: p - b["transpose"] - b["lift"] for k, p in lead.items() if v <= k - b["at"] < v + 99}, **{k: last for k in range(u, v)}}
+            tune = {k: last if (p - last) % 12 == 0 else p for k, p in tune.items()}
+            end = ring(u, v, tune, v + room - breaths([0], 0, grid.unit)[0] - 1, grid.unit)
+            b["got"], b["pitch"] = b["got"][:-1] + [(u, end)], {**b["pitch"], **{k: last for k in range(v, end)}}
+
+    for b in blocks if rule.flow else ():                                      # 行の終わりぎわに一瞬だけ動く所は、前の高さのままのばす
+        for (u, v), s, then in zip(b["got"], b["units"], b["units"][1:] + [{"first": True}]):
+            turn = stays(u, v, b["pitch"], grid.unit) if then["first"] else v
+            b["pitch"] = {**b["pitch"], **{k: b["pitch"][turn - 1] for k in range(turn, v)}}
 
     for b in blocks:                                                          # 1 文字のあいだに主旋律が動く所は、音を分ける
         b["parts"] = []

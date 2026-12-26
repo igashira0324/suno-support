@@ -34,6 +34,7 @@ OFF = 0.04                                       # 楽譜から半音の半分�
 MUTE = 0.02                                      # 声の出ていない音
 BUZZ = 18.0                                      # 6〜9 kHz の、倍音と間の差 (dB)。大きいほどブザーに近い
 BREATHLESS = 12.0                                # 息を継がずに続けて歌う長さ (秒)。人が楽に歌えるのは 10 秒ほどまで。認められた版は 5.3 秒、ほかの曲も 7.5 秒まで
+UNSUNG = 0.20                                    # 行のあいだで、主旋律は鳴っているのに歌が黙っている時間 (区間ごと)。認められた版は 13 % まで、「とぎれとぎれ」と言われたサビは 28 %
 LOUD, LOUD_ROOM, PEAK = -14.0, 0.5, -0.9         # LUFS、その幅、山 (dBFS)
 
 
@@ -103,6 +104,21 @@ def off_notes(f0: np.ndarray, rate: float, notes: List[dict]) -> Tuple[list, lis
     return off, mute
 
 
+def unsung(sections: List[dict], lead: Sequence[Tuple[float, float, int]]) -> List[Tuple[float, float, str, List[Tuple[float, float]]]]:
+    """区間ごとの、行のあいだで主旋律を歌わずに飛ばした時間の割合。[(割合, 始まり秒, 見出し, [(歌が止まる時刻, 飛ばした秒数), …長い順]), …]。3 行より少ない区間は、割合が大きく揺れるので見ない。"""
+    out = []
+    for s in sections:
+        lines: Dict[int, List[dict]] = {}
+        for n in s["notes"]:
+            lines.setdefault(n["line"], []).append(n)
+        rows = sorted((min(n["start"] for n in ns), max(n["end"] for n in ns)) for ns in lines.values())
+        if len(rows) < 3:
+            continue
+        missed = [(end, sum(max(0.0, min(b, begin) - max(a, end)) for a, b, _ in lead)) for (_, end), (begin, _) in zip(rows, rows[1:])]
+        out.append((sum(m for _, m in missed) / (rows[-1][1] - rows[0][0]), rows[0][0], s.get("label", ""), sorted(missed, key=lambda m: -m[1])))
+    return out
+
+
 def check_voice(task: str, voice: str, score_name: str = "") -> List[dict]:
     """歌だけで分かること。混ぜる前にも使う (more_takes.py が、歌い直しを足すかどうかを決める)。"""
     import soundfile as sf
@@ -159,6 +175,9 @@ def check_voice(task: str, voice: str, score_name: str = "") -> List[dict]:
     p = phrase_check.study(path, score)
     out.append(row("phrase", "言葉の途中で切れない", not p["long"], len(p["long"]), 0, f"言葉の途中ではっきり切れた所 {len(p['long'])} / {p['inside']}", "歌い直しを足す。いつも同じ所で切れるなら、楽譜の、その言葉のあいだに休みが入っていないか見る",
                    ["{} 「{}」と「{}」のあいだ".format(clock(t), *between.split("|")) for _, between, t, _ in p["long"]]))
+    worst = max(unsung(score["sections"], lead_of(task)), default=(0.0, 0.0, "", []))
+    out.append(row("flow", "歌がつながっている", worst[0] <= UNSUNG, worst[0], UNSUNG, "旋律が鳴っているのに、行のあいだで歌が黙っている時間、" + (f"いちばん多い区間 ({clock(worst[1])} {worst[2]}) で {worst[0]:.0%}" if worst[3] else "なし"),
+                   "番号 6 (歌をつなげる) で作り直す。または、短い行をつないで、旋律の音の数だけ文字を入れる", [f"{clock(t)} で止まり、{m:.1f} 秒黙る" for t, m in worst[3] if m >= 0.5]))
     longest = p["runs"][0][0]
     out.append(row("breath", "息継ぎがある", longest <= BREATHLESS, longest, BREATHLESS, f"息を継がずに続けて歌う長さ、最長 {longest} 秒 (行のあいだに間のない所 {len(p['tight'])} / {p['lines']})",
                    "その行を短くするか、2 行に分ける", [f"{clock(t)} から {d:.0f} 秒間" for d, t in p["runs"] if d > BREATHLESS]))

@@ -86,6 +86,12 @@ def split(task: str) -> None:
     lend(out, into)
 
 
+def heard(task: str, what: str) -> bool:
+    """前に分けた音 (split)・採譜 (read) が残っていて、GPU を使わずに済むか。"""
+    audio = instrumental_of(task)
+    return lead_heard(audio).exists() if what == "read" else all((shelf(audio) / "stems" / f"{s}.wav").exists() for s in STEMS)
+
+
 def separate(audio: Path, out: Path) -> None:
     from audio_separator.separator import Separator
     from core.config import settings

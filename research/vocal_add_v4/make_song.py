@@ -60,6 +60,7 @@ VERSIONS: Dict[int, Version] = {
     3: Version("loose", (), 0.0, "まっすぐ", "歌い回しを足さず、旋律をまっすぐ歌う"),
     4: Version("loose", LITTLE, 0.3, "歌い回しを少し", "ビブラートやしゃくりを、歌う段階でほんの少しだけ加える"),
     5: Version("words", LITTLE, 0.3, "歌い回しを少し・言葉の頭をそろえる", "4 に加えて、言葉の始まりを主旋律の音の始まりにそろえる"),
+    6: Version("flow", LITTLE, 0.3, "歌い回しを少し・歌をつなげる", "5 に加えて、行の終わりを旋律に合わせてのばし、次の行へつなげる"),
 }
 DEFAULT_VERSION = 5                               # 好みの番号が決まったら、ここだけを変える
 PATIENCE = 3 * 3600.0                             # ほかの作業が GPU を使い終わるのを待つ上限 (秒)
@@ -78,6 +79,7 @@ class Step(NamedTuple):
     makes: Tuple[Path, ...] = ()                  # できあがり。無くなっていたら作り直す
     room: int = 0                                 # GPU の空き (MiB)
     seal: str = ""                                # コマンドに現れない元 (伴奏・歌詞) の指紋
+    spare: Optional[Callable[[], bool]] = None    # 真なら、前に作ったものを借りるだけで GPU は使わない
 
 
 class Failed(Exception):
@@ -191,10 +193,14 @@ def steps_of(task: str, version: int = DEFAULT_VERSION, chorus: bool = True) -> 
     old = lambda script, *rest: (str(SERVER), "-X", "utf8", "-W", "ignore", str(OLD / script), *map(str, rest))  # noqa: E731
     one = lambda *commands: (tuple(commands),)  # noqa: E731
     stems, notes = work / "_stems", work / "_lead"
+
+    def known(what: str) -> bool:
+        from hear import heard
+        return heard(task, what)
     takes = [f"voice_base_vc_{tail}_t{t}_g5_s{s}" for t in ("0.65", "0.72") for s in (1, 2, 3, 4)]
     steps = [
-        Step("split", "伴奏を楽器ごとに分ける", "gpu", 0.5, one(py("hear.py", task, "split")), (), (stems / "piano.wav", stems / "other.wav"), 6000, song),
-        Step("read", "主旋律を採譜する", "gpu", 1.0, one(py("hear.py", task, "read")), (), (notes / "sheetsage" / "melody_full.lab",), 6000, song),
+        Step("split", "伴奏を楽器ごとに分ける", "gpu", 0.5, one(py("hear.py", task, "split")), (), (stems / "piano.wav", stems / "other.wav"), 6000, song, lambda: known("split")),
+        Step("read", "主旋律を採譜する", "gpu", 1.0, one(py("hear.py", task, "read")), (), (notes / "sheetsage" / "melody_full.lab",), 6000, song, lambda: known("read")),
         Step("plan", "歌詞を曲に割り付ける", "cpu", 0.4, one(old("compose_song.py", "plan", task)), ("read",), (OLD / "work" / f"cs_{task}" / "plan.json",), seal=whole),
         Step("choose", "主旋律を弾いている楽器を選ぶ", "cpu", 0.3, one(py("hear.py", task, "choose")), ("split", "plan"), (notes / "song.json",)),
         Step(f"score_{rule}", "主旋律をなぞる楽譜を書く", "cpu", 0.3, one(py("follow_lead.py", task, "--rule", rule, "--name", lead)), ("choose",), (sung_in / lead / "score.json",)),
@@ -404,7 +410,7 @@ class Runner:
         self.task, self.version, self.chorus, self.say, self.gpu = task, version, chorus, say, gpu
         self.steps = steps_of(task, version, chorus)
         self.stopped, self.children, self.lock = threading.Event(), {}, threading.Lock()
-        self.scale = 1.0
+        self.scale, self.waiting = 1.0, False
 
     def cancel(self) -> None:
         self.stopped.set()
@@ -463,7 +469,8 @@ class Runner:
         total = sum(s.minutes for s in self.steps)
         part = sum(s.minutes if s.key in ok else min(0.95 * s.minutes, running.get(s.key, 0.0) / self.scale) for s in self.steps)
         self.say({"what": what, "step": step.key if step else None, "title": step.title if step else None, "progress": 100 * part / total,
-                  "left": minutes_left(self.steps, ok, running, self.scale), "ok": set(ok), "running": [(s.key, s.title, now - began) for s, began in busy.values()], **more})
+                  "left": minutes_left(self.steps, ok, running, self.scale), "ok": set(ok), "running": [(s.key, s.title, now - began) for s, began in busy.values()],
+                  "waiting": self.waiting, **more})
 
     def _do(self, step: Step, answers: "queue.Queue") -> None:
         began, error = time.time(), None
@@ -471,10 +478,11 @@ class Runner:
         log.parent.mkdir(parents=True, exist_ok=True)
         log.write_text("", encoding="utf-8")
         try:
-            with self.gpu(step) if self.gpu and step.lane == "gpu" else nullcontext():
+            spare = bool(step.spare and step.spare())
+            with self.gpu(step) if self.gpu and step.lane == "gpu" and not spare else nullcontext():
+                if step.room and not spare:
+                    self._wait_for_room(step, log)
                 began = time.time()                             # 順番待ちは、かかった時間に数えない
-                if step.room:
-                    self._chain(step, ((str(SERVER), "-X", "utf8", str(OLD / "gpu_turn.py"), str(step.room)),), log)
                 with ThreadPoolExecutor(len(step.chains)) as pool:
                     for one in [pool.submit(self._chain, step, chain, log if k == 0 else log.with_suffix(f".{k}.log")) for k, chain in enumerate(step.chains)]:
                         one.result()
@@ -485,6 +493,15 @@ class Runner:
         except BaseException as problem:  # noqa: BLE001    別のスレッドなので、ここで受けて渡さないと、待っている側が止まる
             error = problem
         answers.put((step, error, time.time() - began))
+
+    def _wait_for_room(self, step: Step, log: Path) -> None:
+        """GPU のメモリーが空くまで待つ。順番 (Lease) を取らずに GPU を使うプログラムもあるので、順番と同じだけ長く待つ。"""
+        from gpu_turn import free_mib
+        self.waiting = free_mib() < step.room
+        try:
+            self._chain(step, ((str(SERVER), "-X", "utf8", str(OLD / "gpu_turn.py"), str(step.room), str(PATIENCE)),), log)
+        finally:
+            self.waiting = False
 
     def _chain(self, step: Step, chain: Sequence[Sequence[str]], log: Path) -> None:
         import psutil
@@ -641,6 +658,8 @@ def main() -> None:
                 if outlook(a.task, version):
                     print("★ " + outlook(a.task, version), flush=True)
 
+        told: List[bool] = []
+
         def say(e: dict) -> None:
             if e["what"] == "begin":
                 print(f"{time.strftime('%H:%M:%S')} → {e['title']}", flush=True)
@@ -648,6 +667,9 @@ def main() -> None:
                 print(f"{time.strftime('%H:%M:%S')} {'✓' if e['what'] == 'done' else '✗'} {e['title']} " + (f"{e['seconds']:.0f} 秒  残り 約 {e['left']:.0f} 分" if e["what"] == "done" else e["error"]), flush=True)
                 if e["what"] == "done" and not a.until:
                     tell(e["step"])
+            elif e["waiting"] and not told:
+                print(f"{time.strftime('%H:%M:%S')}   GPU のメモリーを、ほかのプログラムが使っています。空いたら自動で続けます", flush=True)
+                told.append(True)
 
         print(f"{version} 番{'' if chorus else ' (コーラスなし) '}で作ります", flush=True)
         from gpu_turn import Lease
