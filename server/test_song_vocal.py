@@ -247,6 +247,11 @@ class Api(Case):
     def test_a_character_s_voice(self) -> None:
         """選べる歌声の一覧、知らない歌声、VOICEVOX が入っていないとき。"""
         body = {"instrumental_url": str(self.audio), "lyrics": "[Chorus]\nあ"}
+        for name in make_song.DESIGNS:
+            (self.base / f"{name}.wav").write_bytes(b"x")
+        samples = mock.patch.object(make_song, "VOICES", self.base)
+        samples.start()
+        self.addCleanup(samples.stop)
         with mock.patch.object(make_song, "ENGINE", self.audio):
             found = router.health()["singers"]
             self.assertEqual((found[0]["key"], found[0]["ready"]), ("", True))
@@ -256,7 +261,7 @@ class Api(Case):
         self.assertEqual(self.ran[-1][2:], (make_song.DEFAULT_VERSION, True, "zundamon"))
         tasks.clear()
         with mock.patch.object(make_song, "ENGINE", self.base / "no.exe"):
-            self.assertEqual([s["key"] for s in router.health()["singers"] if s["ready"]], [""])
+            self.assertEqual([s["key"] for s in router.health()["singers"] if s["ready"]], ["", *make_song.DESIGNS])      # 作った声は、VOICEVOX が要らない
             self.assertEqual(self.refused(**body, singer="zundamon"), 503)
             self.start(**body)                                                          # 標準の歌声は、いつでも作れる
 

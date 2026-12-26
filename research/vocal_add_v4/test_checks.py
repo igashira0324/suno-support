@@ -13,6 +13,7 @@ from unittest import mock
 import numpy as np
 import soundfile as sf
 
+import buzz_check
 import check_song
 import comp
 import judge
@@ -204,11 +205,22 @@ class Pitch(unittest.TestCase):
         self.assertEqual([x[0] for x in check_song.flips(self.hz(60, 74, 64, 65), 100, self.notes)], [1])
 
 
+class Buzz(unittest.TestCase):
+    def test_lines_over_the_soft_limit(self):
+        """行ごとに、線をどれだけ超えたか。落ち着いた所が少ない行は、数えない。"""
+        when, gap = np.arange(0, 3, 0.1), np.r_[np.full(10, 12.0), np.full(10, 25.0), np.full(10, 40.0)]
+        when[23:] += 9                                                                 # 3 行目には、3 コマしか残らない
+        lines = {100: [{"start": 0.0, "end": 0.95}], 101: [{"start": 0.95, "end": 1.95}], 102: [{"start": 1.95, "end": 2.95}]}
+        with mock.patch.object(buzz_check, "frames", lambda path, limit: (when, None, {(6000, 9000): gap})):
+            self.assertEqual(buzz_check.by_line(Path("x.wav"), lines), {100: 0.0, 101: 1.0, 102: 0.0})
+
+
 class Sample(unittest.TestCase):
     def test_clean_and_correct_lines_from_the_low_side(self):
         rows = [(70, 0, 5, -18, 0), (62, 5, 10, -3, 0), (63, 10, 15, -17, 2), (64, 15, 20, -16, 0), (66, 20, 25, -15, 0)]
         self.assertEqual(voice_sample.pick(rows, seconds=9), [3, 4])
         self.assertEqual(voice_sample.pick(rows, high=True, seconds=9), [0, 4])
+        self.assertEqual(voice_sample.pick([(5.0, 0, 5, -6.0, 0), (15.0, 5, 10, -14.0, 0)], seconds=5, quiet=voice_sample.BREATHY), [0])      # 息の多い、自然な行を捨てない
         self.assertEqual(voice_sample.pick(rows, seconds=16), [3, 4, 0, 1])           # 足りなければ、言葉の正しい行、雑音の少ない行の順
 
 

@@ -20,7 +20,8 @@ BANDS = ((300, 1500), (1500, 3500), (3500, 6000), (6000, 9000), (9000, 12000))
 SIZE = 4096                                      # 44.1 kHz で 93 ms
 
 
-def study(path: Path, limit: float = 90.0) -> dict:
+def frames(path: Path, limit: float = 90.0):
+    """高さの落ち着いた所ごとの (秒, 大きさ dB, {帯: 倍音とそのあいだの差 dB})。"""
     import librosa
     from f0_track import track
     hz, rate = track(path)
@@ -34,7 +35,7 @@ def study(path: Path, limit: float = 90.0) -> dict:
     at = np.flatnonzero(calm)[::2]
     at = at[:: max(1, len(at) // int(limit * 20))]
     window, out = np.hanning(SIZE), {b: [] for b in BANDS}
-    level = []
+    level, when = [], []
     for k in at:
         c = int(k / rate * sr)
         if c < SIZE // 2 or c + SIZE // 2 > len(y):
@@ -45,14 +46,27 @@ def study(path: Path, limit: float = 90.0) -> dict:
         near = np.linspace(f * 0.985, f * 1.015, 31)
         high = near[:, None] * np.arange(1, 16)                               # 高さの候補 × 倍音
         f = near[np.argmax(np.where(high < 6000, db[np.minimum(np.rint(high / step).astype(int), SIZE)], 0).sum(1))]
+        when.append(k / rate)
         level.append(20 * np.log10(np.sqrt(np.mean(y[c - 512:c + 512] ** 2)) + 1e-9))
         for lo, hi in BANDS:
             ks = np.arange(int(np.ceil(lo / f)), int(hi / f) + 1)
             on = db[np.rint(ks * f / step).astype(int)[:, None] + np.arange(-2, 3)].max(1)
             off = np.sort(db[np.rint((ks + 0.5) * f / step).astype(int)[:, None] + np.arange(-3, 4)], axis=1)[:, 3]      # 7 つのまん中
             out[(lo, hi)].append(np.median(on - off))
-    keep = np.array(level) > np.percentile(level, 95) - 20
-    return {b: float(np.median(np.array(v)[keep])) for b, v in out.items()} | {"frames": int(keep.sum())}
+    return np.array(when), np.array(level), {b: np.array(v) for b, v in out.items()}
+
+
+def study(path: Path, limit: float = 90.0) -> dict:
+    _, level, out = frames(path, limit)
+    keep = level > np.percentile(level, 95) - 20
+    return {b: float(np.median(v[keep])) for b, v in out.items()} | {"frames": int(keep.sum())}
+
+
+def by_line(path: Path, lines: dict, soft: float = 15.0) -> dict:
+    """行ごとに、6〜9 kHz の差が soft dB をどれだけ超えたか (10 dB で 1)。落ち着いた所の少ない行は 0。"""
+    when, _, gap = frames(path, 45.0)
+    inside = {i: gap[(6000, 9000)][(when >= ns[0]["start"]) & (when <= ns[-1]["end"])] for i, ns in lines.items()}
+    return {i: max(0.0, float(np.median(x)) - soft) / 10 if len(x) >= 5 else 0.0 for i, x in inside.items()}
 
 
 def main() -> None:

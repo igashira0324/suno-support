@@ -7,13 +7,14 @@ export interface Version {
     default: boolean;
 }
 
-/** 歌声。key が空なら標準の歌声、ほかは VOICEVOX のキャラクター */
+/** 歌声。key が空なら標準の歌声、ほかは作った声か、VOICEVOX のキャラクター */
 export interface Singer {
     key: string;
     name: string;
     credit: string;                  // 公開するときに書く表記
     terms: string;                   // 規約の URL
-    ready: boolean;                  // VOICEVOX が入っていて、選べる
+    ready: boolean;                  // 選べる (キャラクターは、VOICEVOX が入っているとき)
+    minutes: number;                 // 標準の歌ができてから、さらにかかる時間
 }
 
 export interface Health {

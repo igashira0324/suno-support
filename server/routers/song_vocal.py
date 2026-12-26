@@ -36,7 +36,7 @@ class StartRequest(BaseModel):
     caption: str = Field("", max_length=1000, description="曲の雰囲気 (英語)。空なら J-pop の女性ボーカル")
     version: int = DEFAULT_VERSION
     chorus: bool = True
-    singer: str = Field("", max_length=40, description="歌声のキャラクター (health の singers の key)。空なら標準の歌声")
+    singer: str = Field("", max_length=40, description="歌声 (health の singers の key)。空なら標準の歌声")
 
 
 @router.get("/health")

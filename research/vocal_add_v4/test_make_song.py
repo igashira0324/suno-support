@@ -65,9 +65,43 @@ class Steps(Folder):
             for s in own:
                 self.assertTrue(set(s.needs) <= seen, s.key)
                 seen.add(s.key)
-        names = {ms.files_of("t", 6, c, who)["mix"].name for c in (True, False) for who in ("", "zundamon", "metan")}
-        self.assertEqual(len(names), 6)
+        names = {ms.files_of("t", 6, c, who)["mix"].name for c in (True, False) for who in ("", *ms.SINGERS)}
+        self.assertEqual(len(names), 2 * (1 + len(ms.SINGERS)))
         self.assertIn("a_t_v6_zundamon.mp3", names)
+
+    def test_a_designed_voice_only_changes_the_sample(self):
+        """作った声は、声の見本を替えて、標準の歌声と同じ工程を通す。伴奏・楽譜・合成・コーラスは、標準の歌声と共通。キャラクターは、標準の歌ができてから VOICEVOX が歌う。"""
+        self.assertFalse(set(ms.DESIGNS) & set(ms.CHARACTERS))
+        plain, husky, metan = ({s.key: s for s in ms.steps_of("t", 6, True, who)} for who in ("", "husky", "metan"))
+        self.assertEqual(set(husky) - set(plain), {f"{k}_husky_flow_e" for k in ("voice", "takes", "comp", "more")} | {"mix_song_v6_husky", "check_song_v6_husky"})
+        self.assertEqual(set(plain) - set(husky), {f"{k}_flow_e" for k in ("voice", "takes", "comp", "more")} | {"mix_song_v6", "check_song_v6"})
+        like = lambda steps, key: Path(steps[key].chains[0][0][steps[key].chains[0][0].index("--like") + 1]).name  # noqa: E731
+        self.assertEqual((like(plain, "voice_flow_e"), like(husky, "voice_husky_flow_e")), ("lead.wav", "husky.wav"))
+        self.assertEqual(husky["voice_husky_flow_e"].needs, plain["voice_flow_e"].needs)
+        self.assertLessEqual(set(plain) - {"mix_song_v6", "check_song_v6"}, set(metan))
+
+    def test_a_new_sample_redoes_the_voice(self):
+        """声の見本を作り直したら、その声の工程だけをやり直す。標準の歌声の曲は、作り直しにならない。"""
+        here = Path(self.song).parent
+        seal = lambda who: {s.key: s.seal for s in ms.steps_of("t", 6, True, who)}[f"voice_{who + '_' if who else ''}flow_e"]  # noqa: E731
+        with mock.patch.object(ms, "VOICES", here):
+            seen = []
+            for body in (b"x", b"y"):
+                for name in ("husky", "lead"):
+                    (here / f"{name}.wav").write_bytes(body)
+                seen.append((seal("husky"), seal("")))
+        self.assertNotEqual(seen[0][0], seen[1][0])
+        self.assertEqual((seen[0][1], seen[1][1]), ("", ""))
+
+    def test_says_why_a_voice_is_missing(self):
+        """作った声に要るのは声の見本、キャラクターに要るのは VOICEVOX。"""
+        here = Path(self.song).parent
+        for name in ms.DESIGNS:
+            (here / f"{name}.wav").write_bytes(b"x")
+        with mock.patch.object(ms, "VOICES", here), mock.patch.object(ms, "ENGINE", Path("no.exe")):
+            self.assertEqual([who for who in ms.SINGERS if ms.no_voice(who)], list(ms.CHARACTERS))
+            (here / "husky.wav").unlink()
+            self.assertIn("husky.wav", ms.no_voice("husky"))
 
     def test_new_words_redo_only_what_uses_them(self):
         steps = ms.steps_of("t", 5)
@@ -363,7 +397,7 @@ class Repairs(Folder):
         """answers = 検査の答え (はじめ、歌い直したあと)。返すのは more.json"""
         import check_song
         base = ms.HERE / "work" / "t"
-        for name in ("comp", "best_again", "best_all", "best_deep", "best_quiet", "best_tune"):
+        for name in ("comp", "best_again", "best_all", "best_deep", "best_quiet", "best_tune", "best_merge"):
             (base / name).mkdir(parents=True, exist_ok=True)
             for f in ("render.wav", "judge.json", "render.f0.npy"):
                 (base / name / f).write_text(name)
@@ -388,8 +422,8 @@ class Repairs(Folder):
     def test_wrong_words_are_first_chosen_again(self):
         self.used([self.row("words", False, 0.05)], [self.row("words", True)])       # いまあるテイクで足りれば、歌い直さない
         self.assertEqual((self.ran, self.kept), ([["t", "a", "b", "--out", "best_again", "--pick", "large-v3-turbo", "small"]], "best_again"))
-        kept = self.used([self.row("words", False, 0.05)], [self.row("words", False, 0.03)], [self.row("words", False, 0.04)])
-        self.assertEqual((self.ran[1], kept["used"], len(kept["tried"])), ([5, 6, 7, 8], "best_again", 3))                        # 足したほうが悪ければ、その前のものを使う
+        kept = self.used([self.row("words", False, 0.05)], [self.row("words", False, 0.03)], [self.row("words", False, 0.04)], [self.row("words", False, 0.04)])
+        self.assertEqual((self.ran[1], kept["used"], len(kept["tried"])), ([5, 6, 7, 8], "best_again", 4))                        # 足したほうが悪ければ、その前のものを使う
 
     def test_notes_off_pitch_are_counted_only_while_they_fail(self):
         """外れた音の数を減点するのは、線を超えているあいだだけ。言葉を直して外れた音だけが残ったら、もう一度だけ選び直す。"""
@@ -402,6 +436,17 @@ class Repairs(Folder):
         self.assertIn("--miss", self.ran[3])
         self.used([off(0.07)], [off(0.06)], [off(0.05)])                              # もう減点して選んだあとなら、同じことはくり返さない
         self.assertEqual((len(self.ran), self.kept), (3, "best_all"))
+
+    def test_a_machine_like_sound_is_counted_once_it_has_failed(self):
+        """機械っぽい響きは、一度でも線を超えたら、最後まで数える。直ったからと数えるのをやめると、次の選び直しで元に戻る。"""
+        buzz = self.row("buzz", False, 18.9, 18.0)
+        self.used([buzz], [self.row("buzz", True)])
+        self.assertEqual((len(self.ran), self.ran[0][-2:], self.kept), (1, ["--buzz", str(more_takes.BUZZ)], "best_again"))
+        self.used([self.row("words", False, 0.05)], [self.row("words", True)])
+        self.assertNotIn("--buzz", self.ran[0])
+        self.used([buzz], [self.row("words", False, 0.034, 0.03)], [buzz], [self.row("words", True)])
+        self.assertEqual((len(self.ran), self.kept), (4, "best_merge"))
+        self.assertTrue(all("--buzz" in command for command in (self.ran[0], self.ran[2], self.ran[3])))
 
     def test_keeps_the_first_if_the_second_is_not_better(self):
         self.used([self.row("phrase", False, 0.05)], [self.row("phrase", False, 0.05), self.row("flips", False, 1, 0)])
@@ -422,8 +467,22 @@ class Repairs(Folder):
         self.used(noise(0.21), noise(0.19), noise(0.17), [self.row("words", False, 0.04, 0.03)])
         self.assertEqual(self.kept, "best_deep")
         both = lambda value: [*noise(value), self.row("words", False, 0.04, 0.03)]  # noqa: E731
-        self.used(both(0.21), both(0.20), both(0.18), both(0.17))                       # 言葉も線を超えていれば、雑音を重く見る選び直しはしない
-        self.assertEqual((len(self.ran), self.kept), (5, "best_deep"))
+        self.used(both(0.21), both(0.20), both(0.18), both(0.17), both(0.17))                       # 言葉も線を超えていれば、雑音を重く見る選び直しはしない
+        self.assertEqual((len(self.ran), self.kept), (6, "best_deep"))
+        self.assertNotIn("--noise", self.ran[-1])
+
+    def test_the_best_lines_of_every_version(self):
+        """言葉が最後まで残ったら、つないだ版どうしから、行ごとに良いほうを取る。"""
+        words = lambda value: self.row("words", False, value)  # noqa: E731
+        self.used([words(0.05)], [words(0.04)], [words(0.045)], [self.row("words", True)])
+        self.assertEqual((self.ran[-1][-7:], self.kept), (["--out", "best_merge", "--pick", "large-v3-turbo", "small", "--miss", str(more_takes.MISS)], "best_merge"))
+
+    def test_a_merged_version_remembers_the_takes(self):
+        """つないだ版をつないでも、どの行がどのテイクかをたどれる。たどれないと、サビで重ねる声に、主役と同じテイクを使ってしまう。"""
+        import comp
+        jobs = {"x": {"takes": ["a", "b"], "chosen": {"100": 0, "101": 1}}, "y": {"takes": ["a", "b", "c"], "chosen": {"100": 2, "101": 0}}, "a": {}, "b": {}}
+        self.assertEqual(comp.origins(["x", "y"], jobs, {"100": 1, "101": 0}), (["a", "b", "c"], {"100": 2, "101": 1}))
+        self.assertEqual(comp.origins(["a", "b"], jobs, {"100": 1, "101": 0}), (["a", "b"], {"100": 1, "101": 0}))
 
 
 class Turn(unittest.TestCase):

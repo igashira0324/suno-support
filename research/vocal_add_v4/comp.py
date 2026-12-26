@@ -52,6 +52,13 @@ def heard_before(kept: Path, take: Path, spans: dict) -> bool:
     return found.get("spans") == spans and all("text" in r for r in found["lines"])
 
 
+def origins(takes: list, jobs: dict, chosen: dict) -> tuple:
+    """つないだ版どうしをつないだとき、もとのテイクまでたどる → (テイクの名前, {行: 何本目か})。重ねて歌わせるとき (balance.py) に、主役の使っていないテイクが分かるように。"""
+    made = {t: jobs[t].get("chosen") for t in takes}
+    names = list(dict.fromkeys(x for t in takes for x in (jobs[t]["takes"] if made[t] else [t])))
+    return names, {line: names.index(jobs[takes[k]]["takes"][made[takes[k]][line]] if made[takes[k]] else takes[k]) for line, k in chosen.items()}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("task")
@@ -64,6 +71,7 @@ def main() -> None:
     ap.add_argument("--cut", type=float, default=0.3, help="言葉の途中ではっきり切れた所 (phrase_check.py) 1 つの減点。かな 12 文字の行で、4 文字を聞き違えられるのと同じ")
     ap.add_argument("--flip", type=float, default=0.3, help="声が裏返った所 (check_song.flips) 1 つの減点。--pitch は音の頭と終わりを見ないので、短い音の裏返りはこちらで数える")
     ap.add_argument("--miss", type=float, default=0.0, help="高さの中央値が半音の半分以上ずれた音 (check_song.off_notes) 1 つの減点。--pitch は時間の割合なので、短い音が丸ごと外れてもほとんど効かない")
+    ap.add_argument("--buzz", type=float, default=0.0, help="機械っぽい響き (buzz_check.by_line) の重み。0 なら測らない (1 本 6 秒かかる)")
     ap.add_argument("--stay", type=float, default=0.02, help="テイクを替えることへの減点。同じ元の声から作ったテイクは声が似ているので、小さくてよい")
     ap.add_argument("--tight", type=float, default=0.10, help="行のあいだがこれ (秒) より短い所では、なるべくテイクを替えない (--stay の 5 倍)。歌がつながっている所で声が変わると、つなぎ目が聞こえる")
     ap.add_argument("--check", default="large-v3-turbo")
@@ -94,6 +102,11 @@ def main() -> None:
             for t, got in found.items():
                 heard(t, model).write_text(json.dumps({**got[model], "spans": spans}, ensure_ascii=False), encoding="utf-8")
         pitched.result()
+    rough = {t: {} for t in a.takes}
+    if a.buzz:
+        from buzz_check import by_line
+        with ThreadPoolExecutor(3) as pool:
+            rough = dict(zip(a.takes, pool.map(lambda t: by_line(base / t / "render.wav", lines), a.takes)))
     first = V3 / f"fs_{a.task}" / voice / "vocal.wav"
     before = track(first)[0] if first.exists() else None
     read = {}
@@ -113,7 +126,7 @@ def main() -> None:
     for j, t in enumerate(a.takes):
         for i, lid in enumerate(ids):
             cost[i, j] = read[t]["wrong"][lid] + a.pitch * read[t]["off"][str(lid)] + a.noise * read[t]["noise"][lid] \
-                + a.cut * read[t]["cut"].get(lid, 0) + a.flip * read[t]["flip"].get(lid, 0) + a.miss * read[t]["miss"].get(lid, 0)
+                + a.cut * read[t]["cut"].get(lid, 0) + a.flip * read[t]["flip"].get(lid, 0) + a.miss * read[t]["miss"].get(lid, 0) + a.buzz * rough[t].get(lid, 0)
         print(f"{t}: {pick} の誤り {100 * read[t]['cer']:.1f}%  音程の外れ {100 * np.mean(list(read[t]['off'].values())):.1f}%  雑音 {100 * np.mean(list(read[t]['noise'].values())):.0f}%  切れ {sum(read[t]['cut'].values())}  裏返り {sum(read[t]['flip'].values())}  点の平均 {cost[:, j].mean():.3f}", flush=True)
     best = cost[0] + 0.0
     back = []
@@ -163,7 +176,8 @@ def main() -> None:
     into = base / a.out
     into.mkdir(exist_ok=True)
     sf.write(into / "render.wav", out.T, SR, subtype="PCM_24")
-    (into / "job.json").write_text(json.dumps({"mode": mode, "voice": voice, "takes": a.takes, "chosen": dict(zip(map(str, ids), chosen))},
+    names, origin = origins(a.takes, jobs, dict(zip(map(str, ids), chosen)))
+    (into / "job.json").write_text(json.dumps({"mode": mode, "voice": voice, "takes": names, "chosen": origin},
                                               ensure_ascii=False, indent=1), encoding="utf-8")
     picked = [a.takes[c] for c in chosen]
     print(f"つないだ版: {pick} の誤り {100 * np.average([read[t]['wrong'][lid] for t, lid in zip(picked, ids)], weights=[length[lid] for lid in ids]):.1f}%  "

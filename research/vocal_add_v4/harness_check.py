@@ -95,7 +95,7 @@ def main() -> None:
     ap.add_argument("--quick", action="store_true", help="単体テストだけ")
     a = ap.parse_args()
     began = time.time()
-    jobs = [(tests, (name,)) for name in ("test_follow_lead", "test_make_song", "test_checks", "test_hear", "test_sing_voicevox", "test_publish_check", "server/test_lyrics_ja", "server/test_song_map", "server/test_lead_placement", "server/test_song_vocal")]
+    jobs = [(tests, (name,)) for name in ("test_follow_lead", "test_make_song", "test_checks", "test_hear", "test_sing_voicevox", "test_sing_koshirazu", "test_publish_check", "server/test_lyrics_ja", "server/test_song_map", "server/test_lead_placement", "server/test_song_vocal")]
     if not a.quick and KNOWN.exists():
         known = json.loads(KNOWN.read_text(encoding="utf-8"))
         rows = [[*x[:3], []] for x in known.get("approved", [])] + known.get("rejected", [])

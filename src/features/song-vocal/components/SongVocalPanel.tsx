@@ -217,7 +217,7 @@ export const SongVocalPanel: React.FC = () => {
                     </div>
                     {picked?.key && (
                         <p className="text-[11px] text-slate-400 leading-relaxed">
-                            旋律や区切りはそのままで、主役の声だけを替えます（コーラスは標準の歌声）。標準の歌ができてから、さらに 4 分ほどかかります。
+                            主役の声だけを替えます（コーラスは標準の歌声）。{picked.minutes ? `標準の歌ができてから、さらに ${picked.minutes} 分ほどかかります。` : 'かかる時間は、標準の歌声と同じです。'}
                             公開するときは「{picked.credit}」と書いてください（<a href={picked.terms} target="_blank" rel="noreferrer" className="text-cyan-400 underline">利用規約</a>）。
                         </p>
                     )}
@@ -270,7 +270,7 @@ export const SongVocalPanel: React.FC = () => {
             )}
 
             <p className="text-[11px] text-slate-500 leading-relaxed">
-                自分で聴くぶんには、そのまま使えます。公開するときは、元の曲の権利者の許可と、歌声の表記（標準の歌声は「コシラズ」、キャラクターは「VOICEVOX:ずんだもん」など）が要ります。旋律の読み取りに使う AI（SheetSage2）は非商用の約束なので、商用では使えません。
+                自分で聴くぶんには、そのまま使えます。公開するときは、元の曲の権利者の許可と、歌声の表記（標準・高音ハスキー・高音クリアは「コシラズ」、キャラクターは「VOICEVOX:ずんだもん」など）が要ります。旋律の読み取りに使う AI（SheetSage2）は非商用の約束なので、商用では使えません。
             </p>
         </div>
     );

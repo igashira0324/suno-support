@@ -3,7 +3,7 @@
     server/venv make_song.py <曲> --instrumental 伴奏.mp3 --lyrics 歌詞.txt [--version 6] [--no-chorus] [--caption "…"] [--until score]
     server/venv make_song.py <曲>                         作りかけの続き (番号を書かなければ、前に頼んだ番号)
     server/venv make_song.py <曲> --version 3             同じ曲の別の版 (済んだ工程はやり直さない)
-    server/venv make_song.py <曲> --who zundamon          歌声を、VOICEVOX のキャラクターに替えた版 (標準の歌声の版ができていれば、3〜4 分)
+    server/venv make_song.py <曲> --who zundamon          歌声を替えた版。VOICEVOX のキャラクターか、作った声 (husky・clear)。標準の歌声の版ができていれば、3〜10 分
     server/venv make_song.py <曲> --list                  工程の一覧と、済んだかどうか、かかった時間 (めやすよりずっと長ければ「遅い」と出る)
     server/venv make_song.py <曲> --again takes_words_e   その工程と、それを使う後の工程をやり直す
     server/venv make_song.py <曲> --stop                  別の窓や裏で動いているものを止める (続きから始められる)
@@ -36,6 +36,7 @@ from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Set, Tu
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.append(str(HERE))
+from sing_koshirazu import DESIGNS  # noqa: E402
 from sing_voicevox import CHARACTERS, ENGINE  # noqa: E402
 
 OLD = HERE.parent / "vocal_add_v3"
@@ -45,6 +46,7 @@ FLASH = ROOT / "acemusic" / ".venv" / "Scripts" / "python.exe"
 ACESTEP = ROOT / "ace-step" / ".venv" / "Scripts" / "python.exe"
 VOICES = ROOT / "diffsinger" / "voices"           # 声の見本 (lead・alto・soprano)。作り方は HARNESS.md
 OUTPUTS = ROOT / "outputs" / "song_vocal"
+SINGERS = {**DESIGNS, **CHARACTERS}                # 標準のほかに選べる歌声。作った声と、VOICEVOX のキャラクター
 CORES = 8                                         # 使う論理コアの数。残りは、ほかの作業のために空けておく
 GPU_CORES = 12                                    # GPU の工程は、あと 4 つ使える。並んで動く歌声合成などとコアを取り合うと、モデルの読み込みが 25 秒から 47 秒に延び、GPU が待つことになる
 BELOW_NORMAL, NO_WINDOW = 0x4000, 0x08000000
@@ -184,12 +186,25 @@ def blocked(task: str, steps: Sequence[Step]) -> str:
 
 # ── 工程の一覧 ───────────────────────────────────────────────────────────
 
+def no_voice(who: str) -> str:
+    """その歌声を出せないわけ。出せるなら空。"""
+    if who in DESIGNS and not (VOICES / f"{who}.wav").is_file():
+        return f"{SINGERS[who].name}の声の見本がありません: {VOICES / f'{who}.wav'}。作り方は HARNESS.md の「歌声」"
+    return f"{SINGERS[who].name}の声を出す VOICEVOX ENGINE が見つかりません: {ENGINE}" if who in CHARACTERS and not ENGINE.is_file() else ""
+
+
 def out_name(version: int, chorus: bool, who: str = "") -> str:
     return f"song_v{version}" + (f"_{who}" if who else "") + ("" if chorus else "_solo")
 
 
+def sample_seal(who: str) -> str:
+    """作った声の見本の中身。見本を作り直したら、声の工程からやり直すため。標準の歌声は見本を替えないので空。"""
+    path = VOICES / f"{who}.wav"
+    return hashlib.md5(path.read_bytes()).hexdigest()[:12] if who in DESIGNS and path.exists() else ""
+
+
 def steps_of(task: str, version: int = DEFAULT_VERSION, chorus: bool = True, who: str = "") -> List[Step]:
-    """who = 歌声のキャラクター (sing_voicevox.CHARACTERS)。空なら標準の歌声。"""
+    """who = 歌声 (SINGERS)。空なら標準の歌声。"""
     v = VERSIONS[version]
     song, whole = seals(task)
     caption = read(source_file(task)).get("caption", "")
@@ -203,7 +218,6 @@ def steps_of(task: str, version: int = DEFAULT_VERSION, chorus: bool = True, who
     def known(what: str) -> bool:
         from hear import heard
         return heard(task, what)
-    takes = [f"voice_base_vc_{tail}_t{t}_g5_s{s}" for t in ("0.65", "0.72") for s in (1, 2, 3, 4)]
     steps = [
         Step("split", "伴奏を楽器ごとに分ける", "gpu", 0.5, one(py("hear.py", task, "split")), (), (stems / "piano.wav", stems / "other.wav"), 6000, song, lambda: known("split")),
         Step("read", "主旋律を採譜する", "gpu", 1.0, one(py("hear.py", task, "read")), (), (notes / "sheetsage" / "melody_full.lab",), 6000, song, lambda: known("read")),
@@ -246,24 +260,27 @@ def steps_of(task: str, version: int = DEFAULT_VERSION, chorus: bool = True, who
                  one(*(old("voice_swap.py", task, "--of", f"{rule}_{part}{x}t", "--like", VOICES / f"{part}.wav", "--out", f"{rule}_{part}{x}v", "--steps", 50) for part in ("alto", "soprano") for x in "AB")),
                  (f"pick_{rule}",), tuple(sung_in / f"{rule}_{part}{x}v" / "vocal.wav" for part in ("alto", "soprano") for x in "AB"), 6000),
         ]
+    own = f"{who}_{tail}" if who in DESIGNS else tail                                                # 作った声は、声の見本だけを替えて、標準の歌声と同じ工程を通す
+    takes = [f"voice_base_vc_{own}_t{t}_g5_s{s}" for t in ("0.65", "0.72") for s in (1, 2, 3, 4)]
     steps += [
-        Step(f"voice_{tail}", "主役の声に変える", "gpu", 2.3, one(old("voice_swap.py", task, "--of", f"ds_{tail}", "--like", VOICES / "lead.wav", "--out", f"vc_{tail}", "--steps", 50)),
-             (f"sing_{tail}",), (sung_in / f"vc_{tail}" / "vocal.wav",), 6000),
-        Step(f"takes_{tail}", "伴奏を聞きながら歌い直す (8 回)", "gpu", 5.5,
-             one((str(ACESTEP), "-X", "utf8", str(HERE / "rerender.py"), task, "--kana", "--mode", "voice", "--model", "base", "--voice", f"vc_{tail}", "--start", "0.65", "0.72",
+        Step(f"voice_{own}", "主役の声に変える", "gpu", 2.3,
+             one(old("voice_swap.py", task, "--of", f"ds_{tail}", "--like", VOICES / f"{who if who in DESIGNS else 'lead'}.wav", "--out", f"vc_{own}", "--steps", 50)),
+             (f"sing_{tail}",), (sung_in / f"vc_{own}" / "vocal.wav",), 6000, sample_seal(who)),
+        Step(f"takes_{own}", "伴奏を聞きながら歌い直す (8 回)", "gpu", 5.5,
+             one((str(ACESTEP), "-X", "utf8", str(HERE / "rerender.py"), task, "--kana", "--mode", "voice", "--model", "base", "--voice", f"vc_{own}", "--start", "0.65", "0.72",
                   "--steps", "24", "--seeds", "1", "2", "3", "4", *(("--caption", caption) if caption else ()))),
-             (f"voice_{tail}",), tuple(work / t / "render.wav" for t in takes), 9500),
-        Step(f"comp_{tail}", "行ごとに、いちばん良い歌を選んでつなぐ", "gpu", 1.6, one(py("comp.py", task, *takes, "--out", f"comp_{tail}")), (f"takes_{tail}",),
-             (work / f"comp_{tail}" / "render.wav", work / f"comp_{tail}" / "judge.json"), 5000),
-        Step(f"more_{tail}", "残った誤りを確かめ、あれば歌い直しを足す", "gpu", 4.0,                    # GPU の空きは、歌い直すときだけ中で待つ
-             one(py("more_takes.py", task, "--of", f"comp_{tail}", "--out", f"best_{tail}", *(("--caption", caption) if caption else ()))), (f"comp_{tail}",),
-             (work / f"best_{tail}" / "render.wav", work / f"best_{tail}" / "judge.json")),
+             (f"voice_{own}",), tuple(work / t / "render.wav" for t in takes), 9500),
+        Step(f"comp_{own}", "行ごとに、いちばん良い歌を選んでつなぐ", "gpu", 1.6, one(py("comp.py", task, *takes, "--out", f"comp_{own}")), (f"takes_{own}",),
+             (work / f"comp_{own}" / "render.wav", work / f"comp_{own}" / "judge.json"), 5000),
+        Step(f"more_{own}", "残った誤りを確かめ、あれば歌い直しを足す", "gpu", 4.0,                     # GPU の空きは、歌い直すときだけ中で待つ
+             one(py("more_takes.py", task, "--of", f"comp_{own}", "--out", f"best_{own}", *(("--caption", caption) if caption else ()))), (f"comp_{own}",),
+             (work / f"best_{own}" / "render.wav", work / f"best_{own}" / "judge.json")),
     ]
-    name, voice, ready = out_name(version, chorus, who), f"best_{tail}", f"more_{tail}"
-    if who:                                                                                          # 標準の歌声の歌ができてから、その旋律・区切り・高さの動きのまま、声だけを替える
+    name, voice, ready = out_name(version, chorus, who), f"best_{own}", f"more_{own}"
+    if who in CHARACTERS:                                                                            # 標準の歌声の歌ができてから、その旋律・区切り・高さの動きのまま、声だけを替える
         sung, own = voice, f"{who}_{tail}" + ("" if chorus else "_solo")
         steps += [
-            Step(f"char_{own}", f"{CHARACTERS[who].name}の声で歌う", "cpu", 2.5,
+            Step(f"char_{own}", f"{SINGERS[who].name}の声で歌う", "cpu", 2.5,
                  one(py("sing_voicevox.py", task, "--who", who, "--score", lead, "--of", sung, "--out", own, *(("--doubles",) if chorus else ()))), (ready,),
                  (work / own / "render.wav", work / own / "job.json")),
             Step(f"words_{own}", "言葉を確かめる", "gpu", 0.5, one(py("judge.py", task, own, "--words", "--models", "large-v3-turbo", "small", "--no-like", "--voice", lead)), (f"char_{own}",),
@@ -323,12 +340,12 @@ def adopt(task: str, steps: Sequence[Step]) -> List[str]:
 
 
 def wanted(task: str) -> Tuple[int, bool, str]:
-    """前に頼まれた版と、コーラスを付けるか、歌声のキャラクター。初めての曲なら、標準の版と歌声。"""
+    """前に頼まれた版と、コーラスを付けるか、歌声。初めての曲なら、標準の版と歌声。"""
     try:
         found = read(steps_folder(task) / WANTED)
     except (OSError, ValueError):
         return DEFAULT_VERSION, True, ""
-    return (found["version"] if found["version"] in VERSIONS else DEFAULT_VERSION), found["chorus"], (found.get("who", "") if found.get("who", "") in CHARACTERS else "")
+    return (found["version"] if found["version"] in VERSIONS else DEFAULT_VERSION), found["chorus"], (found.get("who", "") if found.get("who", "") in SINGERS else "")
 
 
 def only(steps: Sequence[Step], name: str) -> List[Step]:
@@ -591,7 +608,7 @@ def files_of(task: str, version: int, chorus: bool, who: str = "") -> Dict[str, 
 def export(task: str, version: int = DEFAULT_VERSION, chorus: bool = True, who: str = "") -> Dict[str, Path]:
     """できあがりを outputs/song_vocal/ に置く。作り直した曲の前のできあがりは、消さずに、作った日時を付けて残す (どちらにするかは、聴き比べて決める)。"""
     made, out = HERE / "work" / task / out_name(version, chorus, who), files_of(task, version, chorus, who)
-    credit = ("-metadata", f"comment={CHARACTERS[who].credit}") if who else ()                      # 公開するときに要る表記を、ファイルにも残しておく
+    credit = ("-metadata", f"comment={SINGERS[who].credit}") if who else ()                      # 公開するときに要る表記を、ファイルにも残しておく
     OUTPUTS.mkdir(parents=True, exist_ok=True)
     for key, source in (("mix", made / "render.wav"), ("vocals", made / "vocals.wav"), ("wav", made / "render.wav")):
         path = out[key]
@@ -621,7 +638,7 @@ def main() -> None:
     ap.add_argument("--title", default="")
     ap.add_argument("--version", type=int, choices=sorted(VERSIONS), help=f"歌い方の番号。省くと、前に頼んだ番号 (初めての曲は {DEFAULT_VERSION})")
     ap.add_argument("--no-chorus", action="store_true")
-    ap.add_argument("--who", choices=["standard", *CHARACTERS], help="歌声。" + "、".join(f"{k} = {c.name}" for k, c in CHARACTERS.items()) + "。省くと、前に頼んだ歌声 (初めての曲と、--version を書いたときは standard)")
+    ap.add_argument("--who", choices=["standard", *SINGERS], help="歌声。" + "、".join(f"{k} = {c.name}" for k, c in SINGERS.items()) + "。省くと、前に頼んだ歌声 (初めての曲と、--version を書いたときは standard)")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--until", metavar="工程", help="その工程まで (score なら 3 分ほど)。長い工程に入る前に、歌う位置と、旋律が合いそうかを見る")
     ap.add_argument("--again", nargs="*", default=[], metavar="工程")
@@ -642,8 +659,8 @@ def main() -> None:
         version, chorus, who = wanted(a.task)
         version, chorus, who = a.version or version, not a.no_chorus and (chorus or a.version is not None), (a.who or ("standard" if a.version else who)).replace("standard", "")
         steps = steps_of(a.task, version, chorus, who)
-        if who and not ENGINE.is_file():
-            raise Failed(f"VOICEVOX ENGINE が見つかりません: {ENGINE}")
+        if who and (reason := no_voice(who)):
+            raise Failed(reason)
         unknown = [k for k in a.again if k not in {s.key for s in steps}]
         if unknown:
             raise Failed(f"そういう工程はありません: {unknown}。--list で確かめてください")
@@ -691,7 +708,7 @@ def main() -> None:
                 print(f"{time.strftime('%H:%M:%S')}   GPU のメモリーを、ほかのプログラムが使っています。空いたら自動で続けます", flush=True)
                 told.append(True)
 
-        print(f"{version} 番{'' if chorus else ' (コーラスなし) '}{'、' + CHARACTERS[who].name + 'の声' if who else ''}で作ります", flush=True)
+        print(f"{version} 番{'' if chorus else ' (コーラスなし) '}{'、歌声は' + SINGERS[who].name if who else ''}で作ります", flush=True)
         from gpu_turn import Lease
         runner = Runner(a.task, version, chorus, say, who=who)
         runner.gpu = lambda step: Lease(PATIENCE, "歌付与", runner.stopped.is_set)
@@ -712,7 +729,7 @@ def main() -> None:
         for row in read(made / "check.json")["checks"]:
             print(f"  {'合格' if row['ok'] else '要確認'}  {row['title']}: {row['said']}")
         if who:
-            print(f"公開するときの表記: {CHARACTERS[who].credit} (規約: {CHARACTERS[who].terms})")
+            print(f"公開するときの表記: {SINGERS[who].credit} (規約: {SINGERS[who].terms})")
     except (Failed, Stopped) as problem:
         raise SystemExit(str(problem))
 

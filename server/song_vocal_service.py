@@ -48,10 +48,11 @@ def versions() -> List[Dict[str, Any]]:
 
 
 def singers() -> List[Dict[str, Any]]:
-    """選べる歌声。空の番号は、標準の歌声。キャラクターは VOICEVOX が歌うので、入っていないときは選べない。"""
-    ready = make_song.ENGINE.is_file()
-    return [{"key": "", "name": "標準の歌声", "credit": "", "terms": "", "ready": True}] + [
-        {"key": key, "name": c.name, "credit": c.credit, "terms": c.terms, "ready": ready} for key, c in make_song.CHARACTERS.items()]
+    """選べる歌声。空の番号は、標準の歌声。minutes は、標準の歌ができてから、さらにかかる時間 (作った声は、標準の歌声と同じ工程なので 0)。
+    声の見本や VOICEVOX が入っていない歌声は、選べない (ready)。"""
+    return [{"key": "", "name": "標準の歌声", "credit": "", "terms": "", "ready": True, "minutes": 0}] + [
+        {"key": key, "name": c.name, "credit": c.credit, "terms": c.terms, "ready": not make_song.no_voice(key), "minutes": 0 if key in make_song.DESIGNS else 4}
+        for key, c in make_song.SINGERS.items()]
 
 
 NO_ROOM = f"{WAITING}。空いたら自動で続けます。ほかのプログラムが、GPU のメモリーを使っています"
@@ -252,14 +253,14 @@ def songs(limit: int = 30) -> List[Dict[str, Any]]:
     for folder in (make_song.HERE / "work").glob("sv_*"):
         if not NAME.fullmatch(folder.name) or not make_song.source_file(folder.name).exists():
             continue
-        made = [r for n in make_song.VERSIONS for c in (True, False) for who in ("", *make_song.CHARACTERS) if (r := result_of(folder.name, n, c, who))]
+        made = [r for n in make_song.VERSIONS for c in (True, False) for who in ("", *make_song.SINGERS) if (r := result_of(folder.name, n, c, who))]
         try:
             wanted = make_song.read(folder / "_steps" / make_song.WANTED)
         except (OSError, ValueError):
             wanted = None
         if wanted:                                        # キャラクターを選べるようになる前の記録には、歌声が書いてない
             wanted = {"version": wanted["version"], "chorus": wanted["chorus"], "singer": wanted.get("who", "")}
-        known = wanted and wanted["version"] in make_song.VERSIONS and wanted["singer"] in ("", *make_song.CHARACTERS)
+        known = wanted and wanted["version"] in make_song.VERSIONS and wanted["singer"] in ("", *make_song.SINGERS)
         open_ = wanted if known and not any(all(r[k] == wanted[k] for k in wanted) for r in made) else None
         if not made and not open_:
             continue
