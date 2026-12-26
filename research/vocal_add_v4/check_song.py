@@ -33,6 +33,7 @@ LEAD_HEARD = 0.80                                # コーラスの中で、主�
 OFF = 0.04                                       # 楽譜から半音の半分以上はずれた音
 MUTE = 0.02                                      # 声の出ていない音
 BUZZ = 18.0                                      # 6〜9 kHz の、倍音と間の差 (dB)。大きいほどブザーに近い
+BUZZ_CHARACTER = 21.0                            # VOICEVOX のキャラクターの声の線。ずんだもんは、VOICEVOX の標準の歌い方でも 20.4 (声の個性)。それより悪くしていないかを見る
 BREATHLESS = 12.0                                # 息を継がずに続けて歌う長さ (秒)。人が楽に歌えるのは 10 秒ほどまで。認められた版は 5.3 秒、ほかの曲も 7.5 秒まで
 UNSUNG = 0.20                                    # 行のあいだで、主旋律は鳴っているのに歌が黙っている時間 (区間ごと)。認められた版は 13 % まで、「とぎれとぎれ」と言われたサビは 28 %
 LOUD, LOUD_ROOM, PEAK = -14.0, 0.5, -0.9         # LUFS、その幅、山 (dBFS)
@@ -130,7 +131,8 @@ def check_voice(task: str, voice: str, score_name: str = "") -> List[dict]:
     from follow_lead import clock, lead_of
     from judge import recount
     base, plan = HERE / "work" / task, read(V3 / f"cs_{task}" / "plan.json")
-    sung = read(base / voice / "job.json")["voice"] if (base / voice / "job.json").exists() else voice
+    made = read(base / voice / "job.json") if (base / voice / "job.json").exists() else {}
+    sung = made.get("voice", voice)
     score = read(V3 / f"fs_{task}" / (score_name or sung) / "score.json")
     notes, path = notes_in(score), voice_path(task, voice)
     y, sr = sf.read(str(path), dtype="float32", always_2d=True)
@@ -161,7 +163,9 @@ def check_voice(task: str, voice: str, score_name: str = "") -> List[dict]:
                    "歌ったあとの声に何か足していないか、声の見本に雑音がないかを見る", [clock(p) for p, _ in found]))
 
     b = buzz_check.study(path)[(6000, 9000)]
-    out.append(row("buzz", "機械っぽい響きでない", b <= BUZZ, b, BUZZ, f"高い成分の、倍音とそのあいだの差 {b:.1f} dB (人の歌 4〜12、認められた版 17 前後)", "声の変換か、歌い直しをやり直す"))
+    line = BUZZ_CHARACTER if made.get("who") else BUZZ
+    out.append(row("buzz", "機械っぽい響きでない", b <= line, b, line, f"高い成分の、倍音とそのあいだの差 {b:.1f} dB " + ("(VOICEVOX のキャラクターの声そのものが 15〜20)" if made.get("who") else "(人の歌 4〜12、認められた版 17 前後)"),
+                   "声の変換か、歌い直しをやり直す"))
 
     turned = flips(f0, rate, notes)
     off, mute = off_notes(f0, rate, notes)

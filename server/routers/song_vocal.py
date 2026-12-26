@@ -1,6 +1,6 @@
 """インストに歌を付ける (「ACE Music」タブ)。
 
-  GET  /api/song-vocal/health   使えるか、足りないもの、GPU が空かない理由、選べる版と標準の版
+  GET  /api/song-vocal/health   使えるか、足りないもの、GPU が空かない理由、選べる版と標準の版、選べる歌声
   GET  /api/song-vocal/songs    これまでに作った曲と、途中で止まっている曲
   POST /api/song-vocal/where    始める前に、歌詞の各セクションを歌う位置を見る (初めての伴奏は 1〜2 分)
   POST /api/song-vocal/melody   歌詞を書く前に、1 行に何文字入るか (主旋律の音の数) を見る
@@ -36,12 +36,13 @@ class StartRequest(BaseModel):
     caption: str = Field("", max_length=1000, description="曲の雰囲気 (英語)。空なら J-pop の女性ボーカル")
     version: int = DEFAULT_VERSION
     chorus: bool = True
+    singer: str = Field("", max_length=40, description="歌声のキャラクター (health の singers の key)。空なら標準の歌声")
 
 
 @router.get("/health")
 def health():
     missing = missing_parts()
-    return {"ready": not missing, "missing": missing, "busy": service.gpu_turn.in_the_way(), "versions": service.versions(), "task_id": service.running()}
+    return {"ready": not missing, "missing": missing, "busy": service.gpu_turn.in_the_way(), "versions": service.versions(), "singers": service.singers(), "task_id": service.running()}
 
 
 @router.get("/songs")
@@ -118,6 +119,11 @@ def melody(request: MelodyRequest):
 def start(request: StartRequest, background: BackgroundTasks):
     if request.version not in VERSIONS:
         raise HTTPException(status_code=400, detail=f"版は {'・'.join(map(str, VERSIONS))} から選んでください")
+    singer = next((s for s in service.singers() if s["key"] == request.singer), None)
+    if not singer:
+        raise HTTPException(status_code=400, detail="その歌声は選べません")
+    if not singer["ready"]:
+        raise HTTPException(status_code=503, detail=f"{singer['name']}の声を出す VOICEVOX ENGINE が見つかりません")
     missing = missing_parts()
     if missing:
         raise HTTPException(status_code=503, detail="足りないものがあります: " + "、".join(missing))
@@ -134,12 +140,12 @@ def start(request: StartRequest, background: BackgroundTasks):
             name = service.prepare(_instrumental(request.instrumental_url), lyrics, request.caption, request.title)
         except Failed as problem:
             raise HTTPException(status_code=400, detail=str(problem)) from problem
-    if reason := service.blocked(name, request.version, request.chorus):
+    if reason := service.blocked(name, request.version, request.chorus, request.singer):
         raise HTTPException(status_code=409, detail=reason)
     task_id = str(uuid.uuid4())
     try:
-        service.new_task(task_id, name, request.version, request.chorus)
+        service.new_task(task_id, name, request.version, request.chorus, request.singer)
     except RuntimeError as problem:
         raise HTTPException(status_code=409, detail=str(problem)) from problem
-    background.add_task(service.run, task_id, name, request.version, request.chorus)
+    background.add_task(service.run, task_id, name, request.version, request.chorus, request.singer)
     return {"task_id": task_id, "song": name}

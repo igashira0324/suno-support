@@ -48,12 +48,12 @@ class Case(unittest.TestCase):
         self.audio = self.base / "曲 その1.wav"
         self.audio.write_bytes(b"RIFF")
 
-    def make(self, name: str, version: int, chorus: bool = True, ok: bool = True) -> None:
+    def make(self, name: str, version: int, chorus: bool = True, ok: bool = True, singer: str = "") -> None:
         """できあがった曲があることにする。"""
-        folder = make_song.HERE / "work" / name / make_song.out_name(version, chorus)
+        folder = make_song.HERE / "work" / name / make_song.out_name(version, chorus, singer)
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "check.json").write_text(json.dumps({"ok": ok, "checks": [{"key": "melody", "ok": ok}]}), encoding="utf-8")
-        for path in make_song.files_of(name, version, chorus).values():
+        for path in make_song.files_of(name, version, chorus, singer).values():
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"x")
 
@@ -71,11 +71,23 @@ class Songs(Case):
         self.audio.unlink()
         make_song.seals(first)                                          # 元のファイルが消えても、写しで続けられる
 
+    def test_lists_each_voice_of_a_song(self) -> None:
+        name = service.prepare(self.audio, "[Verse 1]\nあ")
+        self.make(name, 6)
+        make_song.write(make_song.steps_folder(name) / make_song.WANTED, {"version": 6, "chorus": True, "who": "metan"})
+        self.assertEqual(service.songs()[0]["unfinished"], {"version": 6, "chorus": True, "singer": "metan"})
+        self.make(name, 6, singer="metan")
+        found = service.songs()[0]
+        self.assertEqual((sorted(r["singer"] for r in found["versions"]), found["unfinished"]), (["", "metan"], None))
+        self.assertEqual(len({r["audio_url"] for r in found["versions"]}), 2)
+        make_song.write(make_song.steps_folder(name) / make_song.WANTED, {"version": 6, "chorus": True})       # 歌声を選べるようになる前の記録
+        self.assertIsNone(service.songs()[0]["unfinished"])
+
     def test_lists_what_is_made_and_what_stopped(self) -> None:
         name = service.prepare(self.audio, "[Verse 1]\nあ", title="題 #1")
         self.assertEqual(service.songs(), [])
         make_song.write(make_song.steps_folder(name) / make_song.WANTED, {"version": 4, "chorus": True})
-        self.assertEqual([(s["title"], s["versions"], s["unfinished"]) for s in service.songs()], [("題 #1", [], {"version": 4, "chorus": True})])
+        self.assertEqual([(s["title"], s["versions"], s["unfinished"]) for s in service.songs()], [("題 #1", [], {"version": 4, "chorus": True, "singer": ""})])
         self.make(name, 4)
         self.make(name, 5, chorus=False, ok=False)
         found = service.songs()[0]
@@ -91,7 +103,7 @@ class Running(Case):
     def fake(self, behave):
         """make_song.Runner の代わり。behave(runner) が中身。"""
         class Runner:
-            def __init__(self, name, version, chorus, say=None, gpu=None):
+            def __init__(self, name, version, chorus, say=None, gpu=None, who=""):
                 self.steps = [make_song.Step("read", "採譜する", "gpu", 1, ()), make_song.Step("b", "歌う", "cpu", 1, ())]
                 self.gpu, self.stopped = gpu, threading.Event()
 
@@ -105,7 +117,7 @@ class Running(Case):
     def go(self, behave, version: int = 5) -> dict:
         name = service.prepare(self.audio, "[Verse 1]\nあ")
         service.new_task("t1", name, version, True)
-        with self.fake(behave), mock.patch.object(make_song, "export", lambda *a: self.make(*a)):
+        with self.fake(behave), mock.patch.object(make_song, "export", lambda name, version, chorus, who: self.make(name, version, chorus, singer=who)):
             service.run("t1", name, version, True)
         return tasks["t1"]
 
@@ -226,11 +238,27 @@ class Api(Case):
     def test_start_a_new_song_and_another_version(self) -> None:
         got = self.start(instrumental_url=str(self.audio), lyrics="[Verse 1]\nあ\n[Chorus]\nい", title="題")
         name = got["song"]
-        self.assertEqual(self.ran, [(got["task_id"], name, make_song.DEFAULT_VERSION, True)])
+        self.assertEqual(self.ran, [(got["task_id"], name, make_song.DEFAULT_VERSION, True, "")])
         self.assertEqual(self.refused(song=name, version=3), 409)                        # 1 つずつ
         tasks[got["task_id"]]["status"] = "completed"
         self.start(song=name, version=3, chorus=False)
-        self.assertEqual(self.ran[-1][1:], (name, 3, False))
+        self.assertEqual(self.ran[-1][1:], (name, 3, False, ""))
+
+    def test_a_character_s_voice(self) -> None:
+        """選べる歌声の一覧、知らない歌声、VOICEVOX が入っていないとき。"""
+        body = {"instrumental_url": str(self.audio), "lyrics": "[Chorus]\nあ"}
+        with mock.patch.object(make_song, "ENGINE", self.audio):
+            found = router.health()["singers"]
+            self.assertEqual((found[0]["key"], found[0]["ready"]), ("", True))
+            self.assertIn(("zundamon", "VOICEVOX:ずんだもん", True), [(s["key"], s["credit"], s["ready"]) for s in found])
+            self.assertEqual(self.refused(**body, singer="nobody"), 400)
+            self.start(**body, singer="zundamon")
+        self.assertEqual(self.ran[-1][2:], (make_song.DEFAULT_VERSION, True, "zundamon"))
+        tasks.clear()
+        with mock.patch.object(make_song, "ENGINE", self.base / "no.exe"):
+            self.assertEqual([s["key"] for s in router.health()["singers"] if s["ready"]], [""])
+            self.assertEqual(self.refused(**body, singer="zundamon"), 503)
+            self.start(**body)                                                          # 標準の歌声は、いつでも作れる
 
     def test_refuses_what_cannot_work(self) -> None:
         sung = "[Chorus]\nあ"

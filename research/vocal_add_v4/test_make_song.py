@@ -53,6 +53,22 @@ class Steps(Folder):
         self.assertEqual(keys(6) & keys(5), {"split", "read", "plan", "choose"})                        # つなげる置き方は、楽譜から先が別
         self.assertFalse(any("choir" in k or "clean" in k for k in {s.key for s in ms.steps_of("t", 5, False)}))
 
+    def test_a_character_only_adds_to_the_end(self):
+        """歌声を替えても、標準の歌声の版と同じ工程を使う (標準の版があれば、足した 4 つだけを動かす)。標準の版の工程は、1 つも変わらない。"""
+        for chorus in (True, False):
+            usual, own = ms.steps_of("t", 6, chorus), ms.steps_of("t", 6, chorus, "zundamon")
+            keys = {s.key for s in usual}
+            self.assertEqual([s.key.split("_")[0] for s in own if s.key not in keys], ["char", "words", "mix", "check"])
+            self.assertEqual([(s.key, ms.commands_of(s), s.needs, s.makes) for s in own if s.key in keys], [(s.key, ms.commands_of(s), s.needs, s.makes) for s in usual[:-2]])
+            self.assertEqual("--doubles" in " ".join(own[-4].chains[0][0]), chorus)
+            seen = set()
+            for s in own:
+                self.assertTrue(set(s.needs) <= seen, s.key)
+                seen.add(s.key)
+        names = {ms.files_of("t", 6, c, who)["mix"].name for c in (True, False) for who in ("", "zundamon", "metan")}
+        self.assertEqual(len(names), 6)
+        self.assertIn("a_t_v6_zundamon.mp3", names)
+
     def test_new_words_redo_only_what_uses_them(self):
         steps = ms.steps_of("t", 5)
         for s in steps:
@@ -147,11 +163,13 @@ class Steps(Folder):
 
     def test_the_number_asked_before_is_kept(self):
         """番号を書かずに続きを頼まれたら、前と同じ番号で作る。標準の番号を変えたあとでも、途中の曲が別の番号に変わらない。"""
-        self.assertEqual(ms.wanted("t"), (ms.DEFAULT_VERSION, True))
-        ms.write(ms.steps_folder("t") / ms.WANTED, {"version": 3, "chorus": False})
-        self.assertEqual(ms.wanted("t"), (3, False))
+        self.assertEqual(ms.wanted("t"), (ms.DEFAULT_VERSION, True, ""))
+        ms.write(ms.steps_folder("t") / ms.WANTED, {"version": 3, "chorus": False})        # 歌声を選べるようになる前の記録
+        self.assertEqual(ms.wanted("t"), (3, False, ""))
+        ms.write(ms.steps_folder("t") / ms.WANTED, {"version": 6, "chorus": True, "who": "zundamon"})
+        self.assertEqual(ms.wanted("t"), (6, True, "zundamon"))
         ms.write(ms.steps_folder("t") / ms.WANTED, {"version": 99, "chorus": True})       # 無くなった番号
-        self.assertEqual(ms.wanted("t"), (ms.DEFAULT_VERSION, True))
+        self.assertEqual(ms.wanted("t"), (ms.DEFAULT_VERSION, True, ""))
 
     def test_only_what_a_step_needs(self):
         steps = ms.steps_of("t", 5)

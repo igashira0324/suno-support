@@ -25,6 +25,7 @@ export const SongVocalPanel: React.FC = () => {
     const [caption, setCaption] = useState('');
     const [version, setVersion] = useState<number | null>(null);
     const [chorus, setChorus] = useState(true);
+    const [singer, setSinger] = useState('');
     const [taskId, setTaskId] = useState<string | null>(null);
     const [task, setTask] = useState<SongTask | null>(null);
     const [starting, setStarting] = useState(false);
@@ -116,10 +117,13 @@ export const SongVocalPanel: React.FC = () => {
     };
 
     const busy = starting || taskId !== null;
-    const chosen = version ?? health?.versions.find(v => v.default)?.number ?? 5;
+    const chosen = version ?? health?.versions.find(v => v.default)?.number ?? 6;
     const hasSource = !!file || !!kept;
     const canStart = !busy && !!health?.ready && hasSource && !!lyrics.trim();
-    const again = (song: string) => (v: number, c: boolean) => start(async () => ({ song, version: v, chorus: c }));
+    const again = (song: string) => (v: number, c: boolean, s: string) => start(async () => ({ song, version: v, chorus: c, singer: s }));
+    const singers = health?.singers ?? [];
+    const picked = singers.find(s => s.key === singer);
+    const nameOf = (key: string) => (key ? `・${singers.find(s => s.key === key)?.name ?? key}の声` : '');
 
     return (
         <div className="space-y-5">
@@ -199,6 +203,27 @@ export const SongVocalPanel: React.FC = () => {
                 </label>
             </fieldset>
 
+            {singers.length > 1 && (
+                <fieldset className="space-y-2">
+                    <legend className="text-xs font-bold text-slate-400">歌声</legend>
+                    <div className="flex flex-wrap gap-2">
+                        {singers.map(s => (
+                            <label key={s.key} title={s.ready ? undefined : 'VOICEVOX ENGINE が見つかりません'}
+                                className={`flex items-center gap-2 px-3 py-2 rounded-lg border text-sm font-bold focus-within:ring-2 focus-within:ring-cyan-500 ${s.ready ? 'cursor-pointer' : 'opacity-40'} ${singer === s.key ? 'border-cyan-500 bg-cyan-500/10 text-slate-100' : 'border-white/10 bg-slate-900/40 text-slate-300 hover:border-white/25'}`}>
+                                <input type="radio" name="song-vocal-singer" className="accent-cyan-500" disabled={!s.ready} checked={singer === s.key} onChange={() => setSinger(s.key)} />
+                                {s.name}
+                            </label>
+                        ))}
+                    </div>
+                    {picked?.key && (
+                        <p className="text-[11px] text-slate-400 leading-relaxed">
+                            旋律や区切りはそのままで、主役の声だけを替えます（コーラスは標準の歌声）。標準の歌ができてから、さらに 4 分ほどかかります。
+                            公開するときは「{picked.credit}」と書いてください（<a href={picked.terms} target="_blank" rel="noreferrer" className="text-cyan-400 underline">利用規約</a>）。
+                        </p>
+                    )}
+                </fieldset>
+            )}
+
             <details className="text-xs">
                 <summary className="cursor-pointer text-slate-400 hover:text-slate-200">曲の雰囲気を伝える（任意・英語）</summary>
                 <textarea className={`${field} mt-2`} rows={2} value={caption} maxLength={1000} onChange={e => setCaption(e.target.value)}
@@ -207,7 +232,7 @@ export const SongVocalPanel: React.FC = () => {
 
             <div className="flex flex-wrap items-center gap-3">
                 <button type="button" disabled={!canStart}
-                    onClick={() => start(async () => ({ instrumental_url: await path(), lyrics, title, caption, version: chosen, chorus }))}
+                    onClick={() => start(async () => ({ instrumental_url: await path(), lyrics, title, caption, version: chosen, chorus, singer }))}
                     className="flex items-center gap-2 px-5 py-2 rounded-lg text-sm font-bold bg-cyan-600 text-white disabled:opacity-40">
                     <Play className="w-4 h-4" />
                     {busy ? '作っています…' : '歌を付ける'}
@@ -231,13 +256,13 @@ export const SongVocalPanel: React.FC = () => {
                             </div>
                             {song.unfinished && !song.task_id && (
                                 <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl border border-amber-500/30 bg-amber-500/5 text-xs text-amber-100">
-                                    <span>{song.unfinished.version} 番{song.unfinished.chorus ? '' : '（コーラスなし）'}は、途中で止まっています</span>
-                                    <button type="button" disabled={busy} onClick={() => again(song.song)(song.unfinished!.version, song.unfinished!.chorus)}
+                                    <span>{song.unfinished.version} 番{nameOf(song.unfinished.singer)}{song.unfinished.chorus ? '' : '（コーラスなし）'}は、途中で止まっています</span>
+                                    <button type="button" disabled={busy} onClick={() => again(song.song)(song.unfinished!.version, song.unfinished!.chorus, song.unfinished!.singer)}
                                         className="px-2 py-1 rounded bg-amber-600 text-white font-bold disabled:opacity-40">続きから作る</button>
                                 </div>
                             )}
                             {song.versions.map(result => (
-                                <SongResultCard key={`${result.version}-${result.chorus}`} result={result} made={song.versions} versions={health?.versions ?? []} disabled={busy} onMake={again(song.song)} />
+                                <SongResultCard key={`${result.version}-${result.chorus}-${result.singer}`} result={result} made={song.versions} versions={health?.versions ?? []} singers={singers} disabled={busy} onMake={again(song.song)} />
                             ))}
                         </div>
                     ))}
@@ -245,7 +270,7 @@ export const SongVocalPanel: React.FC = () => {
             )}
 
             <p className="text-[11px] text-slate-500 leading-relaxed">
-                自分で聴くぶんには、そのまま使えます。公開するときは、元の曲の権利者の許可と、歌声「コシラズ」の表記が要ります。旋律の読み取りに使う AI（SheetSage2）は非商用の約束なので、商用では使えません。
+                自分で聴くぶんには、そのまま使えます。公開するときは、元の曲の権利者の許可と、歌声の表記（標準の歌声は「コシラズ」、キャラクターは「VOICEVOX:ずんだもん」など）が要ります。旋律の読み取りに使う AI（SheetSage2）は非商用の約束なので、商用では使えません。
             </p>
         </div>
     );

@@ -1,8 +1,9 @@
 """伴奏と歌詞から、「インストの主旋律をなぞって歌い、後半へ向けてコーラスが厚くなる」歌付与を最後まで作る。アプリの「ACE Music」タブも、このプログラムを使う。
 
-    server/venv make_song.py <曲> --instrumental 伴奏.mp3 --lyrics 歌詞.txt [--version 5] [--no-chorus] [--caption "…"] [--until score]
+    server/venv make_song.py <曲> --instrumental 伴奏.mp3 --lyrics 歌詞.txt [--version 6] [--no-chorus] [--caption "…"] [--until score]
     server/venv make_song.py <曲>                         作りかけの続き (番号を書かなければ、前に頼んだ番号)
     server/venv make_song.py <曲> --version 3             同じ曲の別の版 (済んだ工程はやり直さない)
+    server/venv make_song.py <曲> --who zundamon          歌声を、VOICEVOX のキャラクターに替えた版 (標準の歌声の版ができていれば、3〜4 分)
     server/venv make_song.py <曲> --list                  工程の一覧と、済んだかどうか、かかった時間 (めやすよりずっと長ければ「遅い」と出る)
     server/venv make_song.py <曲> --again takes_words_e   その工程と、それを使う後の工程をやり直す
     server/venv make_song.py <曲> --stop                  別の窓や裏で動いているものを止める (続きから始められる)
@@ -33,6 +34,10 @@ from pathlib import Path
 from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.append(str(HERE))
+from sing_voicevox import CHARACTERS, ENGINE  # noqa: E402
+
 OLD = HERE.parent / "vocal_add_v3"
 ROOT = HERE.parents[1]
 SERVER = ROOT / "server" / "venv" / "Scripts" / "python.exe"
@@ -62,7 +67,7 @@ VERSIONS: Dict[int, Version] = {
     5: Version("words", LITTLE, 0.3, "歌い回しを少し・言葉の頭をそろえる", "4 に加えて、言葉の始まりを主旋律の音の始まりにそろえる"),
     6: Version("flow", LITTLE, 0.3, "歌い回しを少し・歌をつなげる", "5 に加えて、行の終わりを旋律に合わせてのばし、次の行へつなげる"),
 }
-DEFAULT_VERSION = 5                               # 好みの番号が決まったら、ここだけを変える
+DEFAULT_VERSION = 6                               # 好みの番号が決まったら、ここだけを変える (2026-12-26 に 5 から。「とても素晴らしい」)
 PATIENCE = 3 * 3600.0                             # ほかの作業が GPU を使い終わるのを待つ上限 (秒)
 GLIDE = 0.040                                     # 声の高さが、音から音へ移るのにかかる時間 (秒)。楽譜では主旋律と同じでも、1 音ごとにこのぶんは外れる (これまでの 9 つの歌で 0.029〜0.044)
 USUAL_NOTE = 0.30                                 # 1 音の長さが分からないときに使う、ふつうの長さ (秒)
@@ -179,11 +184,12 @@ def blocked(task: str, steps: Sequence[Step]) -> str:
 
 # ── 工程の一覧 ───────────────────────────────────────────────────────────
 
-def out_name(version: int, chorus: bool) -> str:
-    return f"song_v{version}" + ("" if chorus else "_solo")
+def out_name(version: int, chorus: bool, who: str = "") -> str:
+    return f"song_v{version}" + (f"_{who}" if who else "") + ("" if chorus else "_solo")
 
 
-def steps_of(task: str, version: int = DEFAULT_VERSION, chorus: bool = True) -> List[Step]:
+def steps_of(task: str, version: int = DEFAULT_VERSION, chorus: bool = True, who: str = "") -> List[Step]:
+    """who = 歌声のキャラクター (sing_voicevox.CHARACTERS)。空なら標準の歌声。"""
     v = VERSIONS[version]
     song, whole = seals(task)
     caption = read(source_file(task)).get("caption", "")
@@ -253,11 +259,21 @@ def steps_of(task: str, version: int = DEFAULT_VERSION, chorus: bool = True) -> 
              one(py("more_takes.py", task, "--of", f"comp_{tail}", "--out", f"best_{tail}", *(("--caption", caption) if caption else ()))), (f"comp_{tail}",),
              (work / f"best_{tail}" / "render.wav", work / f"best_{tail}" / "judge.json")),
     ]
-    name = out_name(version, chorus)
+    name, voice, ready = out_name(version, chorus, who), f"best_{tail}", f"more_{tail}"
+    if who:                                                                                          # 標準の歌声の歌ができてから、その旋律・区切り・高さの動きのまま、声だけを替える
+        sung, own = voice, f"{who}_{tail}" + ("" if chorus else "_solo")
+        steps += [
+            Step(f"char_{own}", f"{CHARACTERS[who].name}の声で歌う", "cpu", 2.5,
+                 one(py("sing_voicevox.py", task, "--who", who, "--score", lead, "--of", sung, "--out", own, *(("--doubles",) if chorus else ()))), (ready,),
+                 (work / own / "render.wav", work / own / "job.json")),
+            Step(f"words_{own}", "言葉を確かめる", "gpu", 0.5, one(py("judge.py", task, own, "--words", "--models", "large-v3-turbo", "small", "--no-like", "--voice", lead)), (f"char_{own}",),
+                 (work / own / "judge.json",), 5000),
+        ]
+        voice, ready = own, f"words_{own}"
     steps += [
         Step(f"mix_{name}", "音量を整えて混ぜる", "gpu", 1.0,                                               # 混ぜるのは CPU だが、声の高さを読むのは GPU のほうがずっと早い
-             one(py("balance.py", task, "mix", "--score", lead, "--voice", f"best_{tail}", *(("--choir", rule) if chorus else ()), "--out", name, "--phrase", v.phrase)),
-             (f"more_{tail}",) + ((f"clean_{rule}",) if chorus else ()), (work / name / "render.wav", work / name / "balance.json"), 5000),
+             one(py("balance.py", task, "mix", "--score", lead, "--voice", voice, *(("--choir", rule) if chorus else ()), "--out", name, "--phrase", v.phrase)),
+             (ready,) + ((f"clean_{rule}",) if chorus else ()), (work / name / "render.wav", work / name / "balance.json"), 5000),
         Step(f"check_{name}", "できを確かめる", "cpu", 0.4, one(py("check_song.py", task, name, "--score", lead)), (f"mix_{name}",), (work / name / "check.json",)),
     ]
     return steps
@@ -306,13 +322,13 @@ def adopt(task: str, steps: Sequence[Step]) -> List[str]:
     return taken
 
 
-def wanted(task: str) -> Tuple[int, bool]:
-    """前に頼まれた版と、コーラスを付けるか。初めての曲なら、標準の版。"""
+def wanted(task: str) -> Tuple[int, bool, str]:
+    """前に頼まれた版と、コーラスを付けるか、歌声のキャラクター。初めての曲なら、標準の版と歌声。"""
     try:
         found = read(steps_folder(task) / WANTED)
     except (OSError, ValueError):
-        return DEFAULT_VERSION, True
-    return (found["version"] if found["version"] in VERSIONS else DEFAULT_VERSION), found["chorus"]
+        return DEFAULT_VERSION, True, ""
+    return (found["version"] if found["version"] in VERSIONS else DEFAULT_VERSION), found["chorus"], (found.get("who", "") if found.get("who", "") in CHARACTERS else "")
 
 
 def only(steps: Sequence[Step], name: str) -> List[Step]:
@@ -406,9 +422,9 @@ class Runner:
 
     gpu = GPU の工程のあいだだけ入る with の中身を返す関数 (アプリの GPU の順番待ち)。渡すと、子のプログラムは自分では予約しない。"""
 
-    def __init__(self, task: str, version: int = DEFAULT_VERSION, chorus: bool = True, say: Callable[[dict], None] = lambda event: None, gpu: Optional[Callable] = None):
-        self.task, self.version, self.chorus, self.say, self.gpu = task, version, chorus, say, gpu
-        self.steps = steps_of(task, version, chorus)
+    def __init__(self, task: str, version: int = DEFAULT_VERSION, chorus: bool = True, say: Callable[[dict], None] = lambda event: None, gpu: Optional[Callable] = None, who: str = ""):
+        self.task, self.version, self.chorus, self.say, self.gpu, self.who = task, version, chorus, say, gpu, who
+        self.steps = steps_of(task, version, chorus, who)
         self.stopped, self.children, self.lock = threading.Event(), {}, threading.Lock()
         self.scale, self.waiting = 1.0, False
 
@@ -421,7 +437,7 @@ class Runner:
 
     def run(self) -> Path:
         """最後まで動かす。返すのは、できあがりのフォルダ。"""
-        write(steps_folder(self.task) / WANTED, {"version": self.version, "chorus": self.chorus})
+        write(steps_folder(self.task) / WANTED, {"version": self.version, "chorus": self.chorus, "who": self.who})
         stop = steps_folder(self.task) / STOP
         stop.unlink(missing_ok=True)
         ok = finished(self.task, self.steps)
@@ -461,7 +477,7 @@ class Runner:
             raise Stopped("止めました。続きから始められます")
         if failure:
             raise Failed(f"「{failure[0].title}」で止まりました。{failure[1]}")
-        return HERE / "work" / self.task / out_name(self.version, self.chorus)
+        return HERE / "work" / self.task / out_name(self.version, self.chorus, self.who)
 
     def _tell(self, what: str, step: Optional[Step], ok: Set[str], busy: Dict[str, Tuple[Step, float]], **more) -> None:
         now = time.time()
@@ -564,17 +580,18 @@ def kill_tree(child: subprocess.Popen) -> None:
         child.kill()
 
 
-def files_of(task: str, version: int, chorus: bool) -> Dict[str, Path]:
+def files_of(task: str, version: int, chorus: bool, who: str = "") -> Dict[str, Path]:
     """聞く用・保存用のファイルの置き場所。mix = 歌入りの MP3、vocals = 歌だけの MP3、wav = 歌入りの WAV (48 kHz・24 bit)"""
     title = re.sub(r'[\\/:*?"<>|#%&\s]+', "_", read(source_file(task)).get("title") or task).strip("_")[:60] or task
     short = task[3:11] if task.startswith("sv_") else task      # 同じ題名の曲どうしが重ならないように付ける
-    stem = (title if title == task else f"{title}_{short}") + f"_v{version}" + ("" if chorus else "_solo")
+    stem = (title if title == task else f"{title}_{short}") + out_name(version, chorus, who).removeprefix("song")
     return {"mix": OUTPUTS / f"{stem}.mp3", "vocals": OUTPUTS / f"{stem}_vocals.mp3", "wav": OUTPUTS / f"{stem}.wav"}
 
 
-def export(task: str, version: int = DEFAULT_VERSION, chorus: bool = True) -> Dict[str, Path]:
+def export(task: str, version: int = DEFAULT_VERSION, chorus: bool = True, who: str = "") -> Dict[str, Path]:
     """できあがりを outputs/song_vocal/ に置く。作り直した曲の前のできあがりは、消さずに、作った日時を付けて残す (どちらにするかは、聴き比べて決める)。"""
-    made, out = HERE / "work" / task / out_name(version, chorus), files_of(task, version, chorus)
+    made, out = HERE / "work" / task / out_name(version, chorus, who), files_of(task, version, chorus, who)
+    credit = ("-metadata", f"comment={CHARACTERS[who].credit}") if who else ()                      # 公開するときに要る表記を、ファイルにも残しておく
     OUTPUTS.mkdir(parents=True, exist_ok=True)
     for key, source in (("mix", made / "render.wav"), ("vocals", made / "vocals.wav"), ("wav", made / "render.wav")):
         path = out[key]
@@ -590,7 +607,7 @@ def export(task: str, version: int = DEFAULT_VERSION, chorus: bool = True) -> Di
         if path.suffix == ".wav":
             shutil.copyfile(source, path)
         else:
-            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(source), "-c:a", "libmp3lame", "-b:a", "320k", str(path)], check=True,
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(source), "-c:a", "libmp3lame", "-b:a", "320k", *credit, str(path)], check=True,
                            creationflags=NO_WINDOW if os.name == "nt" else 0)
     return out
 
@@ -604,6 +621,7 @@ def main() -> None:
     ap.add_argument("--title", default="")
     ap.add_argument("--version", type=int, choices=sorted(VERSIONS), help=f"歌い方の番号。省くと、前に頼んだ番号 (初めての曲は {DEFAULT_VERSION})")
     ap.add_argument("--no-chorus", action="store_true")
+    ap.add_argument("--who", choices=["standard", *CHARACTERS], help="歌声。" + "、".join(f"{k} = {c.name}" for k, c in CHARACTERS.items()) + "。省くと、前に頼んだ歌声 (初めての曲と、--version を書いたときは standard)")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--until", metavar="工程", help="その工程まで (score なら 3 分ほど)。長い工程に入る前に、歌う位置と、旋律が合いそうかを見る")
     ap.add_argument("--again", nargs="*", default=[], metavar="工程")
@@ -621,9 +639,11 @@ def main() -> None:
             return
         if a.instrumental:
             set_source(a.task, a.instrumental, a.lyrics.read_text(encoding="utf-8-sig"), a.caption, a.title)
-        version, chorus = wanted(a.task)
-        version, chorus = a.version or version, not a.no_chorus and (chorus or a.version is not None)
-        steps = steps_of(a.task, version, chorus)
+        version, chorus, who = wanted(a.task)
+        version, chorus, who = a.version or version, not a.no_chorus and (chorus or a.version is not None), (a.who or ("standard" if a.version else who)).replace("standard", "")
+        steps = steps_of(a.task, version, chorus, who)
+        if who and not ENGINE.is_file():
+            raise Failed(f"VOICEVOX ENGINE が見つかりません: {ENGINE}")
         unknown = [k for k in a.again if k not in {s.key for s in steps}]
         if unknown:
             raise Failed(f"そういう工程はありません: {unknown}。--list で確かめてください")
@@ -671,9 +691,9 @@ def main() -> None:
                 print(f"{time.strftime('%H:%M:%S')}   GPU のメモリーを、ほかのプログラムが使っています。空いたら自動で続けます", flush=True)
                 told.append(True)
 
-        print(f"{version} 番{'' if chorus else ' (コーラスなし) '}で作ります", flush=True)
+        print(f"{version} 番{'' if chorus else ' (コーラスなし) '}{'、' + CHARACTERS[who].name + 'の声' if who else ''}で作ります", flush=True)
         from gpu_turn import Lease
-        runner = Runner(a.task, version, chorus, say)
+        runner = Runner(a.task, version, chorus, say, who=who)
         runner.gpu = lambda step: Lease(PATIENCE, "歌付与", runner.stopped.is_set)
         if a.until:
             runner.steps = only(runner.steps, a.until)
@@ -687,10 +707,12 @@ def main() -> None:
                 tell(step.key)
             return
         print(made / "render.wav")
-        for path in export(a.task, version, chorus).values():
+        for path in export(a.task, version, chorus, who).values():
             print(path)
         for row in read(made / "check.json")["checks"]:
             print(f"  {'合格' if row['ok'] else '要確認'}  {row['title']}: {row['said']}")
+        if who:
+            print(f"公開するときの表記: {CHARACTERS[who].credit} (規約: {CHARACTERS[who].terms})")
     except (Failed, Stopped) as problem:
         raise SystemExit(str(problem))
 

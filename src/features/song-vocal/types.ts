@@ -7,11 +7,21 @@ export interface Version {
     default: boolean;
 }
 
+/** 歌声。key が空なら標準の歌声、ほかは VOICEVOX のキャラクター */
+export interface Singer {
+    key: string;
+    name: string;
+    credit: string;                  // 公開するときに書く表記
+    terms: string;                   // 規約の URL
+    ready: boolean;                  // VOICEVOX が入っていて、選べる
+}
+
 export interface Health {
     ready: boolean;
     missing: string[];
     busy: string;                    // GPU のメモリーが空かないので作れないときの、理由と直し方
     versions: Version[];
+    singers: Singer[];
     task_id: string | null;          // いま動いている仕事
 }
 
@@ -40,6 +50,7 @@ export interface SongResult {
     title: string;
     version: number;
     chorus: boolean;
+    singer: string;                                                // Singer の key
     ok: boolean;
     checks: Check[];
     made_at: number;
@@ -55,7 +66,7 @@ export interface Song {
     caption: string;
     instrumental: string;                                          // 伴奏の、サーバー側の場所
     versions: SongResult[];                                        // 新しい順
-    unfinished: { version: number; chorus: boolean } | null;       // 途中で止まっている版
+    unfinished: { version: number; chorus: boolean; singer: string } | null;       // 途中で止まっている版
     task_id: string | null;
 }
 
@@ -80,5 +91,5 @@ export interface SongTask {
 }
 
 export type StartParams =
-    | { instrumental_url: string; lyrics: string; title: string; caption: string; version: number; chorus: boolean }
-    | { song: string; version: number; chorus: boolean };
+    | { instrumental_url: string; lyrics: string; title: string; caption: string; version: number; chorus: boolean; singer: string }
+    | { song: string; version: number; chorus: boolean; singer: string };

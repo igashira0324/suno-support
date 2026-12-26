@@ -109,9 +109,10 @@ def mix(a) -> None:
             voices.append((name, part, side))
         chorus = [k for k, kind in enumerate(kinds, 1) if kind == "chorus"]
         job = read(base / a.voice / "job.json")
-        heard = {t: read(base / t / "comp_small.json")["cer"] for t in job["takes"] if (base / t / "comp_small.json").exists()}
+        heard = {t: read(base / t / "comp_small.json")["cer"] for t in job.get("takes", []) if (base / t / "comp_small.json").exists()}
         places["double"] = {k: 0.0 for k in chorus}
-        voices += [(name, "double", side) for name, side in zip(doubles(job, [i for k in chorus for i in lines[k]], heard), (1, -1))]
+        extra = job["doubles"] if "doubles" in job else doubles(job, [i for k in chorus for i in lines[k]], heard)      # キャラクターの声の版は、重ねる 2 本も同じ声で歌ってある
+        voices += [(name, "double", side) for name, side in zip(extra, (1, -1))]
     rows = []
     for turn in range(TURNS):
         harmony = [f"{name}:{PARTS[part][0]:g}:{side * PARTS[part][1]:g}:{written(places[part])}" for name, part, side in voices]

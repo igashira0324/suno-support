@@ -2,30 +2,35 @@ import React, { useState } from 'react';
 import { AlertTriangle, Check, Download } from 'lucide-react';
 import { toApiUrl } from '../../../api/client';
 import DownloadButton from '../../../components/DownloadButton';
-import { SongResult, Version } from '../types';
+import { Singer, SongResult, Version } from '../types';
 
 interface SongResultCardProps {
     result: SongResult;
     made: SongResult[];                 // 同じ曲の、できているもの
     versions: Version[];
+    singers: Singer[];
     disabled: boolean;
-    onMake: (version: number, chorus: boolean) => void;
+    onMake: (version: number, chorus: boolean, singer: string) => void;
 }
 
 /** できた曲。聴く・保存する・検査の結果を見る・同じ曲を別の版で作る。 */
-export const SongResultCard: React.FC<SongResultCardProps> = ({ result, made, versions, disabled, onMake }) => {
+export const SongResultCard: React.FC<SongResultCardProps> = ({ result, made, versions, singers, disabled, onMake }) => {
     const [part, setPart] = useState<'audio_url' | 'vocals_url'>('audio_url');
     const failed = result.checks.filter(check => !check.ok);
-    const missing = (version: number, chorus: boolean) => !made.some(r => r.version === version && r.chorus === chorus);
+    const missing = (version: number, chorus: boolean, singer = result.singer) => !made.some(r => r.version === version && r.chorus === chorus && r.singer === singer);
     const others = versions.filter(v => missing(v.number, result.chorus));
     const other = missing(result.version, !result.chorus);
-    const name = `${result.title}_v${result.version}${result.chorus ? '' : '_solo'}`;
+    const voices = singers.filter(s => s.ready && missing(result.version, result.chorus, s.key));
+    const [voice, setVoice] = useState('');
+    const next = voices.find(s => s.key === voice) ?? voices[0];
+    const singer = singers.find(s => s.key === result.singer);
+    const name = `${result.title}_v${result.version}${result.singer ? `_${result.singer}` : ''}${result.chorus ? '' : '_solo'}`;
 
     return (
         <article className="p-4 rounded-xl bg-slate-900/60 border border-white/10 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
                 <h4 className="text-sm font-bold text-slate-100 min-w-0 truncate">
-                    {result.version} 番
+                    {result.version} 番{result.singer && `・${singer?.name ?? result.singer}`}
                     <span className="ml-2 text-xs font-normal text-slate-400">
                         {versions.find(v => v.number === result.version)?.title}{result.chorus ? '' : '（コーラスなし）'}
                     </span>
@@ -56,13 +61,13 @@ export const SongResultCard: React.FC<SongResultCardProps> = ({ result, made, ve
                     <span className="ml-auto flex flex-wrap items-center gap-2 text-slate-400">
                         同じ曲を
                         {others.map(v => (
-                            <button key={v.number} type="button" disabled={disabled} title={v.about} onClick={() => onMake(v.number, result.chorus)}
+                            <button key={v.number} type="button" disabled={disabled} title={v.about} onClick={() => onMake(v.number, result.chorus, result.singer)}
                                 className="px-2 py-1 rounded border border-white/10 text-slate-200 hover:bg-slate-800 disabled:opacity-40">
                                 {v.number} 番でも作る
                             </button>
                         ))}
                         {other && (
-                            <button type="button" disabled={disabled} onClick={() => onMake(result.version, !result.chorus)}
+                            <button type="button" disabled={disabled} onClick={() => onMake(result.version, !result.chorus, result.singer)}
                                 className="px-2 py-1 rounded border border-white/10 text-slate-200 hover:bg-slate-800 disabled:opacity-40">
                                 {result.chorus ? 'コーラスなしで作る' : 'コーラスを付けて作る'}
                             </button>
@@ -70,6 +75,23 @@ export const SongResultCard: React.FC<SongResultCardProps> = ({ result, made, ve
                     </span>
                 )}
             </div>
+
+            {next && (
+                <div className="flex flex-wrap items-center justify-end gap-2 text-xs text-slate-400">
+                    <label className="flex items-center gap-2">
+                        歌声を替える
+                        <select value={next.key} disabled={disabled} onChange={e => setVoice(e.target.value)} className="bg-slate-900 border border-white/10 rounded px-2 py-1 text-slate-200">
+                            {voices.map(s => <option key={s.key} value={s.key}>{s.name}</option>)}
+                        </select>
+                    </label>
+                    <button type="button" disabled={disabled} onClick={() => onMake(result.version, result.chorus, next.key)}
+                        className="px-2 py-1 rounded border border-white/10 text-slate-200 hover:bg-slate-800 disabled:opacity-40">
+                        この声で作る
+                    </button>
+                </div>
+            )}
+
+            {singer?.credit && <p className="text-[11px] text-slate-400">公開するときの表記: {singer.credit}</p>}
 
             <details className="text-xs" open={!result.ok}>
                 <summary className="cursor-pointer text-slate-400 hover:text-slate-200">検査の結果（{result.checks.length} 項目）</summary>
