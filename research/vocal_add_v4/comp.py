@@ -71,6 +71,7 @@ def main() -> None:
     ap.add_argument("--cut", type=float, default=0.3, help="言葉の途中ではっきり切れた所 (phrase_check.py) 1 つの減点。かな 12 文字の行で、4 文字を聞き違えられるのと同じ")
     ap.add_argument("--flip", type=float, default=0.3, help="声が裏返った所 (check_song.flips) 1 つの減点。--pitch は音の頭と終わりを見ないので、短い音の裏返りはこちらで数える")
     ap.add_argument("--miss", type=float, default=0.0, help="高さの中央値が半音の半分以上ずれた音 (check_song.off_notes) 1 つの減点。--pitch は時間の割合なので、短い音が丸ごと外れてもほとんど効かない")
+    ap.add_argument("--gasp", type=float, default=0.0, help="楽譜では休むのに、息を継がずに次の行へ続けて歌った所 (phrase_check.breathless) 1 つの減点。0 なら測らない")
     ap.add_argument("--buzz", type=float, default=0.0, help="機械っぽい響き (buzz_check.by_line) の重み。0 なら測らない (1 本 6 秒かかる)")
     ap.add_argument("--stay", type=float, default=0.02, help="テイクを替えることへの減点。同じ元の声から作ったテイクは声が似ているので、小さくてよい")
     ap.add_argument("--tight", type=float, default=0.10, help="行のあいだがこれ (秒) より短い所では、なるべくテイクを替えない (--stay の 5 倍)。歌がつながっている所で声が変わると、つなぎ目が聞こえる")
@@ -84,7 +85,7 @@ def main() -> None:
     from f0_track import track
     from flash_song import Lease
     from noise_check import share_by_line
-    from phrase_check import clear_breaks
+    from phrase_check import breathless, clear_breaks
     base = HERE / "work" / a.task
     jobs = {t: json.loads((base / t / "job.json").read_text(encoding="utf-8")) for t in a.takes}
     voice, mode = next((j["voice"], j["mode"]) for j in jobs.values())
@@ -119,6 +120,7 @@ def main() -> None:
                    "off": {str(i): off_pitch(f0, rate, ns, before) for i, ns in lines.items()},
                    "noise": noisy[t].result() if mode == "voice" else dict.fromkeys(lines, 0.0),
                    "cut": clear_breaks(base / t / "render.wav", score) if mode == "voice" else {},
+                   "gasp": breathless(base / t / "render.wav", score) if a.gasp else {},
                    "flip": Counter(line for line, *_ in flips(f0, rate, notes_in(score))) if mode == "voice" else {},
                    "miss": Counter(line for line, *_ in off_notes(f0, rate, notes_in(score))[0]) if mode == "voice" else {}}
     ids, pick = list(lines), "・".join(a.pick)
@@ -126,7 +128,7 @@ def main() -> None:
     for j, t in enumerate(a.takes):
         for i, lid in enumerate(ids):
             cost[i, j] = read[t]["wrong"][lid] + a.pitch * read[t]["off"][str(lid)] + a.noise * read[t]["noise"][lid] \
-                + a.cut * read[t]["cut"].get(lid, 0) + a.flip * read[t]["flip"].get(lid, 0) + a.miss * read[t]["miss"].get(lid, 0) + a.buzz * rough[t].get(lid, 0)
+                + a.cut * read[t]["cut"].get(lid, 0) + a.flip * read[t]["flip"].get(lid, 0) + a.miss * read[t]["miss"].get(lid, 0) + a.buzz * rough[t].get(lid, 0) + a.gasp * read[t]["gasp"].get(lid, 0)
         print(f"{t}: {pick} の誤り {100 * read[t]['cer']:.1f}%  音程の外れ {100 * np.mean(list(read[t]['off'].values())):.1f}%  雑音 {100 * np.mean(list(read[t]['noise'].values())):.0f}%  切れ {sum(read[t]['cut'].values())}  裏返り {sum(read[t]['flip'].values())}  点の平均 {cost[:, j].mean():.3f}", flush=True)
     best = cost[0] + 0.0
     back = []

@@ -114,6 +114,14 @@ class Phrases(unittest.TestCase):
         self.assertEqual([x[0] for x in r["tight"]], [3])
         self.assertEqual(r["runs"][0], (3.0, 2.0))                                    # 2 行目の頭から、3 行目の終わりまで続く
 
+    def test_a_line_that_runs_into_the_next_is_found_only_where_the_score_rests(self):
+        notes = [note(1, 0.0, 1.0, word_end=True), note(2, 1.3, 2.0, word_end=True), note(3, 2.3, 3.0, word_end=True), note(4, 3.1, 4.0)]
+        y = voice(4.5)
+        y[int(1.0 * SR):int(1.3 * SR)] = 0                                             # 1 → 2 は休む。2 → 3 は続けて歌う。3 → 4 は、楽譜にも休みが無い
+        with tempfile.TemporaryDirectory() as folder:
+            sf.write(Path(folder) / "a.wav", y, SR)
+            self.assertEqual(+phrase_check.breathless(Path(folder) / "a.wav", {"sections": [{"notes": notes}]}), {2: 1})
+
     def test_an_early_entry_after_an_interlude_is_still_a_breath(self):
         """間奏のあとの歌い出しが、楽譜より少し早く、前の音より大きくても、間奏は「続けて歌っている」に数えない。"""
         notes = [note(1, 0.0, 1.0, word_end=True), note(2, 6.0, 7.0)]

@@ -45,6 +45,7 @@ IN_REST = 0.75                                   # 主旋律の長い休みの�
 LEAP = 7                                         # 1 文字のあいだに、これより大きく跳ぶ所は、近いほうのオクターブで歌う (半音)
 QUICK, FLIP = 0.2, 10                            # これ (秒) より短い音からとなりの文字へ、これ (半音) 以上は跳べない。6 度 (8・9 半音) までは、速くても歌える
 BREATH, RUN = 0.2, 6.0                           # 息継ぎは、これ (秒) より長く休む。8 分音符 1 つは、150 BPM を超えると足りない。続けて歌うのは、これ (秒) まで
+DEEP = 0.3                                       # 1 行だけで RUN 秒を超える曲の息継ぎ (秒)。0.21 秒では息が入らず、3 行、19 秒続けて歌った (曲 8)
 SAME_TUNE = 0.6                                  # くり返しの主旋律が、これだけ同じなら 1 つの旋律とみる (同じ曲の読み違いは 0.73 以上、違うふうに弾いている曲は 0.44 以下)
 
 
@@ -397,8 +398,11 @@ def syllables(lines: List[dict], words: bool = True) -> List[dict]:
 def breaths(planned: List[int], size: int, unit: float, flow: bool = False) -> Tuple[int, Set[int]]:
     """行のあいだの休みは 16 分いくつぶんか (8 分 1 つ以上で、BREATH 秒より長く) と、その前で必ず休む行。
     速い曲の旋律は、フレーズのあいだが 8 分休符 1 つしかないことが多い。毎回長く休むと旋律が崩れるので、続けて歌うのが RUN 秒を超える前に 1 度だけ、行を早めに切り上げて息を継ぐ。
-    8 分 1 つで足りる速さの曲では、どの行も同じに扱う。flow では、どの速さでも、息を継ぐ行を決める (ほかの行は、つなげて歌ってよい)。"""
-    between, must, began, starts = max(2, int(np.ceil(BREATH / unit))), set(), planned[0], [*planned, size]
+    8 分 1 つで足りる速さの曲では、どの行も同じに扱う。flow では、どの速さでも、息を継ぐ行を決める (ほかの行は、つなげて歌ってよい)。
+    1 行だけで RUN 秒を超えるなら、息も長くとる (DEEP 秒)。"""
+    must, began, starts = set(), planned[0], [*planned, size]
+    slow = any((b - a) * unit > RUN for a, b in zip(starts, starts[1:]))
+    between = max(2, int(np.ceil((DEEP if slow else BREATH) / unit)))
     for k in range(1, len(planned)):
         if (between > 2 or flow) and (starts[k + 1] - began) * unit > RUN:
             must.add(k)

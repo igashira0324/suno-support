@@ -6,6 +6,7 @@
 
 標準の歌声と同じ歌声合成「コシラズ」に、できあがった標準の歌の高さで歌わせ、声の細さ (ジェンダー) と張り (テンション) を変えて、別の声にする。どちらも、作者が
 「違った雰囲気を楽しめます」と勧めている機能。特定の人やキャラクターの声に似せるためには使わない。
+低音アルト・中音ナチュラル・中音パワフルは、ここでは作らない。曲を作る AI (flash_lead.py の STYLES) に、その声の女性として歌わせ、その歌から見本を切り出す。
 この歌をそのまま主役にはしない。声を変えるほど言葉が崩れる (HARNESS.md の曲 5 で、書き起こしの誤り 6.5 % → 24 %)。見本の声だけを使い、標準の歌声と同じ工程 (声の変換 → 8 回の
 歌い直し → 良い行を選ぶ) を通すと、言葉がはっきりする (2.8 %)。
 """
@@ -38,9 +39,9 @@ CLOSE = 0.01                      # 検査 (phrase_check.py) の線より、こ�
 
 class Design(NamedTuple):
     name: str
-    thin: float                   # 声の細さ (-1〜+1)。+1 で、響きが 5〜6 半音ぶん高くなる。1 を超えても変わらない
-    soft: float                   # 張りの足し分。マイナスで息が増える
-    floor: float                  # 張りの下限。音源の自然な範囲は -2〜3.4。これより抜くと、声が消えかけて言葉が切れる
+    thin: float = 0.0             # 声の細さ (-1〜+1)。+1 で、響きが 5〜6 半音ぶん高くなる。1 を超えても変わらない。0 = 見本をコシラズでは作らない声
+    soft: float = 0.0             # 張りの足し分。マイナスで息が増える
+    floor: float = -0.8           # 張りの下限。音源の自然な範囲は -2〜3.4。これより抜くと、声が消えかけて言葉が切れる
     credit: str = "歌:コシラズ"
     terms: str = "https://coe-okiba.booth.pm/items/6428605"
 
@@ -48,6 +49,9 @@ class Design(NamedTuple):
 DESIGNS: Dict[str, Design] = {
     "husky": Design("高音ハスキー", 1.0, -1.8, -0.8),
     "clear": Design("高音クリア", 0.6, -0.4, -0.8),
+    "low": Design("低音アルト"),
+    "gentle": Design("中音ナチュラル"),
+    "power": Design("中音パワフル"),
 }
 
 
@@ -145,7 +149,7 @@ def main() -> None:
     from sing_voicevox import keep
     ap = argparse.ArgumentParser()
     ap.add_argument("task")
-    ap.add_argument("--who", choices=DESIGNS, required=True)
+    ap.add_argument("--who", choices=[k for k, d in DESIGNS.items() if d.thin], required=True)
     ap.add_argument("--score", required=True, help="楽譜の名前 (v3 の work/fs_<曲>/<名前>/score.json)")
     ap.add_argument("--of", required=True, help="高さの動きをもらう主役の歌 (work/<曲>/<名前>/render.f0.npy)")
     ap.add_argument("--out", required=True)

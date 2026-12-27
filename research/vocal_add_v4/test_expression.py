@@ -282,6 +282,10 @@ class KeepClearTest(unittest.TestCase):
     def test_other_readings_of_the_same_word_are_not_errors(self):
         self.assertEqual(judge.kana_errors("からだのなか", "しんたいのなか"), 0)
         self.assertEqual(judge.kana_errors("つるぎのまい", "けんのまい"), 0)
+        self.assertEqual(judge.kana_errors("みなものつき", "すいめんのつき"), 0)
+        self.assertEqual(judge.kana_errors("ほどけないいと", "とけないいと"), 0)
+        self.assertEqual(judge.kana_errors("ゆめをだきしめ", "ゆめおいだきしめ"), 0)             # 「を」は、漢字のあとなら「お」と出る
+        self.assertEqual(judge.kana_errors("ほどけないいと", "とけるいと"), 2)            # 読みを直しても、違う言葉は数える
         self.assertEqual(judge.kana_errors("ふえのね", "ふえのおと"), 0)
         self.assertGreater(judge.kana_errors("ふえのこえ", "ふえのおと"), 0)
         self.assertEqual(judge.kana_errors("あめのあとも", "あめののちも"), 0)

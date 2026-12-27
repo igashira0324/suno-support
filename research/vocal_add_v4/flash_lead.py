@@ -37,6 +37,14 @@ for part, voice in (("alto", "a warm, mellow young female alto"), ("soprano", "a
     STYLES[part] = (f"An intimate J-pop piano ballad sung in Japanese by {voice}, gentle, smooth and sustained like a backing singer, soft consonants, "
                     "close and dry in the mix. Accompanied only by a quiet, sparse felt piano. No drums, no bass, no guitar, no strings, "
                     "no other voices, no harmonies.")
+# 低音アルト・中音ナチュラル・中音パワフル (sing_koshirazu.DESIGNS の low・gentle・power) の見本のもと。主役として歌ってもらう
+for part, mood, voice in (("low", "intimate, slow", "a mature woman with a deep, dark, rich contralto voice, low-pitched and full in the chest register"),
+                          ("gentle", "intimate, flowing", "a woman in her twenties with a bright yet gentle natural voice, transparent and sincere, wistful and dreamy, clean tone, not breathy"),
+                          ("power", "solemn, dramatic", "a young woman with a clear, strong and noble mid-to-high voice, steady and resonant like classical crossover, "
+                                                        "solemn and dramatic, clean tone, not breathy")):
+    STYLES[part] = (f"{'An' if mood[0] in 'aeiou' else 'A'} {mood} J-pop piano ballad sung in Japanese by {voice}, smooth and sustained, clear soft consonants, "
+                    "close and dry in the mix. Accompanied only by a quiet, sparse felt piano. No drums, no bass, no guitar, no strings, "
+                    "no other voices, no harmonies.")
 # 区間の見出しに添える歌い方 (ACE Music の説明書 docs/PROMPTING.md: 区間ごとの歌い方を伝える、いちばん直接の方法)。同じ種類の区間は、出てくる順に使う
 TAGS = {"verse": ["Whispered Female Vocal, Breathy and Close, Sparse Felt Piano", "Soft Breathy Female Lead, Gentle Vibrato, Piano",
                   "Tender Female Lead, Slow Crescendo, Piano"],

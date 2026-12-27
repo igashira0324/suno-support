@@ -397,7 +397,7 @@ class Repairs(Folder):
         """answers = 検査の答え (はじめ、歌い直したあと)。返すのは more.json"""
         import check_song
         base = ms.HERE / "work" / "t"
-        for name in ("comp", "best_again", "best_all", "best_deep", "best_quiet", "best_tune", "best_merge"):
+        for name in ("comp", "best_again", "best_breath", "best_all", "best_deep", "best_quiet", "best_tune", "best_merge", "best_mild"):
             (base / name).mkdir(parents=True, exist_ok=True)
             for f in ("render.wav", "judge.json", "render.f0.npy"):
                 (base / name / f).write_text(name)
@@ -412,8 +412,18 @@ class Repairs(Folder):
         return json.loads((base / "best" / "more.json").read_text(encoding="utf-8"))
 
     def test_a_clean_song_is_left_alone(self):
-        self.used([self.row("words", True), self.row("breath", False)])               # 息継ぎは、歌い直しでは直らない
+        self.used([self.row("words", True), self.row("breath", True)])
         self.assertEqual((self.ran, self.kept), ([], "comp"))
+
+    def test_a_missing_breath_is_looked_for_in_the_takes_at_hand(self):
+        """息継ぎが足りなければ、休めているテイクを選び直す。息継ぎだけのために、歌い直しは足さない。"""
+        short = lambda value: self.row("breath", False, value, 12.0)  # noqa: E731
+        self.used([short(13.2)], [self.row("breath", True)])
+        self.assertEqual((len(self.ran), self.ran[0][-2:], self.kept), (1, ["--gasp", str(more_takes.GASP)], "best_again"))
+        self.used([short(13.2)], [short(13.2)])                                        # 楽譜に休みが無い
+        self.assertEqual((len(self.ran), self.kept), (1, "comp"))
+        self.used([self.row("words", False, 0.05)], [short(13.2)], [self.row("breath", True)])      # 言葉を直したら、息継ぎが落ちた
+        self.assertEqual((len(self.ran), self.ran[1][-2:], self.kept), (2, ["--gasp", str(more_takes.GASP)], "best_breath"))
 
     def test_more_takes_when_something_is_wrong(self):
         self.used([self.row("flips", False, 1, 0)], [self.row("flips", True)])
@@ -447,6 +457,15 @@ class Repairs(Folder):
         self.used([buzz], [self.row("words", False, 0.034, 0.03)], [buzz], [self.row("words", True)])
         self.assertEqual((len(self.ran), self.kept), (4, "best_merge"))
         self.assertTrue(all("--buzz" in command for command in (self.ran[0], self.ran[2], self.ran[3])))
+
+    def test_a_machine_like_sound_alone_is_weighed_twice(self):
+        """つないだ版どうしを比べても、響きだけが残ったら、2 倍重く見て、全部のテイクから選び直す。言葉も残っていれば、しない。"""
+        buzz = lambda value: self.row("buzz", False, value, 18.0)  # noqa: E731
+        self.used([buzz(20.8)], [buzz(18.5)], [buzz(18.5)], [buzz(18.3)], [self.row("buzz", True)])
+        self.assertEqual((self.ran[-1][-4:], len(self.ran), self.kept), (["--buzz", str(2 * more_takes.BUZZ), "--miss", str(more_takes.MISS)], 5, "best_mild"))
+        words = self.row("words", False, 0.05)
+        self.used([buzz(20.8), words], [buzz(18.5), words], [buzz(18.5), words], [buzz(18.3), words])
+        self.assertEqual((len(self.ran), self.kept), (4, "best_merge"))
 
     def test_keeps_the_first_if_the_second_is_not_better(self):
         self.used([self.row("phrase", False, 0.05)], [self.row("phrase", False, 0.05), self.row("flips", False, 1, 0)])

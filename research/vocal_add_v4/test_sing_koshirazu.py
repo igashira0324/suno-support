@@ -105,6 +105,21 @@ class Voices(unittest.TestCase):
             self.assertIn("コシラズ", d.credit)                            # 規約で要る表記
             self.assertTrue(d.terms.startswith("http"))
 
+    def test_measures_which_voice_is_deeper(self):
+        """響きの山を 3 半音下げた声は、-3 半音と出る。"""
+        import voice_depth as vd
+        f = np.fft.rfftfreq(2 * vd.SIZE, 1 / vd.RATE)
+        voice = lambda k: sum(np.exp(-0.5 * ((f - c * k) / 150) ** 2) for c in (700, 1500, 2800, 4000))  # noqa: E731
+        self.assertAlmostEqual(vd.depth([voice(1.0)], [voice(2 ** (-3 / 12))])[0], -3.0, delta=0.3)
+        self.assertAlmostEqual(vd.depth([voice(1.0)], [voice(1.0)])[0], 0.0, delta=0.1)
+
+    def test_every_sample_has_a_recipe(self):
+        """コシラズで作らない声は、曲を作る AI への頼み方が残っている。見本は git に入らないので、これが無いと作り直せない。"""
+        import flash_lead
+        made = [k for k, d in sk.DESIGNS.items() if not d.thin]
+        self.assertEqual(made, ["low", "gentle", "power"])
+        self.assertEqual([k for k in made if "sung in Japanese by a" not in flash_lead.STYLES[k]], [])
+
 
 if __name__ == "__main__":
     unittest.main()

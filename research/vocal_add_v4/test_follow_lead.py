@@ -402,6 +402,7 @@ class Flow(unittest.TestCase):
         units, got, _ = self.sing("flow", 4)
         self.assertEqual(breaths([0, 32, 64, 96], 128, self.FAST, True), (3, {2}))
         self.assertGreaterEqual(next(b[0] - a[1] for s, a, b in zip(units[1:], got, got[1:]) if s["first"] and s["line"] == 2), 3)
+        self.assertEqual(breaths([0, 64, 128], 192, 0.104, True), (3, {1, 2}))                      # 1 行が 6 秒を超えるなら、0.3 秒
         self.assertEqual(breaths([0, 32, 64, 96], 128, 0.125, True), (2, {1, 2, 3}))             # ゆっくりした曲でも、続けて歌うのは 6 秒まで
 
     def test_the_last_syllable_waits_through_a_pickup(self):

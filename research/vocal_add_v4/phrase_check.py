@@ -24,6 +24,7 @@ STOP = {**dict.fromkeys(("k", "ky", "t", "ty", "p", "py"), 0.10), **dict.fromkey
         **dict.fromkeys(("s", "sh", "h", "hy", "f", "ch", "ts"), 0.15)}
 OTHER = 0.05                                     # それ以外の音 (母音・な行・ま行・ら行など) は、これより長く静かなら切れ
 BREATH = 0.10                                    # 行のあいだは、これだけ静かな所があれば息を継げている
+ROOM = 0.25                                      # 行のあいだに、これだけ休みのある楽譜なら、そこで息を継ぐつもり (秒)
 LONG = 0.05                                      # 許す長さをこれ以上超えた切れは、はっきり聞こえる
 FALL = 15.0
 
@@ -90,6 +91,18 @@ def study(path: Path, score: dict) -> dict:
 def clear_breaks(path: Path, score: dict) -> Counter:
     """行ごとの、言葉の途中ではっきり切れた所の数。"""
     return Counter(line for line, *_ in study(path, score)["long"])
+
+
+def breathless(path: Path, score: dict) -> Counter:
+    """楽譜では休む (ROOM 秒以上) のに、息を継がずに次の行へ続けて歌った行 (前の行のほうを数える)。"""
+    import soundfile as sf
+    y, sr = sf.read(str(path), dtype="float32", always_2d=True)
+    e, notes, out = loudness(y.mean(1), sr), [n for s in score["sections"] for n in s["notes"]], Counter()
+    for p, n in zip(notes, notes[1:]):
+        if p["line"] != n["line"] and n["start"] - p["end"] >= ROOM:
+            a, b = silence(e, p, n)
+            out[p["line"]] += b - a < BREATH
+    return out
 
 
 def main() -> None:
