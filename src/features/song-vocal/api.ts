@@ -5,7 +5,7 @@ import { Health, MelodyCounts, Song, StartParams } from './types';
 
 export const songVocalApi = {
     health: () => apiClient.get<Health>('/api/song-vocal/health'),
-    songs: async () => (await apiClient.get<{ songs: Song[] }>('/api/song-vocal/songs')).songs,
+    songs: async () => (await apiClient.get<{ songs: Song[] }>('/api/song-vocal/songs')).songs.map(song => ({ ...song, versions: song.versions.map(v => ({ ...v, band: v.band ?? '' })) })),      // サーバーを起動し直すまでは、band が無い
     start: (params: StartParams) => apiClient.post<{ task_id: string; song: string }>('/api/song-vocal/start', params),
     cancel: (taskId: string) => apiClient.post(`/task/${taskId}/cancel`, {}),
 

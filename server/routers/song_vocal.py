@@ -1,6 +1,6 @@
 """インストに歌を付ける (「ACE Music」タブ)。
 
-  GET  /api/song-vocal/health   使えるか、足りないもの、GPU が空かない理由、選べる版と標準の版、選べる歌声
+  GET  /api/song-vocal/health   使えるか、足りないもの、GPU が空かない理由、選べる版と標準の版、選べる歌声、選べる伴奏の編成
   GET  /api/song-vocal/songs    これまでに作った曲と、途中で止まっている曲
   POST /api/song-vocal/where    始める前に、歌詞の各セクションを歌う位置を見る (初めての伴奏は 1〜2 分)
   POST /api/song-vocal/melody   歌詞を書く前に、1 行に何文字入るか (主旋律の音の数) を見る
@@ -22,7 +22,7 @@ import song_vocal_service as service
 from core.config import settings
 from core.utils import resolve_web_path
 from lead_placement import CannotPlace
-from make_song import DEFAULT_VERSION, VERSIONS, Failed, missing_parts, no_place_for_chorus, read, source_file
+from make_song import DEFAULT_VERSION, KEYS, VERSIONS, Failed, missing_parts, no_place_for_chorus, read, source_file, split_band
 
 router = APIRouter(prefix="/api/song-vocal", tags=["Song vocal"])
 AUDIO = {".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wma", ".aif", ".aiff", ".webm", ".mp4"}
@@ -37,12 +37,14 @@ class StartRequest(BaseModel):
     version: int = DEFAULT_VERSION
     chorus: bool = True
     singer: str = Field("", max_length=40, description="歌声 (health の singers の key)。空なら標準の歌声")
+    key: int = Field(0, ge=KEYS[0], le=KEYS[-1], description="新しい曲で、伴奏ごとキーを変える半音の数")
+    band: str = Field("", max_length=20, description="新しく作る伴奏の編成 (health の bands の key)。後ろに 2〜9 を付けると、同じ編成の別の演奏。空なら元の伴奏のまま")
 
 
 @router.get("/health")
 def health():
     missing = missing_parts()
-    return {"ready": not missing, "missing": missing, "busy": service.gpu_turn.in_the_way(), "versions": service.versions(), "singers": service.singers(), "task_id": service.running()}
+    return {"ready": not missing, "missing": missing, "busy": service.gpu_turn.in_the_way(), "versions": service.versions(), "singers": service.singers(), "bands": service.bands(), "task_id": service.running()}
 
 
 @router.get("/songs")
@@ -63,10 +65,11 @@ def _instrumental(raw: str) -> Path:
 
 
 def _source_of(name: str) -> Path:
-    """作った曲の伴奏。"""
+    """作った曲の伴奏 (キーを変えた曲でも、もとのほう)。"""
     if not service.NAME.fullmatch(name) or not source_file(name).exists():
         raise HTTPException(status_code=404, detail="この曲の記録が見つかりません。もう一度、伴奏と歌詞から始めてください")
-    return Path(read(source_file(name))["instrumental"])
+    given = read(source_file(name))
+    return Path(given.get("original") or given["instrumental"])
 
 
 def _listen_url(path: Path) -> str:
@@ -124,6 +127,8 @@ def start(request: StartRequest, background: BackgroundTasks):
         raise HTTPException(status_code=400, detail="その歌声は選べません")
     if not singer["ready"]:
         raise HTTPException(status_code=503, detail=f"{singer['name']}の声を出す VOICEVOX ENGINE が見つかりません")
+    if request.band and not split_band(request.band):
+        raise HTTPException(status_code=400, detail="その伴奏は選べません")
     missing = missing_parts()
     if missing:
         raise HTTPException(status_code=503, detail="足りないものがあります: " + "、".join(missing))
@@ -137,15 +142,15 @@ def start(request: StartRequest, background: BackgroundTasks):
         raise HTTPException(status_code=400, detail=no_place_for_chorus(lyrics))
     if not name:
         try:
-            name = service.prepare(_instrumental(request.instrumental_url), lyrics, request.caption, request.title)
+            name = service.prepare(_instrumental(request.instrumental_url), lyrics, request.caption, request.title, request.key)
         except Failed as problem:
             raise HTTPException(status_code=400, detail=str(problem)) from problem
-    if reason := service.blocked(name, request.version, request.chorus, request.singer):
+    if reason := service.blocked(name, request.version, request.chorus, request.singer, request.band):
         raise HTTPException(status_code=409, detail=reason)
     task_id = str(uuid.uuid4())
     try:
-        service.new_task(task_id, name, request.version, request.chorus, request.singer)
+        service.new_task(task_id, name, request.version, request.chorus, request.singer, request.band)
     except RuntimeError as problem:
         raise HTTPException(status_code=409, detail=str(problem)) from problem
-    background.add_task(service.run, task_id, name, request.version, request.chorus, request.singer)
+    background.add_task(service.run, task_id, name, request.version, request.chorus, request.singer, request.band)
     return {"task_id": task_id, "song": name}

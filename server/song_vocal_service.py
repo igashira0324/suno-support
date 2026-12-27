@@ -34,6 +34,7 @@ for folder in (PIPELINE, PIPELINE.parent / "vocal_add_v3"):
 import gpu_turn  # noqa: E402
 import hear  # noqa: E402
 import make_song  # noqa: E402
+import song_key  # noqa: E402
 
 logger = logging.getLogger("SunoArchitect.SongVocal")
 
@@ -50,24 +51,28 @@ def versions() -> List[Dict[str, Any]]:
 def singers() -> List[Dict[str, Any]]:
     """選べる歌声。空の番号は、標準の歌声。minutes は、標準の歌ができてから、さらにかかる時間 (作った声は、標準の歌声と同じ工程なので 0)。
     声の見本や VOICEVOX が入っていない歌声は、選べない (ready)。"""
-    return [{"key": "", "name": "標準の歌声", "credit": "", "terms": "", "ready": True, "minutes": 0}] + [
-        {"key": key, "name": c.name, "credit": c.credit, "terms": c.terms, "ready": not make_song.no_voice(key), "minutes": 0 if key in make_song.DESIGNS else 4}
-        for key, c in make_song.SINGERS.items()]
+    return [{"key": key, "name": c.name, "credit": c.credit, "terms": c.terms, "ready": not make_song.no_voice(key), "minutes": 4 if key in make_song.CHARACTERS else 0}
+            for key, c in (("", make_song.STANDARD), *make_song.SINGERS.items())]
+
+
+def bands() -> List[Dict[str, Any]]:
+    """選べる伴奏。空の番号は、元の伴奏のまま。"""
+    return [{"key": "", "name": "元の伴奏のまま", "about": "渡した伴奏に、歌とコーラスを重ねる"}] + [{"key": key, "name": b.name, "about": b.about} for key, b in make_song.BANDS.items()]
 
 
 NO_ROOM = f"{WAITING}。空いたら自動で続けます。ほかのプログラムが、GPU のメモリーを使っています"
 
 
-def song_name(instrumental: Path, lyrics: str, caption: str) -> str:
-    """同じ伴奏と歌詞なら、同じ名前。別の版を頼んだとき、共通の工程をやり直さずに済む。"""
+def song_name(instrumental: Path, lyrics: str, caption: str, key: int = 0) -> str:
+    """同じ伴奏と歌詞とキーなら、同じ名前。別の版を頼んだとき、共通の工程をやり直さずに済む。"""
     digest = hashlib.sha1(instrumental.read_bytes())
-    digest.update("\0".join((lyrics.strip(), caption.strip())).encode("utf-8"))
+    digest.update("\0".join((lyrics.strip(), caption.strip(), *([f"{key:+d}"] if key else []))).encode("utf-8"))
     return "sv_" + digest.hexdigest()[:12]
 
 
-def prepare(instrumental: Path, lyrics: str, caption: str = "", title: str = "") -> str:
+def prepare(instrumental: Path, lyrics: str, caption: str = "", title: str = "", key: int = 0) -> str:
     """曲の元を作業フォルダに置く。伴奏も写しておくので、アップロードしたファイルが消えても続きから作れる。"""
-    name = song_name(instrumental, lyrics, caption)
+    name = song_name(instrumental, lyrics, caption, key)
     folder = make_song.source_file(name).parent
     kept = folder / f"instrumental{instrumental.suffix.lower()}"
     if not kept.exists():
@@ -76,7 +81,7 @@ def prepare(instrumental: Path, lyrics: str, caption: str = "", title: str = "")
         shutil.copyfile(instrumental, part)
         part.replace(kept)
     known = make_song.read(make_song.source_file(name)).get("title", "") if make_song.source_file(name).exists() else ""
-    make_song.set_source(name, kept, lyrics, caption, title.strip() or known or instrumental.stem)
+    make_song.set_source(name, kept, lyrics, caption, title.strip() or known or instrumental.stem, key)
     return name
 
 
@@ -123,9 +128,13 @@ def look(instrumental: Path, ask: Callable[..., Dict[str, Any]]) -> Dict[str, An
 
 
 def where(instrumental: Path, lyrics: str) -> Dict[str, Any]:
-    """歌詞の各セクションを、曲のどこで歌うか。作るときと同じ決め方 (lead_placement)。"""
+    """歌詞の各セクションを、曲のどこで歌うか。作るときと同じ決め方 (lead_placement)。key = 旋律の音域が広すぎるときに勧めるキー。"""
     from routers.svs import svs_service
-    return look(instrumental, lambda song, lead: preview(lyrics, song, svs_service.voice.phonemes_for, lead))
+
+    def ask(song, lead) -> Dict[str, Any]:
+        found = preview(lyrics, song, svs_service.voice.phonemes_for, lead)
+        return {**found, "key": song_key.suggest(lead, [(s["start"], s["end"]) for s in found["sections"]]) if lead else None}
+    return look(instrumental, ask)
 
 
 def counts(instrumental: Path) -> Dict[str, Any]:
@@ -133,9 +142,9 @@ def counts(instrumental: Path) -> Dict[str, Any]:
     return look(instrumental, melody)
 
 
-def blocked(name: str, version: int, chorus: bool, singer: str = "") -> str:
+def blocked(name: str, version: int, chorus: bool, singer: str = "", band: str = "") -> str:
     """始めても GPU が空かずに止まってしまうなら、その理由。"""
-    return make_song.blocked(name, make_song.steps_of(name, version, chorus, singer))
+    return make_song.blocked(name, make_song.steps_of(name, version, chorus, singer, band))
 
 
 def running(name: Optional[str] = None) -> Optional[str]:
@@ -143,12 +152,12 @@ def running(name: Optional[str] = None) -> Optional[str]:
     return next((i for i, t in list(tasks.items()) if t.get("type") == TASK_TYPE and t.get("status") not in TERMINAL_STATUSES and name in (None, t.get("song"))), None)
 
 
-def new_task(task_id: str, name: str, version: int, chorus: bool, singer: str = "") -> None:
+def new_task(task_id: str, name: str, version: int, chorus: bool, singer: str = "", band: str = "") -> None:
     """仕事の一覧に載せる。同じ仕組みを 2 つ同時に動かすと互いに遅くなるので、1 つずつ。"""
     with _starting:
         if running():
             raise RuntimeError("いま、別の歌付与を作っています。終わってから始めてください")
-        tasks[task_id] = {"status": "processing", "type": TASK_TYPE, "progress": 0, "stage": "準備中", "song": name, "title": title_of(name), "version": version, "chorus": chorus, "singer": singer}
+        tasks[task_id] = {"status": "processing", "type": TASK_TYPE, "progress": 0, "stage": "準備中", "song": name, "title": title_of(name), "version": version, "chorus": chorus, "singer": singer, "band": band}
 
 
 @contextmanager
@@ -192,11 +201,11 @@ def show(entry: Dict[str, Any], steps: list, event: Dict[str, Any]) -> None:
         entry["stage"] = "、".join(title for _, title, _ in event["running"])
 
 
-def run(task_id: str, name: str, version: int, chorus: bool, singer: str = "") -> None:
+def run(task_id: str, name: str, version: int, chorus: bool, singer: str = "", band: str = "") -> None:
     """最後まで作る (背景で動かす)。"""
     entry = tasks[task_id]
     try:
-        runner = make_song.Runner(name, version, chorus, gpu=lambda step: turn(task_id), who=singer)
+        runner = make_song.Runner(name, version, chorus, gpu=lambda step: turn(task_id), who=singer, band=band)
         runner.say = lambda event: show(entry, runner.steps, event)
         over = threading.Event()
 
@@ -211,8 +220,8 @@ def run(task_id: str, name: str, version: int, chorus: bool, singer: str = "") -
         finally:
             over.set()
         entry["stage"] = "音源を書き出しています"
-        make_song.export(name, version, chorus, singer)
-        finish(task_id, "completed", progress=100, stage="完了", minutes_left=0, result=result_of(name, version, chorus, singer))
+        make_song.export(name, version, chorus, singer, band)
+        finish(task_id, "completed", progress=100, stage="完了", minutes_left=0, result=result_of(name, version, chorus, singer, band))
     except (make_song.Stopped, InterruptedError):
         entry.update(status="cancelled", stage="止めました。続きから始められます")
     except make_song.Failed as problem:
@@ -235,15 +244,15 @@ def web(path: Path) -> str:
     return "/outputs/" + path.relative_to(settings.output_dir).as_posix()
 
 
-def result_of(name: str, version: int, chorus: bool, singer: str = "") -> Optional[Dict[str, Any]]:
+def result_of(name: str, version: int, chorus: bool, singer: str = "", band: str = "") -> Optional[Dict[str, Any]]:
     """できあがった 1 つの版。まだなら None。"""
-    folder = make_song.HERE / "work" / name / make_song.out_name(version, chorus, singer)
+    folder = make_song.HERE / "work" / name / make_song.out_name(version, chorus, singer, band)
     try:
-        found, files = make_song.read(folder / "check.json"), make_song.files_of(name, version, chorus, singer)
+        found, files = make_song.read(folder / "check.json"), make_song.files_of(name, version, chorus, singer, band)
         made_at = files["mix"].stat().st_mtime
     except (OSError, ValueError):
         return None
-    return {"song": name, "title": title_of(name), "version": version, "chorus": chorus, "singer": singer, "ok": found["ok"], "checks": found["checks"], "made_at": made_at,
+    return {"song": name, "title": title_of(name), "version": version, "chorus": chorus, "singer": singer, "band": band, "band_name": make_song.title_of(band) if band else "", "credit": make_song.singer_of(singer).credit, "ok": found["ok"], "checks": found["checks"], "made_at": made_at,
             "audio_url": web(files["mix"]), "vocals_url": web(files["vocals"]), "wav_url": web(files["wav"]) if files["wav"].exists() else None}
 
 
@@ -253,19 +262,19 @@ def songs(limit: int = 30) -> List[Dict[str, Any]]:
     for folder in (make_song.HERE / "work").glob("sv_*"):
         if not NAME.fullmatch(folder.name) or not make_song.source_file(folder.name).exists():
             continue
-        made = [r for n in make_song.VERSIONS for c in (True, False) for who in ("", *make_song.SINGERS) if (r := result_of(folder.name, n, c, who))]
+        made = [r for f in folder.glob("song_v*") if (kind := make_song.named(f.name)) and (r := result_of(folder.name, *kind))]
         try:
             wanted = make_song.read(folder / "_steps" / make_song.WANTED)
         except (OSError, ValueError):
             wanted = None
-        if wanted:                                        # キャラクターを選べるようになる前の記録には、歌声が書いてない
-            wanted = {"version": wanted["version"], "chorus": wanted["chorus"], "singer": wanted.get("who", "")}
-        known = wanted and wanted["version"] in make_song.VERSIONS and wanted["singer"] in ("", *make_song.SINGERS)
+        if wanted:                                        # 歌声や編成を選べるようになる前の記録には、書いてない
+            wanted = {"version": wanted["version"], "chorus": wanted["chorus"], "singer": wanted.get("who", ""), "band": wanted.get("band", "")}
+        known = wanted and make_song.named(make_song.out_name(*wanted.values()))
         open_ = wanted if known and not any(all(r[k] == wanted[k] for k in wanted) for r in made) else None
         if not made and not open_:
             continue
         given = make_song.read(make_song.source_file(folder.name))
-        out.append({"song": folder.name, "title": given.get("title") or folder.name, "lyrics": given["lyrics"], "caption": given.get("caption", ""), "instrumental": given["instrumental"],
+        out.append({"song": folder.name, "title": given.get("title") or folder.name, "lyrics": given["lyrics"], "caption": given.get("caption", ""), "instrumental": given.get("original") or given["instrumental"], "key": given.get("key", 0),
                     "versions": sorted(made, key=lambda r: r["made_at"], reverse=True), "unfinished": open_, "task_id": running(folder.name),
                     "touched": max([r["made_at"] for r in made] + ([(folder / "_steps" / make_song.WANTED).stat().st_mtime] if wanted else []))})
     return sorted(out, key=lambda s: s["touched"], reverse=True)[:limit]

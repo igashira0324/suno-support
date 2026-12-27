@@ -1,6 +1,6 @@
 import unittest
 
-from lead_fix import lifted, merged
+from lead_fix import lifted, merged, without
 
 LONG_AND_TICKS = [(0.0, 1.6, "80\t1"), (1.6, 1.8, "78\t1"), (1.8, 2.0, "75\t1"), (2.5, 2.7, "75\t1"), (4.0, 5.6, "77\t1"), (5.6, 5.8, "75\t1"), (5.8, 6.0, "75\t1")]
 
@@ -21,6 +21,12 @@ class MergedTest(unittest.TestCase):
 
     def test_one_low_note_goes_up_an_octave(self) -> None:
         self.assertEqual([r[2] for r in lifted(LONG_AND_TICKS[:3], [(1.6, 1.8)])], ["80\t1", "90\t1", "75\t1"])
+
+    def test_notes_before_the_melody_are_left_out(self) -> None:
+        self.assertEqual(without(LONG_AND_TICKS, [(0, 4)]), LONG_AND_TICKS[4:])
+
+    def test_one_high_note_goes_down_an_octave(self) -> None:
+        self.assertEqual([r[2] for r in lifted(LONG_AND_TICKS[:3], [(1.6, 1.8)], -12)], ["80\t1", "66\t1", "75\t1"])
 
 
 if __name__ == "__main__":

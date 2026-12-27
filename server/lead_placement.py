@@ -33,9 +33,17 @@ class Sung(NamedTuple):
     at: Placement
 
 
-def lead_in(lab: Path) -> List[Tuple[float, float, int]]:
-    """採譜の主旋律 [(始まり秒, 終わり秒, 高さ), …]。時刻は、伴奏で鳴っている時刻に直したもの。"""
-    return [(start + EARLY, end + EARLY, pitch) for start, end, pitch in lead_notes(lab)]
+class Heard(list):
+    """採譜の主旋律 [(始まり秒, 終わり秒, 高さ), …]。heads = 同じ採譜が読んだ小節の頭 (秒)。"""
+    heads: Tuple[float, ...] = ()
+
+
+def lead_in(lab: Path) -> Heard:
+    """採譜の主旋律と小節の頭。時刻は、伴奏で鳴っている時刻に直したもの。"""
+    lead, heads = Heard((start + EARLY, end + EARLY, pitch) for start, end, pitch in lead_notes(lab)), lab.with_name("downbeat.lab")
+    if heads.exists():
+        lead.heads = tuple(float(row.split()[0]) + EARLY for row in heads.read_text(encoding="utf-8").splitlines() if row.strip())
+    return lead
 
 
 def begins_late(song: SongMap, lead: Lead) -> bool:
@@ -51,11 +59,13 @@ def begins_late(song: SongMap, lead: Lead) -> bool:
 
 
 def map_of(audio, lead: Optional[Lead] = None) -> Optional[SongMap]:
-    """伴奏の地図。どちらが 1 拍目かを伴奏だけでは決めきれない曲 (手元の 35 曲のうち 3 曲) は、主旋律で決める。"""
-    song = analyze_file(audio)
+    """伴奏の地図。どこが 1 拍目かを伴奏だけでは決めきれない曲 (手元の 35 曲のうち 3 曲) は、採譜の小節の頭と主旋律で決める。"""
+    song, told = analyze_file(audio), getattr(lead, "heads", ())
+    if song is not None and told and song.confidence < 1:
+        song = analyze_file(audio, told=told)
     if song is None or not lead or song.confidence >= MIN_CONFIDENCE or song.strong < MIN_CONFIDENCE or not begins_late(song, lead):
         return song
-    return analyze_file(audio, other_half=True)
+    return analyze_file(audio, other_half=True, **({"told": told} if told else {}))
 
 
 def too_long(blocks: Sequence[LyricBlock], song: SongMap, fastest: float) -> str:

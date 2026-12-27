@@ -284,6 +284,8 @@ class KeepClearTest(unittest.TestCase):
         self.assertEqual(judge.kana_errors("つるぎのまい", "けんのまい"), 0)
         self.assertEqual(judge.kana_errors("みなものつき", "すいめんのつき"), 0)
         self.assertEqual(judge.kana_errors("ほどけないいと", "とけないいと"), 0)
+        self.assertEqual(judge.kana_errors("とわのひかりえ", "えいえんのこうえ"), 0)
+        self.assertEqual(judge.kana_errors("あおいみやこが", "あおいとが"), 0)
         self.assertEqual(judge.kana_errors("ゆめをだきしめ", "ゆめおいだきしめ"), 0)             # 「を」は、漢字のあとなら「お」と出る
         self.assertEqual(judge.kana_errors("ほどけないいと", "とけるいと"), 2)            # 読みを直しても、違う言葉は数える
         self.assertEqual(judge.kana_errors("ふえのね", "ふえのおと"), 0)

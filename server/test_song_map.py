@@ -72,6 +72,26 @@ class MetreTest(unittest.TestCase):
                 self.assertEqual(strong > 0.15, four is not False, (beats, pickup, strong))
 
 
+class ToldTest(unittest.TestCase):
+    """The chords come before the bar line (anticipation), so beat 4 looks like the first one. The bar lines of the transcription settle it."""
+
+    def test_the_transcription_settles_an_unsure_bar_line(self) -> None:
+        rng = np.random.default_rng(1)
+        chords = [np.isin(np.arange(12), triad(name)).astype(float) for name in ("Em", "C", "G", "D", "Am", "B")]
+        chroma = np.array([chords[(b + 1) // 4 % 6] for b in range(160)]).T + rng.uniform(0, 0.35, (12, 160))
+        chroma, quiet = chroma / np.linalg.norm(chroma, axis=0), rng.uniform(0, 0.1, (4, 160))
+        kick, snare = ((np.arange(160) % 2 == k) * 1.0 + rng.uniform(0, 0.3, 160) for k in (0, 1))
+        beats = 0.3 + 0.4 * np.arange(161)
+        lines = lambda told: song_map._bar_lines(chroma, quiet, kick, snare, told=told)[0]  # noqa: E731
+        self.assertEqual(lines(None)[0] % BEATS, 3)
+        self.assertEqual(lines(song_map._told(beats, beats[:-1:BEATS] + 0.02))[0] % BEATS, 0)
+
+    def test_told_beats(self) -> None:
+        beats = 0.5 * np.arange(9)
+        np.testing.assert_array_equal(np.flatnonzero(song_map._told(beats, (0.02, 2.05, 2.75, 3.9))), [0, 4])     # 2.75 falls between two beats; 3.9 is the end of the last one
+        self.assertFalse(song_map._told(beats, ()).any())
+
+
 class HalfBarTest(unittest.TestCase):
     """The chords change on beats 1 and 3 alike: the strong beats are clear, but not which of them begins the bar."""
 

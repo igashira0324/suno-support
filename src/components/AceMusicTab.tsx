@@ -47,13 +47,19 @@ const AceMusicTab: React.FC = () => {
 
     return (
         <div className="max-w-3xl mx-auto space-y-6">
-            <div role="group" aria-label="ACE Music でできること" className="inline-flex rounded-lg overflow-hidden border border-white/10">
-                {MODES.map(m => (
-                    <button key={m.key} type="button" aria-pressed={mode === m.key} onClick={() => change(m.key)}
-                        className={`px-4 py-2 text-sm font-bold ${mode === m.key ? 'bg-cyan-600 text-white' : 'bg-slate-900 text-slate-400 hover:text-slate-200'}`}>
-                        {m.label}
-                    </button>
-                ))}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+                <div role="group" aria-label="ACE Music でできること" className="inline-flex rounded-lg overflow-hidden border border-white/10">
+                    {MODES.map(m => (
+                        <button key={m.key} type="button" aria-pressed={mode === m.key} onClick={() => change(m.key)}
+                            className={`px-4 py-2 text-sm font-bold ${mode === m.key ? 'bg-cyan-600 text-white' : 'bg-slate-900 text-slate-400 hover:text-slate-200'}`}>
+                            {m.label}
+                        </button>
+                    ))}
+                </div>
+                {/* このモデルを使うアプリを人に渡すときは、曲を作る画面にこのリンクが要る (ACE Music v1 Flash の規約の 3)。できた曲のほうには要らない */}
+                <p className="text-xs text-slate-300">
+                    使っている生成 AI: <a href="https://acemusic.ai" target="_blank" rel="noreferrer" className="text-cyan-400 underline">ACE Music</a>
+                </p>
             </div>
             {/* 切り替えても入力が消えないように、隠すだけにする */}
             <div className={mode === 'compose' ? '' : 'hidden'}><ComposePanel /></div>
@@ -131,7 +137,7 @@ const ComposePanel: React.FC = () => {
                 </h2>
                 <p className="text-xs text-slate-400 mt-1">
                     説明と歌詞から 48kHz の曲を作ります。ACE-Step や ComfyUI が GPU を使っている間は動きません。
-                    作った曲を他人に公開するときは「ACE Music」(https://acemusic.ai) の表示が必要です。
+                    できた曲を公開するときの表記は要りません。
                 </p>
             </div>
 

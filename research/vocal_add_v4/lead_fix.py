@@ -7,6 +7,8 @@
 長い音をゆっくり弾く旋律の下で、別の楽器が短い音を刻んでいると、採譜は「旋律の音 (短く切れる) + 刻みの音がいくつか」と読む。そのまま歌うと、原曲に無い動きになる。
 示した範囲だけ、短い音 (SHORT 秒より短い) の続きを、はじめの 1 音にまとめて、次の長い音まで伸ばす。長い音と、範囲の外は変えない。
 --lift は、低い音が 1 つだけあるせいで、その行がまるごと 1 オクターブ高い所へ移されるときに使う (その 1 音だけを近い高さで歌う。検査はオクターブ違いを同じ高さと数える)。
+--drop は逆に 1 オクターブ下げる。旋律を重ねて弾く高い弦を、1 音だけ拾った所に使う (その音のせいで、行がまるごと低く沈む)。
+--cut は音を外す。旋律が始まる前の分散和音に、歌い出しが乗ってしまうときに使う (旋律の音は外さないこと)。
 どこが刻みかは機械では決められないので、旋律の楽器の音を描いて確かめてから、範囲を手で渡す。直すのは採譜の控え (work/_heard/) なので、アプリから作る歌にも、旋律の検査にも効く。
 """
 
@@ -38,15 +40,20 @@ def merged(rows: Sequence[Row], places: Sequence[Tuple[float, float]], short: fl
     return out
 
 
-def lifted(rows: Sequence[Row], places: Sequence[Tuple[float, float]]) -> List[Row]:
-    """places の中で始まる音を、1 オクターブ上げる。"""
+def lifted(rows: Sequence[Row], places: Sequence[Tuple[float, float]], by: int = 12) -> List[Row]:
+    """places の中で始まる音を、1 オクターブ上げる (by=-12 なら下げる)。"""
     out = []
     for start, end, rest in rows:
         pitch, *who = rest.split("\t")
         if any(a <= start < b for a, b in places):
-            pitch = str(int(float(pitch)) + 12)
+            pitch = str(int(float(pitch)) + by)
         out.append((start, end, "\t".join([pitch, *who])))
     return out
+
+
+def without(rows: Sequence[Row], places: Sequence[Tuple[float, float]]) -> List[Row]:
+    """places の中で始まる音を外す。"""
+    return [r for r in rows if not any(a <= r[0] < b for a, b in places)]
 
 
 def read(lab: Path) -> List[Row]:
@@ -60,6 +67,8 @@ def main() -> None:
     ap.add_argument("song", type=Path)
     ap.add_argument("--in", dest="places", nargs=2, type=float, action="append", default=[], metavar=("始まり秒", "終わり秒"))
     ap.add_argument("--lift", nargs=2, type=float, action="append", default=[], metavar=("始まり秒", "終わり秒"))
+    ap.add_argument("--drop", nargs=2, type=float, action="append", default=[], metavar=("始まり秒", "終わり秒"))
+    ap.add_argument("--cut", nargs=2, type=float, action="append", default=[], metavar=("始まり秒", "終わり秒"))
     ap.add_argument("--short", type=float, default=SHORT)
     ap.add_argument("--undo", action="store_true")
     a = ap.parse_args()
@@ -67,12 +76,12 @@ def main() -> None:
     kept = lab.with_name(KEPT)
     if not lab.exists():
         raise SystemExit("まだ採譜していません。先に hear.py <曲> split read")
-    if a.undo == bool(a.places or a.lift):
-        raise SystemExit("--in・--lift で範囲を渡すか、--undo で戻す")
+    if a.undo == bool(a.places or a.lift or a.drop or a.cut):
+        raise SystemExit("--in・--lift・--drop・--cut で範囲を渡すか、--undo で戻す")
     if not kept.exists():
         shutil.copyfile(lab, kept)
     before = read(kept)                  # いつも、はじめの採譜から直す (2 度かけても同じ)
-    after = before if a.undo else lifted(merged(before, a.places, a.short), a.lift)
+    after = before if a.undo else lifted(lifted(merged(without(before, a.cut), a.places, a.short), a.lift), a.drop, -12)
     part = lab.with_name(lab.name + ".part")
     part.write_text("".join(f"{s}\t{e}\t{rest}\n" for s, e, rest in after), encoding="utf-8", newline="\n")
     part.replace(lab)

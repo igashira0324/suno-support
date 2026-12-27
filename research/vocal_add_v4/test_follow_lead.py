@@ -5,7 +5,7 @@ from typing import Optional
 
 import numpy as np
 
-from follow_lead import EASY, RULES, SAFE, V3, Grid, agree, as_played, blocks_of, breaths, bridged, clock, corrected, gentle, level_out, matched, place, registers, ring, rounds, same_keys, same_songs, settle, spread, stays, syllables
+from follow_lead import EASY, RULES, SAFE, V3, Grid, agree, as_played, blocks_of, breaths, bridged, clock, corrected, folded, gentle, landing, level_out, matched, place, registers, ring, rounds, same_keys, same_songs, settle, spread, stays, syllables
 from harmony import second_voice
 from piano_level import HIGH, LOW, Sound
 
@@ -318,7 +318,7 @@ class FollowLead(unittest.TestCase):
     @staticmethod
     def note(length: float, line: int, pitch: int, inside: Optional[int] = None) -> tuple:
         """registers に渡す 1 音。inside = 文字の途中の音なら、跳躍をならした高さ。"""
-        return length, line, [pitch], inside is None, [pitch if inside is None else inside]
+        return length, line, [pitch if inside is None else inside], inside is None
 
     def test_one_octave_for_the_whole_song_when_it_fits(self):
         low, high = EASY
@@ -334,6 +334,23 @@ class FollowLead(unittest.TestCase):
         self.assertTrue(all(SAFE[0] <= q + s <= SAFE[1] for q, s in zip(calm + deep, way)))
         one_low = [[self.note(0.2, 0, q) for q in calm[:3] + [54] + calm[3:]]]
         self.assertEqual(set(registers(one_low)[0]), {0})
+
+    def test_the_last_word_lands_on_the_last_note(self):
+        """小節の線をまたぐ最後の 1 音 (ソ → ド → レ のレ) が、区間の外へ切れていても、歌はそこで終わる (曲 10 のサビの終わり)。"""
+        tune = {10: 67, 11: 67, 12: 72, 13: 72, **dict.fromkeys(range(14, 18), 74)}
+        rest = {**tune, 18: 62, 19: 62, 20: 65}                                               # 1 オクターブ下から、間奏の音型が始まる
+        for v in (13, 14):                                                                    # 息継ぎのために、ド の途中で終えた所からも
+            self.assertEqual([[landing(v, x, 72).get(k, 72) for k in range(12, 24)] for x in (tune, rest)], [[72, 72] + [74] * 10] * 2)
+        for other in ({**tune, 18: 76, 19: 76}, {**tune, 20: 76}, {k: p for k, p in tune.items() if k < 16}):      # なめらかに続くなら、楽器のフレーズの始まり。一瞬だけの音へも行かない
+            self.assertEqual(landing(14, other, 72), {})
+        self.assertEqual((landing(14, tune, 67), landing(20, tune, 72)), ({}, {}))            # 跳ぶ所と、主旋律がもう休んでいる所
+
+    def test_a_flourish_at_the_end_does_not_lower_the_line(self):
+        """行の最後の文字をのばすあいだに、楽器が 1 オクターブ上へ駆け上がっても、行は元の高さで歌う (曲 10 のサビの手前)。"""
+        last = folded([[0, 6, 75], [6, 12, 85]], 0, 127)
+        self.assertEqual(last, [75, 73])
+        line = [self.note(0.19 if k % 2 else 0.4, 0, q) for k, q in enumerate([71, 66, 73, 68, 74, 70])] + [self.note(0.58, 0, 75), self.note(0.58, 0, 85, last[1])]
+        self.assertEqual(set(registers([line])[0]), {0})
 
     def test_fast_notes_do_not_flip_between_octaves(self):
         """速い連打を、採譜が 1 オクターブ行き来して読んでも、歌は同じ高さで続ける (曲 4)。遅い曲の跳躍、速い 6 度の跳躍、1 文字の中の跳躍 (gentle が直す) では、移し方を替えない。"""

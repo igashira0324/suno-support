@@ -20,7 +20,7 @@ HERE = Path(__file__).resolve().parent
 V3 = HERE.parent / "vocal_add_v3" / "work"
 sys.path.insert(0, str(HERE))
 PARTS = {"alto": (-11.0, 0.55), "soprano": (-15.0, 0.35), "double": (-15.0, 0.9)}      # 主役からの大きさ (dB) と、左右の広がり
-DOWN, TURNS = 2.0, 4                             # 前に出すぎたパートを下げる幅 (dB) と、混ぜ直す回数の上限
+DOWN, TURNS = 2.0, 6                             # 前に出すぎたパートを下げる幅 (dB) と、混ぜ直す回数の上限
 
 Places = Dict[int, float]                        # {区間 (1〜2 桁) か行 (3 桁): dB}
 

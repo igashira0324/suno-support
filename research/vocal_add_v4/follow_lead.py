@@ -141,7 +141,8 @@ def strain(p: int) -> float:
 
 
 def registers(rows: List[list]) -> List[List[int]]:
-    """主旋律を何オクターブ移して歌うか。rows = かたまりごとの [(長さ (秒), 行, [回ごとの高さ], 文字の始まりか, [回ごとの、文字の中の跳躍をならした高さ])]。返すのは、同じ並びの、音ごとの移し方 (半音)。
+    """主旋律を何オクターブ移して歌うか。rows = かたまりごとの [(長さ (秒), 行, [回ごとの高さ], 文字の始まりか)]。返すのは、同じ並びの、音ごとの移し方 (半音)。
+    高さは、文字の中の跳躍をならした (folded) あとのもの。行の終わりに楽器が駆け上がる 1 音のために、行ごと 1 オクターブ下げない (曲 10)。
 
     曲全体を同じだけ移すのが基本。音域の広い旋律で、それだと出せない高さが残るときは、行の変わり目で移し方を替える (行の途中では、よほどのことがなければ替えない)。
     速い旋律では、採譜が 1 音ごとにオクターブを行き来することがある (曲 4 の連打は、0.17 秒ごとにファ4・ファ5・ファ5・ファ4)。そこだけは行の途中でも替えて、となりの文字に近い高さで歌う (1 文字の中の跳躍は gentle が受け持つ)。"""
@@ -154,7 +155,7 @@ def registers(rows: List[list]) -> List[List[int]]:
             return 2.5 * abs(r - s) / 12
         if min(a[0], b[0]) >= QUICK or not b[3]:
             return 6.0 * (r != s)
-        steps = [(abs(q - p), abs(q + s - p - r)) for p, q in zip(a[4], b[4])]                  # (書かれた動き, 歌う動き)
+        steps = [(abs(q - p), abs(q + s - p - r)) for p, q in zip(a[2], b[2])]                  # (書かれた動き, 歌う動き)
         return sum(8.0 * (sung >= FLIP) + (0.0 if r == s else 1.0 if sung <= LEAP < written else 6.0) for written, sung in steps) / len(steps)
 
     whole = min(ways, key=lambda s: (sum(cost(x[0], x[2], s) for row in rows for x in row), abs(s + 12)))
@@ -602,6 +603,20 @@ def ring(u: int, v: int, tune: Dict[int, int], room: int, unit: float) -> int:
     return max(v, min(room, u + round(REACH / unit)))
 
 
+def landing(v: int, tune: Dict[int, int], last: int) -> Dict[int, int]:
+    """歌の終わり v のすぐあとで、主旋律がとなりの高さ (全音まで) へ進み、そこで休むか、遠くへ跳んで別の音型を始めるなら、そこから先の高さ {16 分の番号: 高さ}。
+    フレーズの落ち着く音なので、歌もそこまで行って終わる。なめらかに続いていくなら、楽器のフレーズの始まりなので、前の高さ last のまま (空)。"""
+    while tune.get(v) == last:
+        v += 1
+    end = v
+    while end in tune and tune[end] == tune[v]:
+        end += 1
+    if end - v < 3 or abs(tune[v] - last) > 2:
+        return {}
+    leaves = abs(tune[end] - tune[v]) >= LEAP if end in tune else not any(end + k in tune for k in range(4))
+    return dict.fromkeys(range(v, v + 99), tune[v]) if leaves else {}
+
+
 def matched(parts: List[Tuple[str, float, List[dict]]], lead: list, grid: Grid, late: float) -> dict:
     """この楽譜どおりに歌ったとき、主旋律と同じ高さ (オクターブ違いは同じとみなす) になる時間の割合。parts = 歌うかたまりごとの (見出し, 始まり秒, 音)。
     返すのは {"all": 全体, "parts": [[見出し, 始まり秒, 割合], …]}。歌ってみる前に、見込みのない割り付けに気づくためのもの (make_song.forecast)。"""
@@ -687,7 +702,7 @@ def main() -> None:
             tune = {**{k - b["at"]: p - b["transpose"] - b["lift"] for k, p in lead.items() if v <= k - b["at"] < v + 99}, **{k: last for k in range(u, v)}}
             tune = {k: last if (p - last) % 12 == 0 else p for k, p in tune.items()}
             end = ring(u, v, tune, v + room - breaths([0], 0, grid.unit)[0] - 1, grid.unit)
-            b["got"], b["pitch"] = b["got"][:-1] + [(u, end)], {**b["pitch"], **{k: last for k in range(v, end)}}
+            b["got"], b["pitch"] = b["got"][:-1] + [(u, end)], {**b["pitch"], **{k: landing(v, tune, last).get(k, last) for k in range(v, end)}}
 
     for b in blocks if rule.flow else ():                                      # 行の終わりぎわに一瞬だけ動く所は、前の高さのままのばす
         for (u, v), s, then in zip(b["got"], b["units"], b["units"][1:] + [{"first": True}]):
@@ -714,7 +729,7 @@ def main() -> None:
         rows = []
         for g in sets:
             calm = [[folded(parts, 0, 127) for parts in q["parts"]] for q in g]
-            rows.append([((y - x) * grid.unit, s["line"], [q["parts"][i][j][2] + q["transpose"] for q in g], j == 0, [c[i][j] + q["transpose"] for c, q in zip(calm, g)])
+            rows.append([((y - x) * grid.unit, s["line"], [c[i][j] + q["transpose"] for c, q in zip(calm, g)], j == 0)
                          for i, (s, parts) in enumerate(zip(g[0]["units"], g[0]["parts"])) for j, (x, y, _) in enumerate(parts)])
         ways = registers(rows)
         for g, way in zip(sets, ways):

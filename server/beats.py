@@ -8,6 +8,7 @@ librosa.beat.beat_track をやめた理由 (2026-12-23、手元の 35 曲で確�
 - 曲によってはテンポそのものを取り違える (147 BPM を 117.5、189 BPM を 123)。
 
 ここでは曲全体の立ち上がりの周期からテンポを決め、一定のテンポの格子からのずれだけを追う。拍を数え落とすことは無い。
+裏拍を強く弾く所 (8 分の食い) で、追っている位置が半拍ずれることがある。テンポが一定の曲なら、1 つの位置にそろえ直す (one_phase、2026-12-27)。
 曲の途中でテンポが大きく変わる曲は苦手で、clear (拍のはっきりしている度合い) が下がる。
 """
 from __future__ import annotations
@@ -29,6 +30,8 @@ BLOCK_SECONDS = 24.0              # テンポはこの長さの区間ごとに�
 STEPS = 48                        # 1 拍を何等分して、格子からのずれを追うか
 REACH = 8                         # 前後何拍の立ち上がりを合わせて見るか
 MOVE_COST = 0.15                  # ずれを 1/48 拍動かすことの罰
+STRETCH = 16                      # 同じ速さがこれだけ (拍) 続いた所を、ひと続きとみる
+STEADY = 0.8                      # 曲のこれだけが同じ速さの続きなら、テンポは一定とみる
 MIN_CLEAR = 1.7                   # 拍の位置の立ち上がりが平均の何倍か。これ未満は拍の無い音とみる (雑音で 1.3〜1.6、曲で 2.2〜6)
 
 
@@ -39,8 +42,8 @@ class Pulse:
     clear: float                  # 拍のはっきりしている度合い (手元の曲で 2.2〜6)
 
 
-def onsets(y: np.ndarray, sr: int = RATE) -> np.ndarray:
-    """音の立ち上がりの強さ (HOP ごと)。静かな区間の拍も、大きい区間と同じ重さになるように整える。
+def onsets(y: np.ndarray, sr: int = RATE, parts: bool = False):
+    """音の立ち上がりの強さ (HOP ごと)。静かな区間の拍も、大きい区間と同じ重さになるように整える。parts なら (全体, 低音だけ)。
 
     低音の立ち上がりを別に足す。全帯域の平均だけだと、裏拍のハイハットがキックより強く出て、拍を半拍ずれて取ることがある。
     """
@@ -54,7 +57,8 @@ def onsets(y: np.ndarray, sr: int = RATE) -> np.ndarray:
         return np.maximum(0.0, raw - mean) / (spread + 0.1 * raw.std() + 1e-9)
 
     low, rest = librosa.onset.onset_strength_multi(y=y, sr=sr, hop_length=HOP, channels=[0, LOW_MELS, 128])
-    return even(rest) + 0.5 * even(low)
+    whole = even(rest) + 0.5 * even(low)
+    return (whole, even(low)) if parts else whole
 
 
 def _alignment(blocks: np.ndarray, fps: float, tempos: np.ndarray) -> np.ndarray:
@@ -97,17 +101,75 @@ def one_octave(onset: np.ndarray, fps: float, tempo: float, duration: float) -> 
     return tempo
 
 
-def lay_grid(onset: np.ndarray, fps: float, tempo: float, duration: float) -> tuple:
-    """曲の頭から終わりまでの拍の時刻と、はっきりしている度合い。"""
+def stretches(shift: np.ndarray) -> tuple:
+    """拍の位置のずれ (1/48 拍) を、同じ速さで続く所に分ける。(いちばん多い速さ, [(始め, 終わり, その速さの線からの離れ), …])"""
+    n = np.arange(len(shift))
+    if len(shift) < 4 * STRETCH:
+        return 0.0, []
+    pace = (shift[2 * STRETCH:] - shift[:-2 * STRETCH]) / (2 * STRETCH)
+    usual = max(pace, key=lambda v: int((np.abs(pace - v) < 0.07).sum()))
+    usual = float(np.median(pace[np.abs(pace - usual) < 0.07]))
+    off = shift - usual * n
+    runs, start = [], 0
+    for k in range(1, len(off) + 1):
+        if k == len(off) or abs(off[k] - np.median(off[start:k])) > 3:
+            if k - start >= STRETCH:
+                runs.append((start, k, float(np.median(off[start:k]))))
+            start = k
+    return usual, runs
+
+
+def one_phase(shift: np.ndarray, comb: np.ndarray, low: np.ndarray) -> Optional[np.ndarray]:
+    """テンポが一定なのに、拍の位置が途中で半拍滑っては戻っていたら、1 つの位置で追い直したずれ。そうでなければ None。
+
+    8 分の食いが続く区間では、裏拍のほうが強く鳴り、追っている位置がそちらへ移ってしまう。人の演奏でテンポが揺れる曲では、
+    離れが半拍の倍数にそろわないので、ここでは何もしない。表と裏のどちらが拍かは、長さと、低音の打鍵の多さで決める。
+    1 度だけ滑ってそのまま続く曲は、長いほうが裏のこともあるので触らない (曲 5。長いほうにそろえたら、合っていた後奏までずれた)。
+    """
+    usual, runs = stretches(shift)
+    if len(runs) < 2 or sum(b - a for a, b, _ in runs) < STEADY * len(shift):
+        return None
+    half, n = STEPS / 2, np.arange(len(shift))
+    base = runs[0][2]
+    away = np.array([(off - base) / half for _, _, off in runs])
+    sides = np.round(away).astype(int) % 2                                  # 0 = はじめと同じ側、1 = 半拍ずれた側
+    if np.abs(away - np.round(away)).max() > 0.25 or np.count_nonzero(np.diff(sides)) < 2:
+        return None
+    votes = []
+    for side in (0, 1):
+        line = np.round(usual * n + base + side * half).astype(int)
+        held = sum(b - a for (a, b, _), k in zip(runs, sides) if k == side) / sum(b - a for a, b, _ in runs)
+        votes.append(held + float(np.mean([low[n, (line + d) % STEPS] for d in (-1, 0, 1)])))
+    line = usual * n + base + int(np.argmax(votes)) * half
+    near = np.arange(-STEPS // 8, STEPS // 8 + 1)                           # この線の前後 1/8 拍だけを追う
+    at = np.round(line).astype(int)[:, None] + near[None]
+    seen, best, back = comb[n[:, None], at % STEPS], None, []
+    best = seen[0].copy()
+    for k in range(1, len(n)):
+        reach = best[None] - MOVE_COST * np.abs(at[k][:, None] - at[k - 1][None])
+        back.append(reach.argmax(1))
+        best = reach.max(1) + seen[k]
+    path = [int(best.argmax())]
+    for row in reversed(back):
+        path.append(int(row[path[-1]]))
+    return at[n, path[::-1]]
+
+
+def lay_grid(onset: np.ndarray, fps: float, tempo: float, duration: float, low: Optional[np.ndarray] = None) -> tuple:
+    """曲の頭から終わりまでの拍の時刻と、はっきりしている度合い。low (低音の立ち上がり) があれば、半拍の滑りも直す。"""
     from scipy.ndimage import convolve1d, gaussian_filter1d
     period = 60.0 / tempo
-    smooth = gaussian_filter1d(onset, 0.018 * fps)
     count = int(np.ceil(duration / period)) + 1
     times = (np.arange(count * STEPS) / STEPS) * period
-    comb = np.interp(times * fps, np.arange(len(smooth)), smooth, right=0.0).reshape(count, STEPS)
     around = np.hanning(2 * REACH + 3)[1:-1]
-    comb = convolve1d(comb, around / around.sum(), axis=0, mode="nearest")
-    comb /= comb.mean() + 1e-9
+
+    def folded(env: np.ndarray) -> np.ndarray:
+        smooth = gaussian_filter1d(env, 0.018 * fps)
+        table = np.interp(times * fps, np.arange(len(smooth)), smooth, right=0.0).reshape(count, STEPS)
+        table = convolve1d(table, around / around.sum(), axis=0, mode="nearest")
+        return table / (table.mean() + 1e-9)
+
+    comb = folded(onset)
 
     moves = np.arange(-2, 3)                                                # 1 拍で動けるのは 2/48 拍まで
     best, back = comb[0].copy(), []
@@ -120,6 +182,9 @@ def lay_grid(onset: np.ndarray, fps: float, tempo: float, duration: float) -> tu
     for choice in reversed(back):
         path.append(path[-1] - int(moves[choice[path[-1] % STEPS]]))        # 一周しても戻さない: 拍の番号とずれが食い違わない
     shift = np.array(path[::-1])
+    if low is not None:
+        kept = one_phase(shift, comb, folded(low))
+        shift = shift if kept is None else kept
     clear = float(np.mean(comb[np.arange(count), shift % STEPS]))
     beats = (np.arange(count) + (shift - STEPS * (shift[0] // STEPS)) / STEPS) * period
     lead = int(np.floor(beats[0] / period + 0.25))
@@ -145,9 +210,9 @@ def track(y: np.ndarray, sr: int = RATE) -> Optional[Pulse]:
     duration = len(y) / sr
     if duration < 4.0 or float(np.abs(y).max(initial=0.0)) < 1e-4:
         return None
-    onset, fps = onsets(y, sr), sr / HOP
+    (onset, low), fps = onsets(y, sr, parts=True), sr / HOP
     tempo = one_octave(onset, fps, find_tempo(onset, fps), duration)
-    beats, clear = lay_grid(onset, fps, tempo, duration)
+    beats, clear = lay_grid(onset, fps, tempo, duration, low)
     if len(beats) < 8 or clear < MIN_CLEAR:
         return None
     return Pulse(60.0 * (len(beats) - 1) / float(beats[-1] - beats[0]), beats, clear)

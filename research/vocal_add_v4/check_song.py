@@ -200,7 +200,7 @@ def check(task: str, name: str, score_name: str = "") -> dict:
     if rows:
         low = min(rows, key=lambda r: r["lead"])
         out.append(row("lead", "コーラスに主役が埋もれない", low["lead"] >= LEAD_HEARD, low["lead"], LEAD_HEARD, "主役の旋律が聞こえる時間 " + "、".join(f"{r['label']} {r['lead']:.0%}" for r in rows),
-                       "前に出ているコーラスを下げて混ぜ直す (自動で 3 回まで試したあと)", [r["label"] for r in rows if r["lead"] < LEAD_HEARD]))
+                       "前に出ているコーラスを下げて混ぜ直す (自動で 5 回まで試したあと)", [r["label"] for r in rows if r["lead"] < LEAD_HEARD]))
 
     import pyloudnorm
     mix, sr = sf.read(str(base / name / "render.wav"), dtype="float32", always_2d=True)

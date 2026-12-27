@@ -194,6 +194,9 @@ class Lyrics(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             lab = Path(folder) / "melody.lab"
             lab.write_text("0.10\t0.50\t67\textra\n0.50\t0.90\t69.0\n\n", encoding="utf-8")
+            self.assertEqual(lead_in(lab).heads, ())
+            lab.with_name("downbeat.lab").write_text("0.10\t1\n2.10\t2\n\n", encoding="utf-8")
+            self.assertEqual([round(t, 3) for t in lead_in(lab).heads], [0.12, 2.12])                       # 同じ採譜が読んだ小節の頭
             self.assertEqual([(round(a, 3), round(b, 3), p) for a, b, p in lead_in(lab)], [(0.12, 0.52, 67), (0.52, 0.92, 69)])      # 採譜は少し早いので、直して読む
 
     def test_a_melody_sung_by_a_voice_is_read_too(self) -> None:
@@ -214,6 +217,15 @@ class Lyrics(unittest.TestCase):
             self.assertIn("6/8 拍子", notices(sheet))
             (sheet / "beat.lab").write_text("0.1\t1\t4\t4\n0.6\t2\t4\t4\n", encoding="utf-8")
             self.assertEqual(notices(sheet), "")
+
+    def test_the_transcription_is_asked_only_when_the_bar_line_is_unclear(self) -> None:
+        """伴奏だけで小節の頭がはっきり分かる曲では、採譜の小節の頭を見ない。"""
+        lead = lead_placement.Heard(phrases(8, 6))
+        lead.heads = (0.5, 2.5)
+        for confidence, asked in ((1.0, [()]), (0.9, [(), (0.5, 2.5)])):
+            with mock.patch.object(lead_placement, "analyze_file", side_effect=lambda path, told=(): flat_song(40, confidence)) as look:
+                self.assertEqual(map_of("a.mp3", lead).confidence, confidence)
+            self.assertEqual([call.kwargs.get("told", ()) for call in look.call_args_list], asked)
 
     def test_the_melody_tells_which_half_of_the_bar_comes_first(self) -> None:
         """伴奏だけでは、どちらが 1 拍目かを決めきれない曲。フレーズの頭とのばした音が来るほうを、1 拍目にする。"""

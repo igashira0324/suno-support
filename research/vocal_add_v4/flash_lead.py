@@ -41,7 +41,11 @@ for part, voice in (("alto", "a warm, mellow young female alto"), ("soprano", "a
 for part, mood, voice in (("low", "intimate, slow", "a mature woman with a deep, dark, rich contralto voice, low-pitched and full in the chest register"),
                           ("gentle", "intimate, flowing", "a woman in her twenties with a bright yet gentle natural voice, transparent and sincere, wistful and dreamy, clean tone, not breathy"),
                           ("power", "solemn, dramatic", "a young woman with a clear, strong and noble mid-to-high voice, steady and resonant like classical crossover, "
-                                                        "solemn and dramatic, clean tone, not breathy")):
+                                                        "solemn and dramatic, clean tone, not breathy"),
+                          ("pro", "mystical, flowing", "an accomplished professional female vocalist in her thirties, a rich, warm and expressive voice with a silky full tone, "
+                                                       "deep emotion, superb breath control, long legato phrases and a slow natural vibrato on held notes, clean, not breathy"),
+                          ("diva", "sweeping, emotional", "a seasoned professional studio singer with a luminous, velvety voice, wide dynamics, effortless high notes, "
+                                                          "tender in quiet lines and soaring in the climax, controlled natural vibrato, clean tone, not breathy")):
     STYLES[part] = (f"{'An' if mood[0] in 'aeiou' else 'A'} {mood} J-pop piano ballad sung in Japanese by {voice}, smooth and sustained, clear soft consonants, "
                     "close and dry in the mix. Accompanied only by a quiet, sparse felt piano. No drums, no bass, no guitar, no strings, "
                     "no other voices, no harmonies.")

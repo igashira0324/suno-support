@@ -34,6 +34,30 @@ def drums(tempo, seconds: float, quiet=(0.0, 0.0), hats: bool = True, seed: int 
     return y, np.array(times)
 
 
+def pushed(tempo: float, seconds: float, early: tuple, soft: float = 0.15) -> tuple:
+    """A piano piece in strict time: bass on the beat, chords on the beat and between.
+
+    From early[0] to early[1] seconds every chord comes half a beat early and hides the soft bass: the off-beats are the louder ones.
+    """
+    rng, step = np.random.default_rng(0), 60.0 / tempo
+    times = 0.4 + step * np.arange(int((seconds - 0.8) / step))
+    y = rng.normal(size=int(seconds * RATE)) * 0.001
+    t = np.arange(int(0.25 * RATE)) / RATE
+
+    def strike(at: float, hz: float, loud: float) -> None:
+        tone = sum(np.sin(2 * np.pi * hz * h * t) / h for h in (1, 2, 3, 4)) * np.exp(-14 * t) * loud
+        i = int(at * RATE)
+        y[i:i + len(t)] += tone[:max(0, len(y) - i)]
+
+    for at in times:
+        push = early[0] <= at < early[1]
+        strike(at, 110.0, soft if push else 1.0)
+        strike(at - step / 2 if push else at, 440.0 * 2 ** (rng.integers(0, 12) / 12), 1.0)
+        if not push:
+            strike(at + step / 2, 523.0, 0.3)
+    return y, times
+
+
 class Beats(unittest.TestCase):
     def test_eighth_notes_are_not_counted_as_beats(self):
         self.assertAlmostEqual(track(drums(83.0, 60)[0]).tempo, 83.0, delta=0.3)
@@ -65,6 +89,23 @@ class Beats(unittest.TestCase):
     def test_a_slowly_drifting_tempo_is_followed(self):
         y, real = drums(lambda n: 120.0 + 1.5 * np.sin(n / 25), 60)
         self.check(y, real, tolerance=0.05)
+
+    def test_accents_between_the_beats_do_not_move_the_beat(self):
+        """The tracker used to slip half a beat where the chords come early, and the drums of the new band were then written on the wrong beats."""
+        y, real = pushed(156.0, 70, (22, 46))
+        self.check(y, real)
+
+    def test_one_phase_leaves_a_free_tempo_alone(self):
+        n = np.arange(200)
+        comb, low, half = np.ones((200, beats.STEPS)), np.ones((200, beats.STEPS)), beats.STEPS // 2
+        comb[:, [0, half]] = 3.0                                                                                      # something is struck on the beat and between
+        slip = np.where((n > 60) & (n < 120), half, 0)
+        for shift in (n * 0, np.round(8 * np.sin(n / 12)).astype(int), np.where(slip > 0, beats.STEPS // 3, 0),       # steady, breathing, moved by a third of a beat and back,
+                      np.where(n < 140, 0, half), np.where(slip > 0, beats.STEPS, 0)):                                # moved once for good (which side is right?), and by whole beats
+            self.assertIsNone(beats.one_phase(shift, comb, low))
+        self.assertEqual(set(beats.one_phase(slip, comb, low) % beats.STEPS), {0})                                    # the longer part decides
+        low[:, half] = 40.0                                                                                           # unless the bass says otherwise
+        self.assertEqual(set(beats.one_phase(slip, comb, low) % beats.STEPS), {half})
 
     def test_only_a_shuffle_swings(self):
         for offbeat, swung in ((0.5, False), (2 / 3, True), (0.75, False)):

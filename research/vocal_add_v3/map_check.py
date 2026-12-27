@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "server"))
 
 import song_map as sm  # noqa: E402
-from lead_placement import MIN_CONFIDENCE, map_of  # noqa: E402
+from lead_placement import map_of  # noqa: E402
 
 
 def overlay(task: str) -> dict:
@@ -39,10 +39,10 @@ def cached_map(path: str, cache: Path, fresh: bool = False, lead=None):
     audio = hashlib.sha1(Path(path).read_bytes()).hexdigest()
     if not fresh and cache.exists() and cache.stat().st_mtime > code:
         kept = pickle.loads(cache.read_bytes())
-        if isinstance(kept, dict) and kept["audio"] == audio and (kept["song"] is None or not lead or kept["song"].confidence >= MIN_CONFIDENCE):
+        if isinstance(kept, dict) and kept["audio"] == audio and (kept["song"] is None or not lead or kept.get("lead") or kept["song"].confidence >= 1):
             return kept["song"]
     song = map_of(path, lead)
-    cache.write_bytes(pickle.dumps({"audio": audio, "song": song}))
+    cache.write_bytes(pickle.dumps({"audio": audio, "song": song, "lead": bool(lead)}))
     return song
 
 

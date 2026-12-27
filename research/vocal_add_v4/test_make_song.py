@@ -12,6 +12,9 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+import numpy as np
+import soundfile as sf
+
 import balance
 import make_song as ms
 import more_takes
@@ -69,6 +72,39 @@ class Steps(Folder):
         self.assertEqual(len(names), 2 * (1 + len(ms.SINGERS)))
         self.assertIn("a_t_v6_zundamon.mp3", names)
 
+    def test_a_new_backing_only_adds_to_the_end(self):
+        """伴奏を作り直しても、歌は元の伴奏の版と同じ工程を使う (元の版があれば、足した 4 つだけを動かす)。混ぜるのは、歌と新しい伴奏の両方ができてから。"""
+        for chorus in (True, False):
+            for who in ("", "husky", "zundamon"):
+                usual, own = ms.steps_of("t", 6, chorus, who), ms.steps_of("t", 6, chorus, who, "rock2")
+                plain = lambda steps: [(s.key, ms.commands_of(s), s.needs, s.makes) for s in steps]  # noqa: E731
+                self.assertEqual(plain(own[:-4]), plain(usual[:-1]))
+                self.assertEqual([s.key.split("_")[0] for s in own[-4:]], ["band", "bandpick", "join", "check"])
+                self.assertEqual(own[-4].needs, ("score_flow",))
+                self.assertEqual(own[-2].needs, (usual[-2].key, own[-3].key))
+                self.assertIn(ms.out_name(6, chorus, who), own[-2].chains[0][0])
+        again, other = ({s.key: s for s in ms.steps_of("t", v, True, "", b)} for v, b in ((6, "rock"), (5, "rock2")))
+        self.assertTrue({"band_flow_rock", "bandpick_flow_rock"} <= set(again) and {"band_words_rock2"} <= set(other))      # 演奏は、歌詞の置き方と編成ごとに別
+        self.assertRaises(ms.Failed, ms.steps_of, "t", 6, True, "", "jazz")
+
+    def test_adding_the_original_performance_does_not_play_again(self):
+        """元の演奏も重ねる版は、同じ演奏を使い、混ぜる所から分かれる。"""
+        plain, own = ({s.key: s for s in ms.steps_of("t", 6, True, "pro", band)} for band in ("rock2", "rock2_own"))
+        self.assertEqual((set(own) - set(plain), set(plain) - set(own)), ({"join_song_v6_pro_rock2_own", "check_song_v6_pro_rock2_own"}, {"join_song_v6_pro_rock2", "check_song_v6_pro_rock2"}))
+        for key in set(own) & set(plain):
+            self.assertEqual((ms.commands_of(own[key]), own[key].makes), (ms.commands_of(plain[key]), plain[key].makes), key)
+        with_it, without = (steps[key].chains[0][0] for steps, key in ((own, "join_song_v6_pro_rock2_own"), (plain, "join_song_v6_pro_rock2")))
+        self.assertIn("--keep", with_it)
+        self.assertNotIn("--keep", without)
+        self.assertTrue(all(isinstance(x, str) for x in with_it))
+
+    def test_the_name_says_what_was_made(self):
+        kinds = [(v, c, who, band) for v in ms.VERSIONS for c in (True, False) for who in ("", *ms.SINGERS) for band in ("", *ms.BANDS, "rock2", "rock_own", "rock2_own")]
+        self.assertEqual([ms.named(ms.out_name(*k)) for k in kinds], kinds)
+        self.assertEqual(len({ms.files_of("t", *k)["mix"].name for k in kinds}), len(kinds))
+        self.assertEqual({ms.named(x) for x in ("song_v2", "song_vx", "song_v6_jazz", "song_v6_old", "song_v6_solo_pro", "song_v6_own", "song_v6_rock_own_own", "comp_flow_e", "song")}, {None})
+        self.assertEqual([ms.singer_of(x).credit for x in ("", "husky", "zundamon")], ["歌:コシラズ", "歌:コシラズ", "VOICEVOX:ずんだもん"])      # 標準の歌声も、コシラズの歌から作る
+
     def test_a_designed_voice_only_changes_the_sample(self):
         """作った声は、声の見本を替えて、標準の歌声と同じ工程を通す。伴奏・楽譜・合成・コーラスは、標準の歌声と共通。キャラクターは、標準の歌ができてから VOICEVOX が歌う。"""
         self.assertFalse(set(ms.DESIGNS) & set(ms.CHARACTERS))
@@ -119,6 +155,50 @@ class Steps(Folder):
         for bad in (lambda: ms.set_source("t", other, "あ"), lambda: ms.set_source("だめ", self.song, "あ"), lambda: ms.set_source("u", self.song, " "),
                     lambda: ms.set_source("u", self.song.with_name("no.wav"), "あ")):
             self.assertRaises(ms.Failed, bad)
+
+    def test_another_key_starts_with_a_moved_copy(self):
+        """キーを変えた曲は、写しを作る工程から始まり、あとは写しを伴奏として使う。変えない曲の工程は、1 つも変わらない。"""
+        plain = ms.steps_of("t")
+        self.assertNotIn("key", {s.key for s in plain})
+        ms.set_source("low", self.song, "[Verse 1]\nあ", key=-6)
+        given, steps = ms.read(ms.source_file("low")), ms.steps_of("low")
+        self.assertEqual((Path(given["original"]), Path(given["instrumental"]).name, given["key"]), (self.song.resolve(), "instrumental_key-6.wav", -6))
+        self.assertEqual((steps[0].key, steps[0].title, steps[0].makes), ("key", "キーを 6 半音下げる", (Path(given["instrumental"]),)))
+        self.assertEqual([s.key for s in steps if "key" in s.needs], ["split", "read"])
+        self.assertEqual([s.key for s in steps[1:]], [s.key for s in plain])
+        self.assertNotEqual(ms.seals("low")[0], ms.seals("t")[0])
+        self.assertEqual(ms.files_of("low", 6, True)["mix"].name, "a_low_key-6_v6.mp3")
+        for bad in (lambda: ms.set_source("low", self.song, "あ"), lambda: ms.set_source("low", self.song, "あ", key=3), lambda: ms.set_source("high", self.song, "あ", key=7)):
+            self.assertRaises(ms.Failed, bad)
+        ms.set_source("low", self.song, "[Verse 1]\nい", key=-6)                            # 歌詞は直せる
+        ms.set_source("low", self.song, None)
+
+    def test_a_backing_off_pitch_is_lined_up_with_the_voice(self):
+        """基準の高さが大きくずれた伴奏だけ、はじめの工程でそろえる。前に作った曲は、作り方を変えない。"""
+        with mock.patch.object(ms, "off_by", return_value=17) as asked:
+            ms.set_source("piano", self.song, "[Verse 1]\nあ")
+            ms.set_source("piano", self.song, "[Verse 1]\nい")                              # 歌詞を直しても、測り直さない
+            ms.set_source("t", self.song, "[Verse 1]\nう")                                  # 前からある曲
+            ms.set_source("low", self.song, "[Verse 1]\nあ", key=-6)                        # キーを変えるときは、その工程がいっしょに直す
+            ms.set_source("new", self.song, None)
+            self.assertEqual(asked.call_count, 1)
+            ms.set_source("new", self.song, "[Verse 1]\nあ")                                # 歌詞の無いうちに見た曲は、作るときに測る
+        self.assertEqual([ms.read(ms.source_file(t)).get("off", 0) for t in ("piano", "t", "low", "new")], [17, 0, 0, 17])
+        given, steps = ms.read(ms.source_file("piano")), ms.steps_of("piano")
+        self.assertEqual((Path(given["original"]), Path(given["instrumental"]).name), (self.song.resolve(), "instrumental_440.wav"))
+        self.assertEqual((steps[0].key, steps[0].title, steps[0].makes), ("key", "伴奏の高さを 17 セント下げて、歌とそろえる", (Path(given["instrumental"]),)))
+        self.assertEqual(steps[0].chains[0][0][-5:], (given["original"], "--steps", "0", "--out", given["instrumental"]))
+        self.assertEqual([s.key for s in steps if "key" in s.needs], ["split", "read"])
+        self.assertEqual([s.key for s in steps[1:]], [s.key for s in ms.steps_of("t")])
+        self.assertEqual(ms.files_of("piano", 6, True)["mix"].name, "a_piano_v6.mp3")
+
+    def test_how_far_off_the_backing_is(self):
+        t = np.arange(48000 * 6) / 48000
+        for cents, said in ((17, 17), (4, 0), (-25, -25)):                                  # 10 セントより小さいずれは、そのまま
+            path = self.song.with_name(f"c{cents}.wav")
+            sf.write(str(path), sum(0.1 * np.sin(2 * np.pi * 220 * 2 ** ((k + cents / 100) / 12) * t) for k in (0, 3, 7, 12)), 48000)
+            self.assertAlmostEqual(ms.off_by(path), said, delta=1)
+        self.assertEqual(ms.off_by(self.song), 0)                                           # 読めないファイル
 
     def test_a_song_can_be_looked_at_before_its_words_are_written(self):
         ms.set_source("new", self.song, None, title="題")
@@ -197,13 +277,13 @@ class Steps(Folder):
 
     def test_the_number_asked_before_is_kept(self):
         """番号を書かずに続きを頼まれたら、前と同じ番号で作る。標準の番号を変えたあとでも、途中の曲が別の番号に変わらない。"""
-        self.assertEqual(ms.wanted("t"), (ms.DEFAULT_VERSION, True, ""))
-        ms.write(ms.steps_folder("t") / ms.WANTED, {"version": 3, "chorus": False})        # 歌声を選べるようになる前の記録
-        self.assertEqual(ms.wanted("t"), (3, False, ""))
-        ms.write(ms.steps_folder("t") / ms.WANTED, {"version": 6, "chorus": True, "who": "zundamon"})
-        self.assertEqual(ms.wanted("t"), (6, True, "zundamon"))
-        ms.write(ms.steps_folder("t") / ms.WANTED, {"version": 99, "chorus": True})       # 無くなった番号
-        self.assertEqual(ms.wanted("t"), (ms.DEFAULT_VERSION, True, ""))
+        self.assertEqual(ms.wanted("t"), (ms.DEFAULT_VERSION, True, "", ""))
+        ms.write(ms.steps_folder("t") / ms.WANTED, {"version": 3, "chorus": False})        # 歌声や伴奏を選べるようになる前の記録
+        self.assertEqual(ms.wanted("t"), (3, False, "", ""))
+        ms.write(ms.steps_folder("t") / ms.WANTED, {"version": 6, "chorus": True, "who": "zundamon", "band": "rock2"})
+        self.assertEqual(ms.wanted("t"), (6, True, "zundamon", "rock2"))
+        ms.write(ms.steps_folder("t") / ms.WANTED, {"version": 99, "chorus": True, "who": "nobody", "band": "jazz"})       # 無くなった番号・歌声・編成
+        self.assertEqual(ms.wanted("t"), (ms.DEFAULT_VERSION, True, "", ""))
 
     def test_only_what_a_step_needs(self):
         steps = ms.steps_of("t", 5)

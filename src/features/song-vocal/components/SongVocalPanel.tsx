@@ -4,14 +4,17 @@ import { isFinal, runningTask, watchTask } from '../../../api/client';
 import { isAudioFile } from '../../../audioFile';
 import { useObjectUrl } from '../../../hooks/useObjectUrl';
 import { PlacementPanel } from '../../acestep/components/PlacementPanel';
+import { OverlayPlan } from '../../acestep/types';
 import { songVocalApi } from '../api';
-import { Health, Song, SongTask, StartParams } from '../types';
+import { Health, Kind, readBand, Song, SongTask, StartParams } from '../types';
 import { MelodyGuide } from './MelodyGuide';
 import { SongProgress } from './SongProgress';
 import { SongResultCard } from './SongResultCard';
 
 const field = 'w-full bg-slate-900 border border-white/10 rounded-lg px-3 py-2 text-sm text-slate-200 focus:outline-none focus:border-cyan-500';
 const RUNNING_KEY = 'song-vocal';
+const KEYS = Array.from({ length: 13 }, (_, k) => 6 - k);        // 伴奏ごと変えられるキー (半音)
+const steps = (key: number) => `${Math.abs(key)} 半音${key < 0 ? '下げる' : '上げる'}`;
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /** インストに歌を付ける。インストの主旋律をなぞって歌い、後半へ向けてコーラスが厚くなる (research/vocal_add_v4)。 */
@@ -26,6 +29,10 @@ export const SongVocalPanel: React.FC = () => {
     const [version, setVersion] = useState<number | null>(null);
     const [chorus, setChorus] = useState(true);
     const [singer, setSinger] = useState('');
+    const [band, setBand] = useState('');                          // 空なら元の伴奏のまま
+    const [own, setOwn] = useState(false);                         // 新しい伴奏に、元の演奏も重ねる
+    const [key, setKey] = useState(0);
+    const [advice, setAdvice] = useState<OverlayPlan['key']>(null);       // 歌う位置を確かめたときに分かる、旋律が歌いやすいキー
     const [taskId, setTaskId] = useState<string | null>(null);
     const [task, setTask] = useState<SongTask | null>(null);
     const [starting, setStarting] = useState(false);
@@ -75,6 +82,8 @@ export const SongVocalPanel: React.FC = () => {
         setError(null);
         setFile(picked);
         setKept(null);
+        setKey(0);
+        setAdvice(null);
         setTitle(picked.name.replace(/\.[^/.]+$/, ''));
     };
 
@@ -85,6 +94,8 @@ export const SongVocalPanel: React.FC = () => {
         setTitle(song.title);
         setLyrics(song.lyrics);
         setCaption(song.caption);
+        setKey(song.key);
+        setAdvice(null);
         form.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     };
 
@@ -98,6 +109,12 @@ export const SongVocalPanel: React.FC = () => {
             going.catch(() => { sent.current = null; });
         }
         return sent.current!.path;
+    };
+
+    const where = async (text: string) => {
+        const plan = await songVocalApi.where(await path(), text);
+        setAdvice(plan.key ?? null);
+        return plan;
     };
 
     const start = async (params: () => Promise<StartParams>) => {
@@ -120,10 +137,12 @@ export const SongVocalPanel: React.FC = () => {
     const chosen = version ?? health?.versions.find(v => v.default)?.number ?? 6;
     const hasSource = !!file || !!kept;
     const canStart = !busy && !!health?.ready && hasSource && !!lyrics.trim();
-    const again = (song: string) => (v: number, c: boolean, s: string) => start(async () => ({ song, version: v, chorus: c, singer: s }));
+    const again = (song: string) => (kind: Kind) => start(async () => ({ song, ...kind }));
     const singers = health?.singers ?? [];
+    const bands = health?.bands ?? [];
     const picked = singers.find(s => s.key === singer);
-    const nameOf = (key: string) => (key ? `・${singers.find(s => s.key === key)?.name ?? key}の声` : '');
+    const nameOf = ({ version, chorus, singer, band }: Kind) => [`${version} 番`, singer && `${singers.find(s => s.key === singer)?.name ?? singer}の声`,
+        band && `伴奏は${bands.find(b => b.key === readBand(band).style)?.name ?? band}${readBand(band).own ? ' + 元の演奏' : ''}`].filter(Boolean).join('・') + (chorus ? '' : '（コーラスなし）');
 
     return (
         <div className="space-y-5">
@@ -180,7 +199,53 @@ export const SongVocalPanel: React.FC = () => {
 
             <PlacementPanel source={file ?? kept?.instrumental ?? null} lyrics={lyrics}
                 waitNote="伴奏と主旋律を読んでいます（初めての曲は 1〜2 分）"
-                disabled={busy} onLyrics={setLyrics} onPlan={async text => songVocalApi.where(await path(), text)} />
+                disabled={busy} onLyrics={setLyrics} onPlan={where} />
+
+            <div className="space-y-1">
+                <label className="flex flex-wrap items-center gap-2 text-xs font-bold text-slate-400">
+                    キー（伴奏ごと高さを変える）
+                    <select value={key} onChange={e => setKey(Number(e.target.value))} className="bg-slate-900 border border-white/10 rounded px-2 py-1 text-sm font-normal text-slate-200">
+                        {KEYS.map(k => <option key={k} value={k}>{k ? steps(k) : '元のまま'}</option>)}
+                    </select>
+                </label>
+                {advice && (
+                    <p className="text-[11px] text-amber-300 leading-relaxed">
+                        この曲は旋律の音域が広く、元のキーのままだと、歌の途中で 1 オクターブ上がり下がりする所が出ます。{steps(advice.steps).replace(/る$/, '')}ると、旋律の形のまま歌えます。
+                        {key !== advice.steps && (
+                            <button type="button" onClick={() => setKey(advice.steps)} className="ml-2 px-2 py-0.5 rounded border border-amber-500/40 hover:bg-amber-900/40">{steps(advice.steps)}</button>
+                        )}
+                    </p>
+                )}
+            </div>
+
+            {bands.length > 1 && (
+                <fieldset className="space-y-2">
+                    <legend className="text-xs font-bold text-slate-400">伴奏</legend>
+                    <div className="grid gap-2 sm:grid-cols-3">
+                        {bands.map(b => (
+                            <label key={b.key} className={`p-3 rounded-lg border cursor-pointer space-y-1 focus-within:ring-2 focus-within:ring-cyan-500 ${band === b.key ? 'border-cyan-500 bg-cyan-500/10' : 'border-white/10 bg-slate-900/40 hover:border-white/25'}`}>
+                                <span className="flex items-center gap-2 text-sm font-bold text-slate-100">
+                                    <input type="radio" name="song-vocal-band" className="accent-cyan-500" checked={band === b.key} onChange={() => setBand(b.key)} />
+                                    {b.name}
+                                    {!b.key && <span className="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] font-normal text-slate-300">標準</span>}
+                                </span>
+                                <span className="block text-[11px] text-slate-400 leading-relaxed">{b.about}</span>
+                            </label>
+                        ))}
+                    </div>
+                    {band && (
+                        <label className="flex items-start gap-2 text-xs text-slate-300">
+                            <input type="checkbox" className="mt-0.5 accent-cyan-500" checked={own} onChange={e => setOwn(e.target.checked)} />
+                            元の演奏も、小さく重ねる（ピアノの曲なら、そのピアノの上に楽器を足した形になります）
+                        </label>
+                    )}
+                    {band && (
+                        <p className="text-[11px] text-slate-400 leading-relaxed">
+                            旋律・和音・テンポ・構成はそのままで、伴奏を新しく演奏し直し、そこに同じ歌とコーラスを載せます。ピアノだけの曲や、音の薄い曲に向いています。4 分の曲で、さらに 10 分ほどかかります。
+                        </p>
+                    )}
+                </fieldset>
+            )}
 
             <fieldset className="space-y-2">
                 <legend className="text-xs font-bold text-slate-400">歌い方</legend>
@@ -215,10 +280,10 @@ export const SongVocalPanel: React.FC = () => {
                             </label>
                         ))}
                     </div>
-                    {picked?.key && (
+                    {picked?.credit && (
                         <p className="text-[11px] text-slate-400 leading-relaxed">
-                            主役の声だけを替えます（コーラスは標準の歌声）。{picked.minutes ? `標準の歌ができてから、さらに ${picked.minutes} 分ほどかかります。` : 'かかる時間は、標準の歌声と同じです。'}
-                            公開するときは「{picked.credit}」と書いてください（<a href={picked.terms} target="_blank" rel="noreferrer" className="text-cyan-400 underline">利用規約</a>）。
+                            {picked.key && `主役の声だけを替えます（コーラスは標準の歌声）。${picked.minutes ? `標準の歌ができてから、さらに ${picked.minutes} 分ほどかかります。` : 'かかる時間は、標準の歌声と同じです。'}`}
+                            できた曲を公開するときは「{picked.credit}」と書いてください（<a href={picked.terms} target="_blank" rel="noreferrer" className="text-cyan-400 underline">利用規約</a>）。
                         </p>
                     )}
                 </fieldset>
@@ -232,7 +297,7 @@ export const SongVocalPanel: React.FC = () => {
 
             <div className="flex flex-wrap items-center gap-3">
                 <button type="button" disabled={!canStart}
-                    onClick={() => start(async () => ({ instrumental_url: await path(), lyrics, title, caption, version: chosen, chorus, singer }))}
+                    onClick={() => start(async () => ({ instrumental_url: await path(), lyrics, title, caption, version: chosen, chorus, singer, band: band && own ? `${band}_own` : band, key }))}
                     className="flex items-center gap-2 px-5 py-2 rounded-lg text-sm font-bold bg-cyan-600 text-white disabled:opacity-40">
                     <Play className="w-4 h-4" />
                     {busy ? '作っています…' : '歌を付ける'}
@@ -241,7 +306,7 @@ export const SongVocalPanel: React.FC = () => {
             </div>
 
             {error && <p role="alert" className="whitespace-pre-wrap p-3 rounded-lg bg-red-950/40 border border-red-500/40 text-xs text-red-200">{error}</p>}
-            {busy && <SongProgress task={task} onCancel={taskId ? () => { songVocalApi.cancel(taskId).catch(e => setError(message(e))); } : undefined} />}
+            {busy && <SongProgress task={task} kind={task?.version ? nameOf({ version: task.version, chorus: task.chorus ?? true, singer: task.singer ?? '', band: task.band ?? '' }) : ''} onCancel={taskId ? () => { songVocalApi.cancel(taskId).catch(e => setError(message(e))); } : undefined} />}
             {!busy && task?.status === 'failed' && <p role="alert" className="whitespace-pre-wrap p-3 rounded-lg bg-red-950/40 border border-red-500/40 text-xs text-red-200">{task.error}</p>}
             {!busy && task?.status === 'cancelled' && <p className="text-sm text-slate-400">止めました。下の一覧から、続きを始められます。</p>}
 
@@ -251,18 +316,18 @@ export const SongVocalPanel: React.FC = () => {
                     {songs.map(song => (
                         <div key={song.song} className="space-y-2">
                             <div className="flex items-center justify-between gap-3 text-xs">
-                                <span className="min-w-0 truncate font-bold text-slate-300">{song.title}</span>
+                                <span className="min-w-0 truncate font-bold text-slate-300">{song.title}{song.key !== 0 && <span className="ml-2 font-normal text-slate-400">キーを {steps(song.key).replace(/る$/, 'た')}</span>}</span>
                                 <button type="button" disabled={busy} onClick={() => edit(song)} className="flex-shrink-0 px-2 py-1 rounded border border-white/10 text-slate-200 hover:bg-slate-800 disabled:opacity-40">歌詞を直して作る</button>
                             </div>
                             {song.unfinished && !song.task_id && (
                                 <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl border border-amber-500/30 bg-amber-500/5 text-xs text-amber-100">
-                                    <span>{song.unfinished.version} 番{nameOf(song.unfinished.singer)}{song.unfinished.chorus ? '' : '（コーラスなし）'}は、途中で止まっています</span>
-                                    <button type="button" disabled={busy} onClick={() => again(song.song)(song.unfinished!.version, song.unfinished!.chorus, song.unfinished!.singer)}
+                                    <span>{nameOf(song.unfinished)}は、途中で止まっています</span>
+                                    <button type="button" disabled={busy} onClick={() => again(song.song)(song.unfinished!)}
                                         className="px-2 py-1 rounded bg-amber-600 text-white font-bold disabled:opacity-40">続きから作る</button>
                                 </div>
                             )}
                             {song.versions.map(result => (
-                                <SongResultCard key={`${result.version}-${result.chorus}-${result.singer}`} result={result} made={song.versions} versions={health?.versions ?? []} singers={singers} disabled={busy} onMake={again(song.song)} />
+                                <SongResultCard key={`${result.version}-${result.chorus}-${result.singer}-${result.band}`} result={result} made={song.versions} versions={health?.versions ?? []} singers={singers} bands={bands} disabled={busy} onMake={again(song.song)} />
                             ))}
                         </div>
                     ))}
@@ -270,7 +335,7 @@ export const SongVocalPanel: React.FC = () => {
             )}
 
             <p className="text-[11px] text-slate-500 leading-relaxed">
-                自分で聴くぶんには、そのまま使えます。公開するときは、元の曲の権利者の許可と、歌声の表記（標準の歌声と、高音・低音・中音の付く歌声は「コシラズ」、キャラクターは「VOICEVOX:ずんだもん」など）が要ります。旋律の読み取りに使う AI（SheetSage2）は非商用の約束なので、商用では使えません。
+                自分で聴くぶんには、そのまま使えます。公開するときは、元の曲の権利者の許可と、歌声の表記（標準の歌声と、名前に高音・低音・中音・プロの付く歌声は「コシラズ」、キャラクターは「VOICEVOX:ずんだもん」など）が要ります。旋律の読み取りに使う AI（SheetSage2）は非商用の約束なので、商用では使えません。
             </p>
         </div>
     );

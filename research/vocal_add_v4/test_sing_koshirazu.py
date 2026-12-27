@@ -117,7 +117,7 @@ class Voices(unittest.TestCase):
         """コシラズで作らない声は、曲を作る AI への頼み方が残っている。見本は git に入らないので、これが無いと作り直せない。"""
         import flash_lead
         made = [k for k, d in sk.DESIGNS.items() if not d.thin]
-        self.assertEqual(made, ["low", "gentle", "power"])
+        self.assertEqual(made, ["low", "gentle", "power", "diva", "pro"])
         self.assertEqual([k for k in made if "sung in Japanese by a" not in flash_lead.STYLES[k]], [])
 
 

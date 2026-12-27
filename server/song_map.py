@@ -34,6 +34,7 @@ HALF_SPEED = 1.5                  # 和音の変わり方が、拍の上より�
 PASSAGE = 32                      # くり返しを探すときに比べる長さ (拍)
 REPEAT_WEIGHT = 5.0               # くり返しの間隔が 4 拍の倍数になることの重み (小節の頭らしさの票に対して)
 SWUNG = (0.0, 0.30, 2 / 3, 0.92, 1.0)   # はねる曲での、1 拍の中の 16 分の位置。採譜は、はねた裏拍を 3/4 か 1/2 の位置に書くので、どちらからも 2/3 がいちばん近い
+TOLD = 1.5                        # 採譜が読んだ小節の頭の、1 小節あたりの票。票の差が 1 に届かない曲にだけ使う (lead_placement.map_of)
 MOVE_COST = 90.0                  # 曲の途中で小節の頭を動かすのに要る証拠。動いた曲で 107 以上、動いていない曲で 79 以下だった (2026-12-24)
 RATE_LOW = {"chorus": 1.2, "bridge": 1.2, "outro": 1.0}   # 1 秒あたりのモーラ数の下限の目安 (サビは音を伸ばす)
 RATE_LOW_OTHER, RATE_HIGH = 2.0, 4.5
@@ -266,7 +267,7 @@ def _repeats(chroma: np.ndarray) -> np.ndarray:
 
 
 def _bar_lines(chroma: np.ndarray, bands: np.ndarray, kick: np.ndarray, snare: np.ndarray, steady: bool = False,
-               other_half: bool = False) -> Tuple[np.ndarray, float, float]:
+               other_half: bool = False, told: Optional[np.ndarray] = None) -> Tuple[np.ndarray, float, float]:
     """(小節の頭の拍の番号と、最後に終わりの小節線, 確かさ 0〜1, 1・3 拍目の確かさ 0〜1)。
 
     頭は 4 拍ごとに来る。ただし、途中に 2 拍だけの小節が挟まる曲や、拍の読み取りが 1 拍すべる曲があり、そこから先の小節が
@@ -278,8 +279,11 @@ def _bar_lines(chroma: np.ndarray, bands: np.ndarray, kick: np.ndarray, snare: n
     0.46〜0.86、和音の変わらない 4 拍子で 1.08 まで、作った 3 拍子の曲で 1.14 以上 (2026-12-24)。
 
     1・3 拍目は分かっても、どちらが 1 拍目かを決めきれない曲がある (手元の 35 曲のうち 3 曲)。other_half = True なら、もう一方を頭にする。
+    和音が半拍早く変わる (食いの多い) 曲では、4 拍目が頭に見えることがある。told = 採譜が小節の頭とみた拍 (1 か 0) を渡すと、その票も足す (2026-12-27)。
     """
     n, votes = chroma.shape[1], _head_votes(chroma, bands, kick, snare)
+    if told is not None:
+        votes = votes + TOLD * told
     total = np.zeros((BEATS, n + 1))                                        # total[p, t]: 拍 p, p + 4, … のうち、t より前の票の和
     for p in range(BEATS):
         total[p, 1:] = np.cumsum(np.where(np.arange(n) % BEATS == p, votes, 0.0))
@@ -352,10 +356,20 @@ def _chords(chroma: np.ndarray, bass: np.ndarray, keys: Sequence[KeyRegion], tim
     return [names[c] for c in reversed(path)]
 
 
-def analyze(y: np.ndarray, loose: bool = False, other_half: bool = False) -> Optional[SongMap]:
+def _told(beats: np.ndarray, heads: Sequence[float]) -> np.ndarray:
+    """拍ごとに、採譜の小節の頭 heads (秒) がそこに来ているか。拍の間に落ちた頭は、別の数え方をしているので使わない。"""
+    out = np.zeros(len(beats) - 1)
+    for t in heads:
+        k = int(np.abs(beats[:-1] - t).argmin())
+        if abs(beats[k] - t) < 0.25 * float(np.median(np.diff(beats))):
+            out[k] = 1.0
+    return out
+
+
+def analyze(y: np.ndarray, loose: bool = False, other_half: bool = False, told: Sequence[float] = ()) -> Optional[SongMap]:
     """22.05 kHz モノラルの伴奏から SongMap を作る。拍が取れないか短すぎれば None。
     loose = True は拍の無い音源用で、0.5 秒ごとの目盛りを拍の代わりにする (tempo は 0。区切りを探すためだけに使う)。
-    other_half = True なら、3 拍目とみた拍を 1 拍目にする (lead_placement.map_of が、主旋律を見て決める)。"""
+    other_half = True なら、3 拍目とみた拍を 1 拍目にする (lead_placement.map_of が、主旋律を見て決める)。told = 採譜が読んだ小節の頭 (秒)。"""
     import librosa
 
     duration = len(y) / SR
@@ -383,7 +397,7 @@ def analyze(y: np.ndarray, loose: bool = False, other_half: bool = False) -> Opt
     hit = lambda row: np.array([flux[row, max(0, f - 2):f + 3].max() for f in frames])  # noqa: E731
 
     beat_chroma = _beat_chroma(chroma, beats)
-    heads, sure, strong = _bar_lines(beat_chroma, band_db, hit(0), hit(3), steady=loose, other_half=other_half)
+    heads, sure, strong = _bar_lines(beat_chroma, band_db, hit(0), hit(3), steady=loose, other_half=other_half, told=_told(beats, told) if len(told) else None)
     n_bars = len(heads) - 1
     if n_bars < 8:
         return None
@@ -423,16 +437,16 @@ def analyze(y: np.ndarray, loose: bool = False, other_half: bool = False) -> Opt
 
 
 @lru_cache(maxsize=4)
-def _analyzed(path: str, size: int, changed: int, other_half: bool) -> Optional[SongMap]:
+def _analyzed(path: str, size: int, changed: int, other_half: bool, told: Tuple[float, ...]) -> Optional[SongMap]:
     import librosa
     y, _ = librosa.load(path, sr=SR, mono=True)
-    return analyze(y, other_half=other_half)
+    return analyze(y, other_half=other_half, told=told)
 
 
-def analyze_file(path, other_half: bool = False) -> Optional[SongMap]:
+def analyze_file(path, other_half: bool = False, told: Sequence[float] = ()) -> Optional[SongMap]:
     """読むのに 10〜20 秒かかるので、最近の曲は覚えておく (歌詞の位置を確かめてから歌付与を始めるときなど)。返した物は書き換えないこと。"""
     seen = Path(path).stat()
-    return _analyzed(str(path), seen.st_size, seen.st_mtime_ns, other_half)
+    return _analyzed(str(path), seen.st_size, seen.st_mtime_ns, other_half, tuple(told))
 
 
 # ── 曲の構成 ─────────────────────────────────────────────────────────────

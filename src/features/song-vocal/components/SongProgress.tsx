@@ -8,13 +8,13 @@ const ICON: Record<Step['state'], React.ReactNode> = {
     todo: <Circle className="w-3 h-3 text-slate-600" aria-label="これから" />,
 };
 
-/** 作っている途中の様子。どの工程まで済んだかと、あと何分か。 */
-export const SongProgress: React.FC<{ task: SongTask | null; onCancel?: () => void }> = ({ task, onCancel }) => {
+/** 作っている途中の様子。どの工程まで済んだかと、あと何分か。kind = 何番を、どの歌声と伴奏で作っているか。 */
+export const SongProgress: React.FC<{ task: SongTask | null; kind: string; onCancel?: () => void }> = ({ task, kind, onCancel }) => {
     const progress = Math.round(task?.progress ?? 0);
     return (
         <section aria-label="作成の進み具合" className="p-4 rounded-xl bg-slate-900/60 border border-white/10 space-y-3">
             <div className="flex items-center justify-between gap-3 text-xs">
-                <p className="font-bold text-slate-200 truncate">{task?.title ? `「${task.title}」${task.version ? ` ${task.version} 番` : ''}` : '準備中'}</p>
+                <p className="font-bold text-slate-200 truncate">{task?.title ? `「${task.title}」 ${kind}` : '準備中'}</p>
                 <p className="text-slate-400 flex-shrink-0 tabular-nums">
                     {progress}%{task?.minutes_left ? `・あと 約 ${task.minutes_left} 分` : ''}
                 </p>
