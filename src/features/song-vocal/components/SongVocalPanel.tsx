@@ -28,7 +28,7 @@ export const SongVocalPanel: React.FC = () => {
     const [caption, setCaption] = useState('');
     const [version, setVersion] = useState<number | null>(null);
     const [chorus, setChorus] = useState(true);
-    const [singer, setSinger] = useState('');
+    const [wantedSinger, setSinger] = useState<string | null>(null);      // 選ぶまでは null (Singer の default に従う)。'' は標準の歌声
     const [band, setBand] = useState('');                          // 空なら元の伴奏のまま
     const [own, setOwn] = useState(false);                         // 新しい伴奏に、元の演奏も重ねる
     const [key, setKey] = useState(0);
@@ -139,6 +139,7 @@ export const SongVocalPanel: React.FC = () => {
     const canStart = !busy && !!health?.ready && hasSource && !!lyrics.trim();
     const again = (song: string) => (kind: Kind) => start(async () => ({ song, ...kind }));
     const singers = health?.singers ?? [];
+    const singer = wantedSinger ?? singers.find(s => s.default)?.key ?? '';
     const bands = health?.bands ?? [];
     const picked = singers.find(s => s.key === singer);
     const nameOf = ({ version, chorus, singer, band }: Kind) => [`${version} 番`, singer && `${singers.find(s => s.key === singer)?.name ?? singer}の声`,

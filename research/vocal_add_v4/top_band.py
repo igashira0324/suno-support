@@ -1,4 +1,4 @@
-"""歌の 6 kHz から上だけを、同じ歌をもう一度声の変換に通したものと取り替える (試作。ふだんの工程には入れていない)。
+"""歌の 6 kHz から上だけを、同じ歌をもう一度声の変換に通したものと取り替える (試作。利用者が「いま」の仕上げを選んだので、工程には入れない。2026-12-28)。
 
     server/venv top_band.py <曲> best_pro_flow_e --who pro --out top_pro_flow_e        2 分 (変換は GPU、取り替えは CPU)
     server/venv balance.py <曲> mix --score lead_flow --voice top_pro_flow_e --choir flow --out song_v6_pro_top --phrase 0.3

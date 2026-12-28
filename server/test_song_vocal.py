@@ -124,6 +124,13 @@ class Songs(Case):
     def test_versions_and_the_default(self) -> None:
         self.assertEqual([v["number"] for v in service.versions() if v["default"]], [make_song.DEFAULT_VERSION])
 
+    def test_the_singer_the_form_starts_with(self) -> None:
+        """好まれた声が、はじめに選ばれている。その見本が無ければ、標準の歌声。"""
+        with mock.patch.object(make_song, "VOICES", self.base):
+            self.assertEqual([s["key"] for s in service.singers() if s["default"]], [""])
+            (self.base / f"{service.DEFAULT_SINGER}.wav").write_bytes(b"x")
+            self.assertEqual([(s["key"], s["ready"]) for s in service.singers() if s["default"]], [(service.DEFAULT_SINGER, True)])
+
 
 class Running(Case):
     def fake(self, behave):

@@ -15,6 +15,7 @@ export interface Singer {
     terms: string;                   // 規約の URL
     ready: boolean;                  // 選べる (キャラクターは、VOICEVOX が入っているとき)
     minutes: number;                 // 標準の歌ができてから、さらにかかる時間
+    default: boolean;                // はじめに選ばれている
 }
 
 /** 伴奏。key が空なら元の伴奏のまま、ほかは新しく作る編成 */

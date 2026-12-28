@@ -41,6 +41,7 @@ logger = logging.getLogger("SunoArchitect.SongVocal")
 TASK_TYPE = "song_vocal"
 NAME = re.compile(r"sv_[0-9a-f]{12}")
 RETRY = 10.0
+DEFAULT_SINGER = "pro"                            # 画面で、はじめに選ばれている歌声 (2026-12-28 に標準から。「プロ・深み」が 2 度続けて選ばれた)
 _starting, _hearing = threading.Lock(), threading.Lock()
 
 
@@ -50,8 +51,9 @@ def versions() -> List[Dict[str, Any]]:
 
 def singers() -> List[Dict[str, Any]]:
     """選べる歌声。空の番号は、標準の歌声。minutes は、標準の歌ができてから、さらにかかる時間 (作った声は、標準の歌声と同じ工程なので 0)。
-    声の見本や VOICEVOX が入っていない歌声は、選べない (ready)。"""
-    return [{"key": key, "name": c.name, "credit": c.credit, "terms": c.terms, "ready": not make_song.no_voice(key), "minutes": 4 if key in make_song.CHARACTERS else 0}
+    声の見本や VOICEVOX が入っていない歌声は、選べない (ready)。default は、画面ではじめに選ばれているもの。それが選べないときは、標準の歌声。"""
+    first = "" if make_song.no_voice(DEFAULT_SINGER) else DEFAULT_SINGER
+    return [{"key": key, "name": c.name, "credit": c.credit, "terms": c.terms, "ready": not make_song.no_voice(key), "minutes": 4 if key in make_song.CHARACTERS else 0, "default": key == first}
             for key, c in (("", make_song.STANDARD), *make_song.SINGERS.items())]
 
 
