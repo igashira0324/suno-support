@@ -19,10 +19,10 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 WORK, SCORES = HERE / "work", HERE.parent / "vocal_add_v3" / "work"
 RULE = {"3": "loose", "4": "loose", "5": "words", "6": "flow"}         # 版の番号と、楽譜の書き方
-LOWER = ("words", "noise", "buzz", "flips", "pitch", "mute", "phrase", "flow", "breath")      # 小さいほど良い項目
+LOWER = ("words", "noise", "buzz", "flips", "pitch", "mute", "phrase", "flow", "breath", "choir")      # 小さいほど良い項目
 SAID = {"melody": "旋律", "words": "言葉の誤り", "noise": "雑音", "buzz": "響き", "flips": "裏返り", "pitch": "外れた音", "mute": "抜けた音", "phrase": "言葉の切れ", "flow": "黙る時間",
-        "breath": "続けて歌う長さ", "lead": "サビの主役", "loud": "音量", "band": "伴奏の拍"}
-SHARE = ("melody", "words", "noise", "pitch", "mute", "flow", "lead")      # 割合で書く項目
+        "breath": "続けて歌う長さ", "lead": "サビの主役", "choir": "違う言葉", "loud": "音量", "band": "伴奏の拍"}
+SHARE = ("melody", "words", "noise", "pitch", "mute", "flow", "lead", "choir")      # 割合で書く項目
 CLOSE = 0.2                                      # 線までの残りがこの割合より少なければ、危ない (落ちたものも含む)
 NEAR = 5                                         # 似た歌を、いくつ見るか
 OFTEN = 16                                       # 言葉の表に出すのは、これだけ聞き取らせた言葉 (テイク 8 本 × モデル 2 つ)

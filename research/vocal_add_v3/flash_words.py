@@ -12,10 +12,19 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Set
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent / "vocal_add_v4"), str(HERE.parent / "vocal_add_v2"), str(HERE.parents[1] / "server"), str(HERE)]
+
+
+WRONG = 0.34                                      # 仮名の誤りが、どのモデルでもこれを超える行は、違う言葉に聞こえる (片方だけなら、聞き取りの癖)。テイクを選ぶときの線
+
+
+def wrong_lines(words: dict, over: float = WRONG) -> Set[int]:
+    """words.json から、違う言葉に聞こえる行の番号。"""
+    heard = [{r["line"]: r["err"] / max(1, len(r["want"])) for r in found["lines"]} for found in words.values() if isinstance(found, dict)]
+    return {k for k in heard[0] if min(h[k] for h in heard) > over} if heard else set()
 
 
 def main() -> None:
@@ -30,7 +39,11 @@ def main() -> None:
     base = HERE / "work" / f"fs_{args.task}"
     by_score: Dict[str, List[str]] = {}                                        # 同じ楽譜を歌ったものは、まとめて聴き取る
     for name in args.names:
-        by_score.setdefault((base / name / "score.json").read_text(encoding="utf-8"), []).append(name)
+        score = (base / name / "score.json").read_text(encoding="utf-8")
+        if any(sec["notes"] for sec in json.loads(score)["sections"]):         # choir_fill.py の、歌い直す行が無かったものは飛ばす
+            by_score.setdefault(score, []).append(name)
+    if not by_score:
+        return
     with Lease():
         for score, names in by_score.items():
             for name, found in read_words([(name, base / name / args.file) for name in names], json.loads(score), args.models).items():

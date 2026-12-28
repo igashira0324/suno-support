@@ -49,6 +49,14 @@ class Steps(Folder):
                     seen.add(s.key)
         self.assertIn(ms.DEFAULT_VERSION, ms.VERSIONS)
 
+    def test_the_choir_is_picked_from_the_resung_lines_too(self):
+        by = {s.key: s for s in ms.steps_of("t", 6)}
+        self.assertEqual(by["pick_flow"].needs, ("fill_flow",))
+        for part, chain in zip(("alto", "soprano"), by["pick_flow"].chains):
+            for command in chain[:4]:
+                self.assertEqual([x for x in command if x.startswith("flow_") and x[-1].isdigit()], [f"flow_{part}_{x}" for x in ("1", "2", "3", "fill1", "fill2")])
+        self.assertIn("flash_words.py", " ".join(by["clean_flow"].chains[0][-1]))                       # できたコーラスの言葉も、聞き取っておく
+
     def test_versions_share_the_common_steps(self):
         keys = lambda v: {s.key for s in ms.steps_of("t", v)}  # noqa: E731
         self.assertTrue({"split", "read", "plan", "choose", "choir_loose", "clean_loose"} <= keys(3) & keys(4))
@@ -146,6 +154,8 @@ class Steps(Folder):
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text("{}")
         self.assertEqual(len(ms.adopt("t", steps)), len(steps))
+        ms.set_source("t", self.song, "\n[Verse 1]\nあ\n")                                    # 前後の改行だけの違いは、同じ歌詞
+        self.assertEqual(len(ms.finished("t", ms.steps_of("t", 5))), len(steps))
         ms.set_source("t", self.song, "[Verse 1]\nい")
         self.assertEqual(ms.finished("t", ms.steps_of("t", 5)), {"split", "read"})
 

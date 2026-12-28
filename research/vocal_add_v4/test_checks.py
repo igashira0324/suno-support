@@ -15,6 +15,7 @@ import soundfile as sf
 
 import buzz_check
 import check_song
+import choir_fill
 import comp
 import judge
 import noise_check
@@ -25,6 +26,8 @@ import voice_sample
 
 sys.path.append(str(Path(__file__).resolve().parents[1] / "vocal_add_v3"))
 import flash_fit  # noqa: E402
+import flash_pick  # noqa: E402
+import flash_words  # noqa: E402
 import frame_times  # noqa: E402
 import voice_swap  # noqa: E402
 
@@ -237,6 +240,44 @@ class ChoirVoice(unittest.TestCase):
                 self.assertEqual(np.abs(sf.read(str(flash_fit.take_voice(folder)))[0]).max(), 0)        # 前に取り出したものを使う
                 os.utime(music, (3000, 3000))                                                          # 歌わせ直した
                 self.assertGreater(np.abs(sf.read(str(flash_fit.take_voice(folder)))[0]).max(), 0.1)
+
+
+class ChoirWords(unittest.TestCase):
+    """コーラスが、主役と違う言葉を歌わない (曲 16 の終わりで、アルトの片方が、前のサビの歌詞をもう一度歌っていた)。"""
+
+    def test_a_line_is_wrong_only_when_every_model_misheard_it(self):
+        heard = lambda *errs: {"lines": [{"line": k, "want": "あいうえお", "err": e} for k, e in enumerate(errs, 100)]}  # noqa: E731
+        self.assertEqual(flash_words.wrong_lines({"file": "vocal.wav", "large-v3-turbo": heard(0, 5, 5, 1), "small": heard(5, 5, 0, 2)}), {101})
+        self.assertEqual(flash_words.wrong_lines({"file": "vocal.wav"}), set())
+        unclear = {"small": heard(0, 2, 3)}
+        self.assertEqual((flash_words.wrong_lines(unclear), flash_words.wrong_lines(unclear, check_song.OTHER)), ({101, 102}, {102}))        # 選ぶときは不明瞭な行も避け、検査では数えない
+
+    def test_only_the_missing_voices_are_sung_again(self):
+        """左右で 1 本ずつ使うので、正しいテイクは 2 本要る。1 本しか無い行は 1 回、1 本も無い行は 2 回歌い直す。"""
+        self.assertEqual(choir_fill.lacking([{3, 4}, {4}, {3, 4, 2}], [1, 2, 3, 4]), [[3, 4], [4]])
+        self.assertEqual(choir_fill.lacking([set(), {1}, set()], [1, 2]), [[], []])
+        score = {"duration": 9.0, "sections": [{"section": 1, "notes": [note(100, 1, 2), note(101, 2, 3)]}, {"section": 2, "notes": [note(200, 5, 6)]}]}
+        self.assertEqual([[n["line"] for n in s["notes"]] for s in choir_fill.only(score, [101])["sections"]], [[101]])
+        self.assertEqual(choir_fill.only(score, [])["sections"], [])
+
+    def test_wrong_words_are_never_chosen_to_avoid_the_same_take(self):
+        """左がテイク 2 を使った行で、ほかの 2 本が違う言葉を歌っているとき。右は、歌い直した 4 本目を使う。それも無ければ、違う言葉より、左と同じテイク。"""
+        wrong, same = np.array([[0, 1, 1, 0], [0, 0, 0, 0], [0, 1, 1, 0], [0, 0, 0, 0]], float), np.array([[0, 0, 0, 0], [1, 1, 1, 1], [0, 0, 0, 0], [0, 0, 0, 0]], float)
+        here = wrong * (1 + flash_pick.OTHER_WORDS) + same
+        here[3, [0, 3]] = np.inf                                                  # 4 本目が歌ったのは、まん中の 2 行だけ
+        move = np.where(np.eye(4, dtype=bool), 0.0, 0.3)
+        self.assertEqual(flash_pick.way_through(here, move)[1:3], [3, 3])
+        self.assertEqual(flash_pick.way_through(here[:3], move[:3, :3])[1:3], [1, 1])
+
+    def test_the_finished_choir_is_checked(self):
+        """できたコーラスの聞き取りがあれば、違う言葉の行を数え、どこかを言う。記録が無い声は数えない。"""
+        with tempfile.TemporaryDirectory() as t, mock.patch.object(check_song, "V3", Path(t) / "vocal_add_v3" / "work"):
+            for name, errs in (("flow_altoAv", (0, 0)), ("flow_altoBv", (0, 4))):
+                folder = check_song.V3 / "fs_x" / name
+                folder.mkdir(parents=True)
+                (folder / "score.json").write_text(json.dumps({"sections": [{"notes": [note(100, 1, 2), note(101, 3, 4), note(101, 4, 5)]}]}), encoding="utf-8")
+                (folder / "words.json").write_text(json.dumps({"file": "vocal.wav", "small": {"lines": [{"line": 100 + k, "want": "あいうえお", "err": e} for k, e in enumerate(errs)]}}), encoding="utf-8")
+            self.assertEqual(check_song.other_words("x", ["flow_altoAv", "flow_altoBv", "voice_t0.65"]), ([(3, "flow_altoBv")], 4))
 
 
 class Pitch(unittest.TestCase):

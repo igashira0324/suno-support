@@ -30,6 +30,7 @@ WORDS = {"large-v3-turbo": 0.02, "small": 0.03}  # 仮名の誤り。モデル�
 NOISE = 0.16                                     # 雑音が目立つ時間 (主役だけ)。仕上がっている市販曲で 8〜16 %。低い声ほど息っぽくなる
 LOW = 64                                         # 歌のまん中の高さがこれ (ミ4) より低い曲は、息の音が多くなる (曲 1 はソ♯4 で 0.3 %、レ4 の曲で 7〜18 %)
 LEAD_HEARD = 0.80                                # コーラスの中で、主役の旋律が聞こえる時間
+OTHER_WORDS, OTHER = 0.05, 0.5                   # コーラスの 4 本の行のうち、違う言葉 (仮名の誤りが、どのモデルでも OTHER を超える) の割合。0.34〜0.5 の行は、同じ言葉の発音が不明瞭なだけのことが多い
 OFF = 0.04                                       # 楽譜から半音の半分以上はずれた音
 MUTE = 0.02                                      # 声の出ていない音
 BUZZ = 18.0                                      # 6〜9 kHz の、倍音と間の差 (dB)。大きいほどブザーに近い
@@ -197,6 +198,23 @@ def check_voice(task: str, voice: str, score_name: str = "") -> List[dict]:
     return out
 
 
+def other_words(task: str, voices: Sequence[str]) -> Tuple[List[Tuple[float, str]], int]:
+    """コーラスの声が、主役と違う言葉を歌っている行の (始まり, 声) と、聞き取った行の数。聞き取りの記録が無い版 (2026-12-28 より前) は、0 行。"""
+    if str(V3.parent) not in sys.path:
+        sys.path.append(str(V3.parent))
+    from flash_words import wrong_lines
+    found, total = [], 0
+    for v in voices:
+        folder = V3 / f"fs_{task}" / v
+        if (folder / "words.json").exists():
+            begins: Dict[int, float] = {}
+            for n in notes_in(read(folder / "score.json")):
+                begins.setdefault(n["line"], n["start"])
+            total += len(begins)
+            found += [(begins[k], v) for k in wrong_lines(read(folder / "words.json"), OTHER) if k in begins]
+    return sorted(found), total
+
+
 def check(task: str, name: str, score_name: str = "") -> dict:
     """できあがり全体。歌だけの検査に、コーラスとの重なりと、仕上げの音量を足す。"""
     import soundfile as sf
@@ -209,6 +227,11 @@ def check(task: str, name: str, score_name: str = "") -> dict:
         low = min(rows, key=lambda r: r["lead"])
         out.append(row("lead", "コーラスに主役が埋もれない", low["lead"] >= LEAD_HEARD, low["lead"], LEAD_HEARD, "主役の旋律が聞こえる時間 " + "、".join(f"{r['label']} {r['lead']:.0%}" for r in rows),
                        "前に出ているコーラスを下げて混ぜ直す (自動で 5 回まで試したあと)", [r["label"] for r in rows if r["lead"] < LEAD_HEARD]))
+    found, total = other_words(task, read(side)["voices"]) if side.exists() else ([], 0)
+    if total:
+        from follow_lead import clock
+        out.append(row("choir", "コーラスが主役と同じ言葉を歌う", len(found) / total <= OTHER_WORDS, len(found) / total, OTHER_WORDS, f"違う言葉に聞こえる行 {len(found)} / {total} (コーラスの声 4 本の合計)",
+                       "コーラスを、もう一度歌わせる", [f"{clock(t)} {'アルト' if 'alto' in v else 'ソプラノ'}" for t, v in found]))
 
     import pyloudnorm
     mix, sr = sf.read(str(base / name / "render.wav"), dtype="float32", always_2d=True)

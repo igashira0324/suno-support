@@ -169,6 +169,8 @@ def set_source(task: str, instrumental: Path, lyrics: Optional[str], caption: st
         raise Failed(f"{task} は、別の伴奏で使っています。ほかの名前にしてください")
     if lyrics is None and was:
         return
+    if was and was["lyrics"].strip() == lyrics.strip():                                 # 前後の空白や改行だけの違いで、全部の工程をやり直さない (曲の名前も、それを除いて決めている)
+        lyrics = was["lyrics"]
     if was and was.get("key", 0) != key:
         raise Failed(f"{task} は、別のキー ({was.get('key', 0):+d} 半音) で使っています。ほかの名前にしてください")
     off = was.get("off", 0) if was and was["lyrics"] else 0 if key or lyrics is None else off_by(audio)
@@ -288,12 +290,15 @@ def steps_of(task: str, version: int = DEFAULT_VERSION, chorus: bool = True, who
     if chorus:                                                                                       # 主役より先に書く。途中に CPU の工程がはさまるので、先に進めておくと GPU が空かない
         note = lambda part, x: steps_folder(task) / f"{rule}_{part}.{x}.json"  # noqa: E731
 
+        fills = [f"{rule}_{part}_fill{k}" for part in ("alto", "soprano") for k in (1, 2)]
+        cleaned = [f"{rule}_{part}{x}v" for part in ("alto", "soprano") for x in "AB"]
+
         def choose_takes(part: str) -> Tuple[Tuple[str, ...], ...]:
-            """3 本のテイクから、行ごとに違うテイクを使った 2 本 (A・B) を作り、外れた音だけを直す。"""
-            n, three, weigh = f"{rule}_{part}", [f"{rule}_{part}_{s}" for s in (1, 2, 3)], ("--flat", 0, "--off", 1, "--noise", 0.05)
-            pick = lambda x: old("flash_pick.py", task, *three, "--by", "large-v3-turbo", "--extra", note(part, x), "--out", n + x)  # noqa: E731
-            return (py("take_cost.py", task, *three, "--out", note(part, "A"), *weigh), pick("A"),
-                    py("take_cost.py", task, *three, "--out", note(part, "B"), *weigh, "--avoid", n + "A"), pick("B"),
+            """3 本のテイク (と、言葉の違う行だけを歌い直したもの) から、行ごとに違うテイクを使った 2 本 (A・B) を作り、外れた音だけを直す。"""
+            n, takes, weigh = f"{rule}_{part}", [t for t in (*choir, *fills) if t.startswith(f"{rule}_{part}_")], ("--flat", 0, "--off", 1, "--noise", 0.05)
+            pick = lambda x: old("flash_pick.py", task, *takes, "--by", "large-v3-turbo", "--extra", note(part, x), "--out", n + x)  # noqa: E731
+            return (py("take_cost.py", task, *takes, "--out", note(part, "A"), *weigh), pick("A"),
+                    py("take_cost.py", task, *takes, "--out", note(part, "B"), *weigh, "--avoid", n + "A"), pick("B"),
                     *(py("tune.py", task, n + x, "--out", n + x + "t", "--least", 0.4) for x in "AB"))
 
         steps += [
@@ -304,11 +309,14 @@ def steps_of(task: str, version: int = DEFAULT_VERSION, chorus: bool = True, who
             Step(f"fit_{rule}", "コーラスを曲の拍に合わせる", "cpu", 1.8, tuple((py("flash_lead.py", "fit", task, *choir[k::2]),) for k in (0, 1)), (f"unmix_{rule}",),
                  tuple(sung_in / n / "vocal.wav" for n in choir)),
             Step(f"hear_{rule}", "コーラスの言葉を確かめる", "gpu", 1.2, one(old("flash_words.py", task, *choir)), (f"fit_{rule}",), tuple(sung_in / n / "words.json" for n in choir), 5000),
-            Step(f"pick_{rule}", "コーラスを選んで、外れた音を直す", "cpu", 4.2, tuple(choose_takes(part) for part in ("alto", "soprano")), (f"hear_{rule}",),
+            Step(f"fill_{rule}", "違う言葉になったコーラスの行を歌い直す", "gpu", 0.6, one(py("choir_fill.py", task, "--rule", rule), old("flash_words.py", task, *fills)), (f"hear_{rule}",),
+                 tuple(sung_in / n / "score.json" for n in fills), 5000),
+            Step(f"pick_{rule}", "コーラスを選んで、外れた音を直す", "cpu", 4.2, tuple(choose_takes(part) for part in ("alto", "soprano")), (f"fill_{rule}",),
                  tuple(sung_in / f"{rule}_{part}{x}t" / "vocal.wav" for part in ("alto", "soprano") for x in "AB")),
-            Step(f"clean_{rule}", "コーラスの雑音を取る", "gpu", 4.5,
-                 one(*(old("voice_swap.py", task, "--of", f"{rule}_{part}{x}t", "--like", VOICES / f"{part}.wav", "--out", f"{rule}_{part}{x}v", "--steps", 50) for part in ("alto", "soprano") for x in "AB")),
-                 (f"pick_{rule}",), tuple(sung_in / f"{rule}_{part}{x}v" / "vocal.wav" for part in ("alto", "soprano") for x in "AB"), 6000),
+            Step(f"clean_{rule}", "コーラスの雑音を取る", "gpu", 4.9,                                 # 終わりに、できた 4 本の言葉を聞き取っておく (check_song.py が見る)
+                 one(*(old("voice_swap.py", task, "--of", f"{rule}_{part}{x}t", "--like", VOICES / f"{part}.wav", "--out", f"{rule}_{part}{x}v", "--steps", 50) for part in ("alto", "soprano") for x in "AB"),
+                     old("flash_words.py", task, *cleaned)),
+                 (f"pick_{rule}",), tuple(sung_in / n / f for n in cleaned for f in ("vocal.wav", "words.json")), 6000),
         ]
     own = f"{who}_{tail}" if who in DESIGNS else tail                                                # 作った声は、声の見本だけを替えて、標準の歌声と同じ工程を通す
     takes = [f"voice_base_vc_{own}_t{t}_g5_s{s}" for t in ("0.65", "0.72") for s in (1, 2, 3, 4)]

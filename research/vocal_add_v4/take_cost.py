@@ -74,7 +74,10 @@ def main() -> None:
         used = {r["line"]: r["take"] for r in json.loads((V3 / f"fs_{a.task}" / a.avoid / "pick.json").read_text(encoding="utf-8"))["lines"]}
     for name in a.names:
         folder = V3 / f"fs_{a.task}" / name
-        rows = cost_of(folder / "voice.wav", json.loads((folder / "score.json").read_text(encoding="utf-8")))
+        score = json.loads((folder / "score.json").read_text(encoding="utf-8"))
+        if not any(sec["notes"] for sec in score["sections"]):                   # choir_fill.py の、歌い直す行が無かったもの
+            continue
+        rows = cost_of(folder / "voice.wav", score)
         table[name] = {str(k): round(a.cut * r["cut"] + a.flat * r["flat"] + a.off * r["off"] + a.noise * r["noise"] + (1.0 if used.get(k) == name else 0.0), 3) for k, r in rows.items()}
         print(f"{name:16s} 切れ {sum(r['cut'] for r in rows.values()):5.1f}  揺れの無さ {np.mean([r['flat'] for r in rows.values()]):.2f}  外れた音 {np.mean([r['off'] for r in rows.values()]):.0%}  雑音 +{np.mean([r['noise'] for r in rows.values()]):.1f} dB  点の平均 {np.mean(list(table[name].values())):.3f}")
     a.out.write_text(json.dumps(table), encoding="utf-8")
