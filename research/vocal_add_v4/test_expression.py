@@ -277,6 +277,39 @@ class TuneTest(unittest.TestCase):
             self.assertAlmostEqual(float(np.median(heard(out, a, b))), pitch, delta=0.12)
         np.testing.assert_array_equal(out[int(2.7 * SR):], y[int(2.7 * SR):])
 
+    def test_joined_lines_have_no_hole_and_both_corrections_stay(self):
+        """間を置かずに続く 2 行。高さを直す道具は、出だしの 0.05 秒が消える。前の行の終わりに、その穴を残さない (曲 15〜17 の「つながりが悪い」)。"""
+        notes = [note(1.0, 1.6, 64, 100), note(1.6, 2.4, 67, 100, word_end=True), note(2.4, 3.0, 65, 101), note(3.0, 3.8, 62, 101, word_end=True)]
+        score, _, _ = song(notes)
+        sung, _, _ = song([{**n, "pitch": n["pitch"] + {1.6: 0.6, 3.0: -0.6}.get(n["start"], 0)} for n in notes])
+        y, f0, rate = tone(sung, 5.0)
+        out, fixed = tune.tune(y, SR, score, f0, rate)
+        self.assertEqual([f["at"] for f in fixed], [1.6, 3.0])
+        level = lambda x: np.sqrt(np.convolve(x ** 2, np.ones(SR // 100) / (SR // 100), "same"))[int(1.05 * SR):int(3.75 * SR)]  # noqa: E731
+        self.assertLess(float(np.abs(20 * np.log10(level(out) / level(y))).max()), 4.0)
+        for a, b, pitch in ((1.75, 2.35, 67), (2.5, 2.9, 65), (3.15, 3.7, 62)):       # 前の行の最後の音は、終わりまで直っている
+            self.assertLess(float(np.abs(heard(out, a, b) - pitch).max()), 0.15)
+
+    def test_the_seam_is_where_the_voice_is_still(self):
+        """次の行に外れた音が無く、間が 0.1 秒しか無いとき。つなぎ目は間の中に置き、次の行の声には触らない。"""
+        notes = [note(1.0, 1.6, 64, 100), note(1.6, 2.4, 67, 100, word_end=True), note(2.5, 3.1, 65, 101), note(3.1, 3.9, 62, 101, word_end=True)]
+        score, _, _ = song(notes)
+        sung, _, _ = song([{**n, "pitch": n["pitch"] + (0.6 if n["start"] == 1.6 else 0)} for n in notes])
+        y, f0, rate = tone(sung, 5.0)
+        out, fixed = tune.tune(y, SR, score, f0, rate)
+        self.assertEqual([f["at"] for f in fixed], [1.6])
+        np.testing.assert_array_equal(out[int(2.52 * SR):], y[int(2.52 * SR):])
+        self.assertLess(float(np.abs(heard(out, 1.75, 2.3) - 67).max()), 0.15)
+
+    def test_a_hole_left_by_the_tool_is_counted(self):
+        """数えるのは、直したために途切れた所だけ。もともとの休みと、少し小さくなった所は数えない。"""
+        y, _, _ = tone(song([note(1.0, 2.0, 64, 100), note(2.5, 3.5, 67, 101, word_end=True)])[0], 5.0)
+        cut = y.copy()
+        cut[int(1.5 * SR):int(1.53 * SR)] = 0
+        cut[int(3.0 * SR):int(3.05 * SR)] *= 0.5
+        self.assertEqual(tune.holes(y, y, SR), [])
+        self.assertEqual([round(t, 1) for t in tune.holes(y, cut, SR)], [1.5])
+
 
 class KeepClearTest(unittest.TestCase):
     def test_other_readings_of_the_same_word_are_not_errors(self):
