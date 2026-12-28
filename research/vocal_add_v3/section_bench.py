@@ -4,7 +4,8 @@
     server/venv section_bench.py split                歌を抜いて伴奏だけにする (歌付与で受け取るのは伴奏なので)      GPU
     server/venv section_bench.py words                抜いた歌を書き起こす (どの歌詞がどこで歌われたか)               GPU
     server/venv section_bench.py check [--only 12 13]  セクションの頭の小節が合っているか (12 以上が、規則を決めるのに使っていない曲)   CPU
-      --lead       歌詞を、主旋律も見て置く (make_song.py と同じ。主旋律には、楽譜の旋律を使う)
+      --lead       歌詞を、主旋律も見て置く (make_song.py と同じ。主旋律には、楽譜の旋律を使う)。区間の頭のほかに、行の頭も、実際に歌われた行と比べる
+      --told       区間の頭は正解を教えて、行の分け方だけを見る
       --shake 8    主旋律の重みを無作為に ±40 % 揺らして 8 回置き直す。紙一重で決まっていないかを見る
       --speeds 0.6 0.75 1.25 1.4   同じ曲をこの倍率の速さで弾いても、同じ小節に置くか
 
@@ -352,14 +353,31 @@ def align(song, roots: List[int], tempo: float, beats: float = 4.0) -> Tuple[Cal
     return where, best[1], f"ずれ {best[0]:+d} 拍" + ("" if size == 4 else f"、楽譜の 1 小節 = {size:g} 拍")
 
 
+def sung_lines(song, lyrics: str, heard: List[dict]) -> Dict[int, float]:
+    """歌詞の行 (通し番号) ごとの、実際に歌い出した小節。聞き取れなかった行は入らない。"""
+    from vocal_align import Word, lyric_lines, match_lines_global
+    return {m.line: song.bar_at(m.start) for m in match_lines_global(lyric_lines(lyrics), [Word(**w) for w in heard])}
+
+
+def lines_right(song, blocks, placed, sung: Dict[int, float], lead) -> Tuple[int, int]:
+    """(頭の合った行, 比べた行)。歌われたのより 0.6 小節早い所から 1.1 小節遅い所までを合ったとみる (弱起の行は、小節の頭より早く歌い出す)。
+    主旋律が鳴っていない所で歌われた行は、なぞる歌では置けないので比べない。"""
+    notes, at, late = np.array([song.bar_at(a) for a, _, _ in lead]), 0, []
+    for block, p in zip(blocks, placed):
+        for k in range(len(block.lines)):
+            began = sung.get(at + k, -9.0)
+            if began >= -0.5 and np.sum((notes > began - 0.5) & (notes < began + 2)) >= 2:
+                late.append(p.bar + p.line(k, len(block.lines))[0] - began)
+        at += len(block.lines)
+    return sum(1 for x in late if -0.6 <= x <= 1.1), len(late)
+
+
 def sung_at(song, sections: List[Tuple[str, float]], lyrics: str, heard: List[dict]) -> List[Optional[float]]:
     """歌詞のセクションごとの、実際に始まった小節。楽譜の区切りのうち、歌い出しにいちばん近いもの。区切りが近くに無いか、
     音源の始まりより前 (小節の途中から録音が始まる曲) なら None。
     歌い出しは、小節の頭より 1 小節近く早いこと (弱起) が多い。"""
     from map_check import blocks_of
-    from vocal_align import Word, lyric_lines, match_lines_global
-    lines = {m.line: song.bar_at(m.start) for m in match_lines_global(lyric_lines(lyrics), [Word(**w) for w in heard])}
-    blocks, at, starts = blocks_of(lyrics), 0, []
+    lines, blocks, at, starts = sung_lines(song, lyrics, heard), blocks_of(lyrics), 0, []
     for b in blocks:
         found = [(k, lines[at + k]) for k in range(len(b.lines)) if at + k in lines]
         steps = [(q - p) / (j - i) for (i, p), (j, q) in zip(found, found[1:])]
@@ -386,14 +404,17 @@ def tune_of(song, text: str, place_of: Callable[[int], float], beats: float) -> 
     return out
 
 
-def lyrics_put(song, sections: List[Tuple[str, float]], lyrics: str, heard: List[dict], lead=None) -> List[Tuple[str, int, Optional[float]]]:
-    """歌付与と同じやり方で歌詞を置く。[(セクション, 置いた小節, 正解の小節)]。1 つも置けなければ、置いた小節は -99。"""
+def lyrics_put(song, sections: List[Tuple[str, float]], lyrics: str, heard: List[dict], lead=None, told: bool = False) -> Tuple[List[Tuple[str, int, Optional[float]]], Tuple[int, int]]:
+    """歌付与と同じやり方で歌詞を置く。返すのは ([(セクション, 置いた小節, 正解の小節)], (頭の合った行, 比べた行))。1 つも置けなければ、置いた小節は -99。"""
     import song_map as sm
     from map_check import blocks_of
-    blocks = blocks_of(lyrics)
+    blocks, answers = blocks_of(lyrics), sung_at(song, sections, lyrics, heard)
+    if told:
+        for block, right in zip(blocks, answers):
+            block.at = int(right) if right is not None and right >= 0 else None
     found = sm.place(song, blocks, lead=lead)
-    return [(b.label, found[0][i].bar if found else -99, right)
-            for i, (b, right) in enumerate(zip(blocks, sung_at(song, sections, lyrics, heard)))]
+    return ([(b.label, found[0][i].bar if found else -99, right) for i, (b, right) in enumerate(zip(blocks, answers))],
+            lines_right(song, blocks, found[0], sung_lines(song, lyrics, heard), lead) if found and lead else (0, 0))
 
 
 def shaken(song, blocks, lead, rng) -> List[int]:
@@ -420,7 +441,7 @@ def played_at(song, blocks, lead, rate: float) -> List[int]:
     return [p.bar for p in found[0]] if found else [-99] * len(blocks)
 
 
-def check(full: bool, file: str, only: Optional[List[int]] = None, use_lead: bool = False, shake: int = 0, speeds: Sequence[float] = ()) -> Dict[str, float]:
+def check(full: bool, file: str, only: Optional[List[int]] = None, use_lead: bool = False, shake: int = 0, speeds: Sequence[float] = (), told: bool = False) -> Dict[str, float]:
     import song_map as sm
     from map_check import blocks_of
     total = {"合": 0, "1 小節ずれ": 0, "見えない": 0, "歌詞の場所が合った": 0, "歌詞の場所が違う": 0}
@@ -449,7 +470,9 @@ def check(full: bool, file: str, only: Optional[List[int]] = None, use_lead: boo
             if full or result == "1 小節ずれ":
                 print(f"   {name:10s} {k:3d} 小節目 {song.time(k):6.1f}s  前後の値 {near.round(2)} {result}{'' if k in found else '  (区切りには選ばれず)'}")
         lead = tune_of(song, text, place_of, beats) if use_lead else None
-        put = lyrics_put(song, sections, lyrics, json.loads((home / "words.json").read_text(encoding="utf-8")), lead)
+        put, (hit, lines) = lyrics_put(song, sections, lyrics, json.loads((home / "words.json").read_text(encoding="utf-8")), lead, told)
+        if lines:
+            total["行の頭が合った"], total["比べた行"] = total.get("行の頭が合った", 0) + hit, total.get("比べた行", 0) + lines
         for _ in range(shake):
             again = shaken(song, blocks_of(lyrics), lead, rng)
             total["揺らしても合った (平均)"] = total.get("揺らしても合った (平均)", 0) + sum(bar == right for bar, (_, _, right) in zip(again, put)) / shake
@@ -460,7 +483,7 @@ def check(full: bool, file: str, only: Optional[List[int]] = None, use_lead: boo
             if right is not None:
                 total["歌詞の場所が合った" if bar == right else "歌詞の場所が違う"] += 1
         print("   歌詞の場所 (置いた小節/正解):", " ".join(
-            f"{label} {bar}/{'?' if right is None else f'{right:g}'}{'' if right is None or bar == right else '×'}" for label, bar, right in put))
+            f"{label} {bar}/{'?' if right is None else f'{right:g}'}{'' if right is None or bar == right else '×'}" for label, bar, right in put), f" 行の頭 {hit}/{lines}" if lines else "")
     print("\n合計", {name: round(count, 1) for name, count in total.items()})
     return total
 
@@ -472,6 +495,7 @@ def main() -> None:
     ap.add_argument("--full", action="store_true")
     ap.add_argument("--file", default="instrumental.wav")
     ap.add_argument("--lead", action="store_true")
+    ap.add_argument("--told", action="store_true")
     ap.add_argument("--shake", type=int, default=0)
     ap.add_argument("--speeds", type=float, nargs="*", default=[], help="同じ曲をこの倍率の速さで弾いても、同じ小節に置くか (例: 0.6 0.75 1.25 1.4)")
     a = ap.parse_args()
@@ -480,7 +504,7 @@ def main() -> None:
     elif a.step in ("split", "words"):
         globals()[a.step]()
     else:
-        check(a.full, a.file, a.only, a.lead or a.shake > 0, a.shake, a.speeds)
+        check(a.full, a.file, a.only, a.lead or a.told or a.shake > 0, a.shake, a.speeds, a.told)
 
 
 if __name__ == "__main__":

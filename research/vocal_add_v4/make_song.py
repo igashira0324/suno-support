@@ -530,8 +530,8 @@ class Runner:
         self._tell("start", None, ok, busy)
         while todo or busy:
             if stop.exists():
-                stop.unlink(missing_ok=True)
                 self.cancel()
+                patiently(lambda: stop.unlink(missing_ok=True))      # 合図を書いている途中だと、まだ消せない
             if not failure and not self.stopped.is_set():
                 for lane in ("gpu", "cpu"):
                     step = None if lane in busy else next((s for s in todo if s.lane == lane and all(n in ok for n in s.needs)), None)

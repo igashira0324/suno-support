@@ -18,6 +18,8 @@ VOICE = "0"
 TOUCH = 0.02                      # これより短い重なりは、重なっていないとみなす (秒)
 FOUR = ("4/4", "2/4")             # 4 拍子として歌える拍子
 SUNG = 5.0                        # 声の旋律がこれより長ければ、もう歌の入った音源とみなす (秒)。伴奏だけの曲では、これまで全部 0 だった
+SHORT, NEXT = 0.35, 0.8           # 刻みの候補。これより短い音が、同じ高さのまま、この間 (秒) より近くに続く
+MANY = 0.25                       # 刻みの候補が、音の数のこれより多ければ知らせる。読みちがえていた曲 8 は 40 % (直すと 24 %)、高さの同じ音を連打する曲 4 で 14 %、ほかの曲は 0〜9 %
 
 
 def _rows(lab: Path) -> List[Tuple[float, float, int, bool]]:
@@ -42,6 +44,24 @@ def already_sung(lab: Path) -> str:
             "歌を抜いた伴奏があれば、そちらを選んでください。コーラスだけの曲や、声に似た楽器の曲なら、このままで大丈夫です。")
 
 
+def ticking(lab: Path) -> str:
+    """同じ高さの短い音が続く所が多ければ、その知らせ。長い音をのばす旋律の下で、伴奏が刻む音を、旋律として読んでいることがある (曲 8)。
+
+    旋律そのものが連打の曲もあり、音だけでは決められない (刻みの下で、旋律の音がまだ鳴っているかを測っても、差は無かった)。見て確かめる所を示すまで。
+    """
+    rows, runs = _rows(lab), []
+    for k, (start, end, pitch, _) in enumerate(rows):
+        same = k and pitch == rows[k - 1][2] and end - start < SHORT and start - rows[k - 1][0] < NEXT
+        runs = [*runs[:-1], [*runs[-1], start]] if same else [*runs, [start]]
+    runs = [run for run in runs if len(run) >= 3]
+    share = sum(map(len, runs)) / max(1, len(rows))
+    if share < MANY:
+        return ""
+    where = "、".join(f"{int(run[0]) // 60}:{int(run[0]) % 60:02d}" for run in sorted(sorted(runs, key=len)[-5:]))
+    return (f"同じ高さの短い音が続く所が、主旋律の {share:.0%} あります（{where} など）。伴奏の刻みを、旋律と読みちがえているかもしれません。"
+            "旋律が、そこで長い音をのばしているだけなら、採譜を直してから作ってください（HARNESS.md の 4「原曲に無い動きを歌う」）。")
+
+
 def meter(sheet: Path) -> str:
     """いちばん多い拍子 (「4/4」など)。読めていなければ空。小節線のほうは、テンポのゆれる曲や速さを倍に読む曲で外れるので使わない。"""
     path = sheet / "beat.lab"
@@ -55,4 +75,4 @@ def notices(sheet: Path) -> str:
         return ""
     beats = meter(sheet)
     other = f"採譜では {beats} 拍子と読めました。このやり方は 4 拍子の曲向けなので、歌が拍に合わない所が出るかもしれません。" if beats and beats not in FOUR else ""
-    return " ".join(filter(None, (already_sung(sheet / LAB), other)))
+    return " ".join(filter(None, (already_sung(sheet / LAB), other, ticking(sheet / LAB))))

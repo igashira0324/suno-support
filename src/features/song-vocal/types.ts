@@ -56,7 +56,8 @@ export interface MelodyCounts {
     duration: number;
     notice: string;                  // 伴奏について知らせたいこと (もう歌が入っている、など)
     audio_url: string;
-    parts: { start: number; end: number; lines: { start: number; notes: number; most: number }[] }[];   // notes = 主旋律の音の数、most = 乗せられる文字の上限
+    // notes = 主旋律の音の数、most = 乗せられる文字の上限、phrases = 旋律の切れ目で分けた数 (行の分かれ目とは限らない)
+    parts: { start: number; end: number; lines: { start: number; notes: number; most: number }[]; phrases?: { start: number; notes: number }[] }[];
 }
 
 export interface Check {

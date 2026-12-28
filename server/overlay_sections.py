@@ -248,18 +248,23 @@ def _block_text(b: Dict[str, Any]) -> str:
 
 
 def set_times(parts: Sequence[LyricBlock], blocks: List[Dict[str, Any]], song: SongMap) -> None:
-    """タグの時刻を、歌うセクション (parts = lyric_blocks(blocks)) の小節の指定にする。時刻はだいたいでよく、いちばん近い小節になる。"""
+    """タグの時刻を、歌うセクション (parts = lyric_blocks(blocks)) の小節の指定にする。時刻はだいたいでよく、いちばん近い小節になる。
+
+    時刻のあるセクション (歌わないものも) の前は、そこまでに歌い終え、次は、そこから後で歌い出す。範囲を先に決めておかないと、
+    入らない置き方のほうが点が良いときに、入る置き方を捨ててしまう (place の、行の長さをそろえない置き方。2026-12-28)。
+    歌わないセクションの時刻は、前のセクションの終わりを決めたもの (exact)。
+    """
     _drop_wrong_times(blocks, song.duration)
     waiting, part, since = iter(parts), None, 0
     for b in blocks:
         bar = None if b["time"] is None else int(round(song.bar_at(b["time"])))
+        if bar is not None:
+            since = bar
+            if part:
+                part.within, part.exact = (part.within[0], min(bar, part.within[1])), part.exact or bar < part.within[1] and not b["lines"]
         if b["lines"]:
             part = next(waiting)
             part.at, part.within = bar, (since, part.within[1])
-        elif bar is not None:                             # 歌わないセクション: 前はそこまでに歌い終え、次はそこから後で歌い出す
-            since = bar
-            if part:
-                part.within = (part.within[0], bar)
 
 
 def _placed(lyrics: str, song: SongMap, repeat_chorus: bool) -> List[Dict[str, Any]]:

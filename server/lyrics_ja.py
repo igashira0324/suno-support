@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import List, Optional, Tuple
+from typing import Iterator, List, Optional, Tuple
 
 import jaconv
 
@@ -25,6 +25,8 @@ SECTION_TAG = re.compile(
     r"(?(square)[\]］】](?:\s*(?:[\[［【][^\]］】]*[\]］】]|[(（][^)）]*[)）]))*|[)）])\s*$")
 _REMARK = re.compile(r"\s*[(（][^)）]*[)）]")
 DIGITS = re.compile(r"^[0-9０-９]+$")
+NOT_KANA = re.compile(r"[^ぁ-ゖー]")
+_KANJI = re.compile(r"[一-龠々〆ヶ]")
 PROLONG = "ー〜～"
 SMALL_Y = set("ゃゅょ")
 SMALL_VOWEL = set("ぁぃぅぇぉ")
@@ -205,10 +207,25 @@ USUAL = dict(pair.split("=") for pair in """
     騒めき=ざわめき 騒めく=ざわめく 煌く=きらめく 煌き=きらめき 燦めく=きらめく 燦めき=きらめき 揺蕩う=たゆたう 揺蕩い=たゆたい 揺蕩って=たゆたって 流離う=さすらう 流離い=さすらい 流離って=さすらって
     千切れ=ちぎれ 千切れる=ちぎれる 千切って=ちぎって 千切った=ちぎった 千切る=ちぎる
     彷徨う=さまよう 彷徨い=さまよい 彷徨っ=さまよっ 彷徨って=さまよって 彷徨おう=さまよおう 彷徨え=さまよえ 彷徨える=さまよえる 彷徨わ=さまよわ
+    遥かな=はるかな 遙か=はるか 遙かな=はるかな 遙かに=はるかに 煌びやかな=きらびやかな 煌びやかに=きらびやかに 常しえ=とこしえ 泡沫=うたかた
+    露=つゆ 幸=さち 琴=こと 刃=やいば 燈=ともしび 夏空=なつぞら 木の下=きのした 夜の森=よるのもり 今世=こんせ
+    愛で=あいで 目と=めと 傷も=きずも 実が=みが 今風=いまかぜ 今光=いまひかり 側が=そばが
 """.split())
 # 品詞で読みが変わる 1 文字の名詞。ほかの語の後ろに付くとき (窓側・召喚術) は、辞書の読みでよい
 USUAL_NOUN = {("側", "一般"): "そば", ("間", "一般"): "あいだ", ("角", "一般"): "かど", ("術", "一般"): "すべ", ("土", "一般"): "つち",
-              ("額", "一般"): "ひたい", ("度", "一般"): "たび", ("色", "接尾"): "いろ"}
+              ("額", "一般"): "ひたい", ("度", "一般"): "たび", ("色", "接尾"): "いろ", ("都", "一般"): "みやこ", ("角", "自立"): "かど"}
+# 前の言葉とつながって別の読みになる 1 文字の名詞 (無人島・宇宙船・外国人)。「いつか風が」のように、つながらない言葉のあとでは、ひとりで立つときの読み。
+# 1 文字の名詞 150 ほどを、いろいろな言葉と助詞のあいだに置いて読ませ、並びで変わるものを拾った (2026-12-27)
+ALONE = dict(pair.split("=") for pair in """
+    風=かぜ 人=ひと 時=とき 日=ひ 年=とし 声=こえ 道=みち 街=まち 星=ほし 島=しま 国=くに 川=かわ 船=ふね 旅=たび 炎=ほのお 罪=つみ 力=ちから 種=たね
+    橋=はし 車=くるま 紙=かみ 筆=ふで 話=はなし 顔=かお 末=すえ 岸=きし 石=いし 山=やま 城=しろ 峰=みね 心=こころ 手=て 神=かみ 光=ひかり 港=みなと 友=とも 側=そば
+    音=おと 歌=うた 雨=あめ 水=みず 土=つち 骨=ほね 羽=はね 波=なみ 都=みやこ 角=かど
+""".split())
+SEPARATE = {"ひとり", "ふたり", "一人", "二人", "誰か", "何か"}      # 名詞でも、すぐあとの名詞とつながらない言葉
+ONE_WORD = {"世紀", "大会", "シーズン", "学期", "年度", "期", "作"}   # 「今」を「こん」と読む相手
+ALSO = {"永遠": ("とわ",)}                                                # 辞書に無い、歌での読み
+GO = re.compile(r"^[いゆ][くこけ]る?$")                                      # 「いく」と「ゆく」は、同じ言葉の 2 つの形
+NOT_NAMES = {"未来", "真実", "大空", "朝日", "美空", "千里", "光輝"}  # 人の名前にもなるが、歌ではふつうの言葉
 
 
 def _token_kana(surface: str, reading: Optional[str]) -> str:
@@ -218,10 +235,27 @@ def _token_kana(surface: str, reading: Optional[str]) -> str:
     return jaconv.kata2hira(surface)
 
 
+def _beside(before: Optional[Tuple[str, str, List[str]]], surface: str, kana: str, pos: List[str], after: str) -> str:
+    """前後の言葉で決まる読み。before = 前の語 (語, 読み, 品詞)、after = 次の語。
+
+    辞書は「強い君」「明日君に」の君を人名のあとの「くん」、「今夢を」の今を「こん」、「いつか風が」の風を「ふう」と読む。
+    """
+    if surface == "君" and kana == "くん":
+        named = before is not None and before[2][2:3] == ["人名"] and re.fullmatch(r"[一-龠々ァ-ヶー]{2,}", before[0]) and before[0] not in NOT_NAMES
+        return kana if named else "きみ"
+    if surface == "今" and kana == "こん":
+        return kana if after in ONE_WORD else "いま"
+    if surface in ALONE and pos[1] == "接尾" and before is not None:
+        apart = before[2][0] in ("副詞", "形容詞", "動詞", "助動詞", "連体詞", "接続詞", "感動詞", "助詞") or "副詞可能" in before[2] or before[0] in SEPARATE
+        return ALONE[surface] if apart else kana
+    return kana
+
+
 def _words(line: str) -> List[Tuple[str, str, str]]:
     """行を (語, 読み, 品詞) に分ける。USUAL の言葉は、何語かに割れていても 1 語にまとめる。"""
     tokens = [(t.surface, _token_kana(t.surface, t.reading), t.part_of_speech.split(",")) for t in _tokenizer().tokenize(line)]
     out: List[Tuple[str, str, str]] = []
+    before: Optional[Tuple[str, str, List[str]]] = None
     i = 0
     while i < len(tokens):
         surface, kana, pos = tokens[i]
@@ -231,10 +265,13 @@ def _words(line: str) -> List[Tuple[str, str, str]]:
         if size:
             surface = "".join(t[0] for t in tokens[i:i + size])
             out.append((surface, USUAL[surface], "名詞"))
+            pos = pos if size == 1 else ["名詞", "", ""]
         else:
             if surface == "後" and (kana == "のち" or not out or out[-1][2] != "名詞"):      # 三日後・卒業後は「ご」
                 kana = "あと"
+            kana = _beside(before, surface, kana, pos, tokens[i + 1][0] if i + 1 < len(tokens) else "")
             out.append((surface, USUAL_NOUN.get((surface, pos[1]), kana), pos[0]))
+        before = (surface, out[-1][1], pos)
         i += max(1, size)
     return out
 
@@ -249,36 +286,51 @@ class NormalizedLine:
     changes: List[str] = field(default_factory=list)
 
 
+def _spoken(line: str, particles: bool = True, numbers: bool = True) -> Iterator[Tuple[str, str, str]]:
+    """行の語ごとに (語, 発音どおりに書き直した語, そのかな)。書き直すのは、助詞の は・へ・を と数字。"""
+    for surface, kana, pos in _words(jaconv.h2z(line, kana=True, ascii=False, digit=False)):
+        new = None
+        if numbers and surface[:1].isdigit():
+            new = number_to_kana(surface) if DIGITS.match(surface) else kana          # 2人 → ふたり
+        elif particles and pos in ("助詞", "接続詞"):                                    # 接続詞の「では」「または」「あるいは」も、終わりの は は わ と読む
+            new = surface[:-1] + "わ" if surface.endswith("は") else {"へ": "え", "を": "お"}.get(surface)
+        yield surface, new or surface, new or kana
+
+
+@lru_cache(maxsize=None)
+def _in_dictionary(surface: str) -> Tuple[str, ...]:
+    """漢字の語の、辞書にある読みの全部 (人や土地の名前は除く)。"""
+    if not _KANJI.search(surface):
+        return ()
+    words = _tokenizer()
+    found = [words.sys_dic.lookup_extra(entry[0]) for entry in words.sys_dic.lookup(surface.encode("utf-8"), words.matcher) if entry[1] == surface]
+    return (*(jaconv.kata2hira(reading) for pos, _, _, _, reading, _ in found if "固有名詞" not in pos), *ALSO.get(surface, ()))
+
+
+def readings(line: str) -> List[Tuple[str, ...]]:
+    """行の語ごとの、読みの候補 (かなだけ)。はじめが、いつもの読み。
+
+    聞き取った文を、歌詞と比べるときに使う。書いた文からは音が 1 つに決まらず (灯 = とう・あかり、永久 = えいきゅう・とわ、「ではし」の は = わ・は)、
+    1 つに決めて比べると、正しく歌った行が誤りに見える。
+    """
+    out = []
+    for surface, _, usual in _spoken(line):
+        ways = [usual, *_in_dictionary(surface)]
+        if not NOT_KANA.search(surface):
+            ways += [surface, *({"い": "ゆ", "ゆ": "い"}[surface[0]] + surface[1:] for _ in GO.finditer(surface))]
+        out.append(tuple(dict.fromkeys(NOT_KANA.sub("", kana) for kana in ways)))
+    return out
+
+
 def process_line(line: str, *, particles: bool = True, numbers: bool = True,
                  kana: bool = False, romaji: bool = False) -> NormalizedLine:
-    source = jaconv.h2z(line, kana=True, ascii=False, digit=False)
     pieces: List[str] = []
     kana_pieces: List[str] = []
     changes: List[str] = []
-    for surface, kana_piece, pos in _words(source):
-        text = surface
-        if numbers and surface[:1].isdigit():
-            read = number_to_kana(surface) if DIGITS.match(surface) else kana_piece          # 2人 → ふたり
-            if read != surface:
-                changes.append(f"{surface}→{read}")
-                text = read
-                kana_piece = read
-        if particles and pos in ("助詞", "接続詞"):
-            # 接続詞の「では」「または」「あるいは」も末尾の は は わ と読む。
-            new = None
-            if surface.endswith("は"):
-                new = surface[:-1] + "わ"
-            elif surface == "へ":
-                new = "え"
-            elif surface == "を":
-                new = "お"
-            if new and new != surface:
-                changes.append(f"{surface}→{new}")
-                text = new
-                kana_piece = new
-        if kana or romaji:
-            text = kana_piece
-        pieces.append(text)
+    for surface, text, kana_piece in _spoken(line, particles, numbers):
+        if text != surface:
+            changes.append(f"{surface}→{text}")
+        pieces.append(kana_piece if kana or romaji else text)
         kana_pieces.append(kana_piece)
     kana_line = "".join(kana_pieces)
     if romaji:
@@ -293,6 +345,15 @@ def process_line(line: str, *, particles: bool = True, numbers: bool = True,
 def to_kana_line(line: str) -> str:
     """行を発音どおりのひらがなにする (助詞は わ/え/お、数字はかな読み)。SVS 側の読み手の代替。"""
     return process_line(line, particles=True, numbers=True, kana=True).kana
+
+
+def spoken_particles(line: str) -> str:
+    """かなだけの行は、書かれたとおりに歌う。助詞らしい「は」「へ」があれば「わ」「え」に書き直した行を、無ければ空を返す (知らせるためのもので、歌詞は変えない)。"""
+    said = to_kana_line(line) if reader_available() else ""
+    if len(said) != len(line):
+        return ""
+    written = "".join(b if (a, b) in (("は", "わ"), ("へ", "え")) else a for a, b in zip(line, said))
+    return "" if written == line else written
 
 
 @dataclass

@@ -34,15 +34,16 @@ def blocks_of(lyrics: str):
 
 
 def cached_map(path: str, cache: Path, fresh: bool = False, lead=None):
-    """曲の地図。保存したもの (自分で書いた控え) は、解析のコードか、伴奏の中身を変えたら使わない。lead = 主旋律 (伴奏だけでは 1 拍目を決めきれない曲で使う)。"""
-    code = max((ROOT / "server" / f"{name}.py").stat().st_mtime for name in ("song_map", "beats", "music_key"))
+    """曲の地図。保存したもの (自分で書いた控え) は、解析のコードか、伴奏か採譜の中身を変えたら使わない。lead = 主旋律 (lead_placement.lead_in。1 拍目の決めにくい曲と、テンポの変わる曲で、その拍も使う)。"""
+    code = max((ROOT / "server" / f"{name}.py").stat().st_mtime for name in ("song_map", "beats", "music_key", "lead_placement"))
+    heard = hashlib.sha1(repr((list(lead), getattr(lead, "heads", ()), getattr(lead, "beats", ()))).encode()).hexdigest() if lead else ""
     audio = hashlib.sha1(Path(path).read_bytes()).hexdigest()
     if not fresh and cache.exists() and cache.stat().st_mtime > code:
         kept = pickle.loads(cache.read_bytes())
-        if isinstance(kept, dict) and kept["audio"] == audio and (kept["song"] is None or not lead or kept.get("lead") or kept["song"].confidence >= 1):
+        if isinstance(kept, dict) and kept["audio"] == audio and (not lead or kept["lead"] == heard):
             return kept["song"]
     song = map_of(path, lead)
-    cache.write_bytes(pickle.dumps({"audio": audio, "song": song, "lead": bool(lead)}))
+    cache.write_bytes(pickle.dumps({"audio": audio, "song": song, "lead": heard}))
     return song
 
 

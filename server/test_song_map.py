@@ -231,6 +231,20 @@ class FromAudio(unittest.TestCase):
         self.assertEqual((verse, chorus), (verse_again, chorus_again))
         self.assertEqual(len({intro, verse, chorus}), 3)
 
+    def test_beats_from_the_sheet_are_used_as_they_are(self):
+        """拍を渡すと、音から探さない。4 拍より長い小節があってもよく、和音は渡した小節ごとに読む。"""
+        whole = synth()
+        y = whole[:int(24 * BEATS * BEAT * SR)]
+        beats = BEAT * np.arange(24 * BEATS + 1)
+        heads = [h for h in range(0, 24 * BEATS + 1, BEATS) if h != 40]                      # 1 か所だけ、8 拍の小節
+        song = analyze(y, sheet=(tuple(beats), tuple(heads)))
+        np.testing.assert_allclose(song.beats, beats)
+        self.assertEqual((list(song.heads), len(song.bars)), (heads, 23))
+        self.assertAlmostEqual(song.tempo, TEMPO, places=3)
+        self.assertAlmostEqual(song.confidence, 22 / 23)
+        written = [chord for _, chords, _ in FORM for chord in chords]
+        self.assertGreaterEqual(np.mean([song.bars[k].chords == (written[k],) * 2 for k in range(9)]), 0.8)
+
     def test_time_and_bar_are_inverse(self):
         for bar in (0, 3.25, 10.5, len(self.song.bars) - 1):
             self.assertAlmostEqual(self.song.bar_at(self.song.time(bar)), bar, places=6)

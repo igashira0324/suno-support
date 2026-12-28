@@ -31,6 +31,7 @@ export const PlacementPanel: React.FC<PlacementPanelProps> = ({
     const isStale = !!shown && (shown.lyrics !== lyrics || shown.source !== source || shown.repeatChorus !== repeatChorus);
     const isLocked = isBusy || disabled;
     const readings = new Map(shown?.plan.sections.flatMap(section => section.readings ?? []).map(row => [row.line, row.kana]));       // くり返すサビは 1 回だけ
+    const literal = new Map(shown?.plan.sections.flatMap(section => section.literal ?? []).map(row => [row.line, row.better]));
 
     const ask = async (text: string): Promise<OverlayPlan | null> => {
         setIsBusy(true);
@@ -153,6 +154,14 @@ export const PlacementPanel: React.FC<PlacementPanelProps> = ({
                             </li>
                         ))}
                     </ul>
+                    {literal.size > 0 && (
+                        <div className={`text-[10px] text-amber-300 ${isStale ? 'opacity-40' : ''}`}>
+                            <p>かなだけの行は、書いたとおりに歌います。助詞の「は・へ」は「わ・え」と書くか、漢字を混ぜてください。</p>
+                            <ul>
+                                {[...literal].map(([line, better]) => <li key={line}>「{line}」→「{better}」</li>)}
+                            </ul>
+                        </div>
+                    )}
                     {readings.size > 0 && (
                         <details className={`text-[10px] ${isStale ? 'opacity-40' : ''}`}>
                             <summary className="cursor-pointer font-bold text-emerald-300 hover:underline">漢字の読みを確かめる（{readings.size} 行）</summary>

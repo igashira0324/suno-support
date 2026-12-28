@@ -91,5 +91,24 @@ class Kept(unittest.TestCase):
         self.assertEqual((stems / "lead.wav").read_bytes(), b"made from the stems")
 
 
+class KeptMap(unittest.TestCase):
+    """曲の地図は、伴奏と採譜が前と同じときだけ使い回す。採譜を lead_fix.py で直したあとに、古い拍の地図で置かないように。"""
+
+    def test_a_map_is_kept_only_for_the_same_audio_and_sheet(self) -> None:
+        import map_check
+        from lead_placement import Heard
+        made = []
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(map_check, "map_of", lambda path, lead: made.append(path) or len(made)):
+            audio, kept = Path(temp) / "a.wav", Path(temp) / "map.pkl"
+            audio.write_bytes(b"RIFF one")
+            sheet, moved = Heard([(0.0, 1.0, 60)]), Heard([(0.0, 1.0, 60)])
+            moved.beats = ((0.5, 1),)
+            maps = [map_check.cached_map(str(audio), kept, lead=x) for x in (sheet, sheet, moved, moved, Heard([(0.0, 1.0, 62)]))]
+            self.assertEqual(maps, [1, 1, 2, 2, 3])
+            self.assertEqual(map_check.cached_map(str(audio), kept), 3)                  # 採譜を渡さなければ、残してあるものを使う
+            audio.write_bytes(b"RIFF two")
+            self.assertEqual(map_check.cached_map(str(audio), kept), 4)
+
+
 if __name__ == "__main__":
     unittest.main()

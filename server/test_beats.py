@@ -4,7 +4,7 @@ import unittest
 import numpy as np
 
 import beats
-from beats import RATE, track
+from beats import RATE, smoothed, track
 
 
 def drums(tempo, seconds: float, quiet=(0.0, 0.0), hats: bool = True, seed: int = 0, offbeat: float = 0.5) -> tuple:
@@ -116,6 +116,23 @@ class Beats(unittest.TestCase):
         self.assertIsNone(track(np.zeros(RATE * 10)))
         self.assertIsNone(track(np.random.default_rng(0).normal(size=RATE * 2)))        # too short
         self.assertIsNone(beats.tempo_of(np.random.default_rng(0).normal(size=RATE * 30) * 0.1))
+
+
+class SmoothedTest(unittest.TestCase):
+    """The transcription writes its beats on a 20 ms grid. Smoothing takes the grid out, and keeps a change of tempo where it is."""
+
+    def test_the_grid_goes_away_and_a_tempo_change_stays_sharp(self) -> None:
+        steps = np.r_[np.full(60, 60 / 137.3), np.full(60, 60 / 119.6)]
+        real = np.r_[0.31, 0.31 + np.cumsum(steps)]
+        written = np.round(real / 0.02) * 0.02
+        self.assertGreater(np.abs(written - real).max(), 0.009)
+        out = smoothed(written)
+        self.assertLess(np.abs(out - real).max(), np.abs(written - real).max())
+        self.assertLess(np.sqrt(np.mean((out - real) ** 2)), 0.6 * np.sqrt(np.mean((written - real) ** 2)))
+        self.assertTrue((np.diff(out) > 0.4).all())
+
+    def test_a_short_list_stays_as_it_is(self) -> None:
+        self.assertEqual(list(smoothed([0.0, 0.5, 1.0])), [0.0, 0.5, 1.0])
 
 
 if __name__ == "__main__":

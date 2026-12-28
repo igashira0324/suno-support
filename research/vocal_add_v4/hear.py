@@ -239,14 +239,18 @@ def show_map(task: str) -> None:
     """2 小節ごとの主旋律: 音の数 (16 分の飾りはまとめる)、高さ、長い音。1 音に 1 文字がいちばん歌いやすい。長い音は割って、あと何文字かを乗せることもできる。"""
     import numpy as np
     import song_map as sm
-    from follow_lead import EARLY, NAMES, lead_of
+    from follow_lead import NAMES, clock
+    from lead_placement import CannotPlace, lead_in, melody
     from map_check import cached_map
-    lead = lead_of(task, checked=False)
+    lead = lead_in(lead_folder(task) / "sheetsage" / LEAD)
     song = cached_map(str(instrumental_of(task)), V3 / "work" / f"map_{task}.pkl", lead=lead)
     fine = sm.finely(song, lead)
     unit = 60 / song.tempo / 4 / fine
     starts = np.array([b.start for b in song.bars])
     print(f"{song.duration:.0f} 秒、{song.tempo:.1f} BPM、{len(song.bars)} 小節、拍の確かさ {song.confidence:.2f}、調 {[(round(k.start), k.name) for k in song.keys]}")
+    if song.told:
+        pace = 60 * 32 / (song.beats[32:] - song.beats[:-32])
+        print({"テンポ": f"途中でテンポが変わる曲 ({pace.min():.0f}〜{pace.max():.0f} BPM)", "裏拍": "裏拍の強い、速い曲"}[song.told] + " なので、伴奏から読んだ拍ではなく、採譜の拍と小節の頭を使います")
     if fine == 2:
         print(f"主旋律がほとんど 16 分なので、倍の速さ ({2 * song.tempo:.0f} BPM) の曲として歌います。下は 1 小節ごとで、長さも倍の速さの 16 分で数えます")
     for part in sm.sections(song):
@@ -255,14 +259,22 @@ def show_map(task: str) -> None:
             stop = song.bars[min(bar + 2 // fine, len(song.bars)) - 1].end
             row = []
             for a, b, p in lead:
-                if starts[bar] - unit / 2 <= a + EARLY < stop - unit / 2:
+                if starts[bar] - unit / 2 <= a < stop - unit / 2:
                     n = max(1, round((b - a) / unit))
-                    if n == 1 and row and round((a + EARLY - starts[bar]) / unit) % 2:
+                    if n == 1 and row and round((a - starts[bar]) / unit) % 2:
                         row[-1][1] += 1
                     else:
-                        row.append([round((a + EARLY - starts[bar]) / unit), n, p])
+                        row.append([round((a - starts[bar]) / unit), n, p])
             split = sum(min(sm.HOLD, n // 4) for _, n, _ in row)
             print(f"  小節 {bar + 1:3d} {starts[bar]:6.1f} 秒  音 {len(row):2d} (〜{len(row) + split} 文字)  " + " ".join(f"{at}:{NAMES[p % 12]}{p // 12 - 1}{'' if n == 2 else f'×{n}'}" for at, n, p in row))
+    try:
+        parts = melody(song, lead)["parts"]
+    except CannotPlace:
+        return
+    print("\nフレーズごとの音の数 (行の途中で旋律が切れる曲や、小節の前から入る曲では、この数に合わせて書く。1 行に 2 つ入れるなら、あいだに空白)")
+    for part in parts:
+        if part["phrases"]:
+            print(f"  {clock(part['start'])}〜{clock(part['end'])}  " + "・".join(str(x["notes"]) for x in part["phrases"]) + "   始まり " + " ".join(f"{x['start']:.1f}" for x in part["phrases"]))
 
 
 def show_where(task: str, lyrics: Path) -> None:
@@ -282,11 +294,16 @@ def show_where(task: str, lyrics: Path) -> None:
         raise SystemExit(str(problem)) from None
     for s in found["sections"]:
         print(f"{clock(s['start'])}〜{clock(s['end'])}  {s['label']}{f' ({s_times} 回)' if (s_times := s['times']) > 1 else ''}  {s['first_line']}")
+        for row in s["lines"]:
+            print(f"    {'・'.join(map(str, row['morae'])):9s} 文字 ／ 旋律 {'・'.join(map(str, row['phrases'])) or '–':12s} {row['line']}")
         for u in s["unfit"]:
             print(f"    ★ 「{u['line']}」は {u['morae']} 文字。ここの主旋律に合うのは {u['least']}〜{u['most']} 文字")
+    print("\n文字の数は歌詞の空白で分けたもの、旋律はフレーズごとの音の数。旋律が分かれる所で、言葉も分かれているかを見る (分かれる数がそろわなくてもよいが、言葉の途中で旋律が切れる行は直す)")
     print("\n漢字のある行の読み (このとおりに歌う。「は・へ・を」は「わ・え・お」と出る。違う読みになった言葉は、歌詞にかなで書く)")
     for line, kana in dict.fromkeys((r["line"], r["kana"]) for s in found["sections"] for r in s["readings"]):
         print(f"  {line} → {kana}")
+    for line, better in dict.fromkeys((r["line"], r["better"]) for s in found["sections"] for r in s["literal"]):
+        print(f"★ 「{line}」は、かなだけなので、書いたとおりに歌います。助詞なら「{better}」と書くか、漢字を混ぜてください")
 
 
 def main() -> None:

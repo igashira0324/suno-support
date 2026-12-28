@@ -400,7 +400,9 @@ class Running(Folder):
             until = time.time() + 60
             while not note.exists() and time.time() < until:
                 time.sleep(0.1)
-            stop.write_text("")
+            with open(stop, "w"):                                                    # 合図を書いている途中 (まだ消せない) に見つけても、止まる
+                run.stopped.wait(60)
+                time.sleep(0.2)
         threading.Thread(target=ask).start()
         self.assertRaises(ms.Stopped, run.run)
         self.assertTrue(note.exists())

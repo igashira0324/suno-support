@@ -16,7 +16,8 @@ const LEAD_SECONDS = 2;             // 押した所の少し前から聴かせ�
 /** 人や AI に歌詞を頼むときに、そのまま渡せる文 */
 const asText = (counts: MelodyCounts) => [
     `1 行 ${counts.bars} 小節（約 ${counts.seconds} 秒）、${counts.bpm} BPM。行ごとの文字の数（かなで数える）:`,
-    ...counts.parts.map(part => `${clock(part.start)}〜${clock(part.end)}  ${part.lines.map(line => line.notes).join('・')}`),
+    ...counts.parts.map(part => `${clock(part.start)}〜${clock(part.end)}  ${part.lines.map(line => line.notes).join('・')}${part.phrases?.length ? `（旋律の切れ目で分けると ${part.phrases.map(p => p.notes).join('・')}）` : ''}`),
+    'カッコの中は、旋律のフレーズごとの音の数です。1 行にフレーズを 2 つ入れるときは、その数ずつに分けて、あいだに空白を入れてください。',
 ].join('\n');
 
 /** 歌詞を書く前の目安。主旋律の音の数を 1 行ぶんずつ並べる。 */
@@ -57,6 +58,7 @@ export const MelodyGuide: React.FC<MelodyGuideProps> = ({ source, disabled = fal
                     <p className="text-slate-400 leading-relaxed">
                         数字は、1 行ぶん（{counts.bars} 小節、約 {counts.seconds} 秒）に鳴る主旋律の音の数です。かなで数えてこの数の文字を書くと、いちばん旋律に乗ります。
                         小さい数字は、のばす音を割って乗せられる上限です。押すと、その 2 秒前から伴奏が鳴ります。全部の行に歌詞を付けなくてもかまいません。
+                        下の「フレーズ」は、旋律の切れ目で分けた音の数です。小節の前から入る曲や、行の途中で切れる曲では、こちらの数に合わせると、言葉の切れ目が旋律とそろいます（1 行に 2 つ入れるなら、あいだに空白）。
                     </p>
                     {counts.notice && <p className="text-amber-300 leading-relaxed">{counts.notice}</p>}
                     <audio ref={audio} controls preload="metadata" src={toApiUrl(counts.audio_url)} aria-label="伴奏の試聴" className="w-full h-8" />
@@ -64,13 +66,24 @@ export const MelodyGuide: React.FC<MelodyGuideProps> = ({ source, disabled = fal
                         {counts.parts.map(part => (
                             <li key={part.start} className="flex items-start gap-2">
                                 <span className="w-20 pt-1 flex-shrink-0 font-mono text-slate-400">{clock(part.start)}〜{clock(part.end)}</span>
-                                <span className="flex flex-wrap gap-1">
-                                    {part.lines.map(line => (
-                                        <button key={line.start} type="button" onClick={() => listen(line.start)} aria-label={`${clock(line.start)} から、${line.notes} 文字。多くても ${line.most} 文字`}
-                                            className={`px-2 py-1 rounded font-mono bg-slate-800 hover:bg-slate-700 ${line.notes < 3 ? 'text-slate-500' : 'text-emerald-300 font-bold'}`}>
-                                            {line.notes}{line.most > line.notes && <span className="ml-0.5 text-[10px] font-normal text-slate-400">〜{line.most}</span>}
-                                        </button>
-                                    ))}
+                                <span className="space-y-1">
+                                    <span className="flex flex-wrap gap-1">
+                                        {part.lines.map(line => (
+                                            <button key={line.start} type="button" onClick={() => listen(line.start)} aria-label={`${clock(line.start)} から、${line.notes} 文字。多くても ${line.most} 文字`}
+                                                className={`px-2 py-1 rounded font-mono bg-slate-800 hover:bg-slate-700 ${line.notes < 3 ? 'text-slate-500' : 'text-emerald-300 font-bold'}`}>
+                                                {line.notes}{line.most > line.notes && <span className="ml-0.5 text-[10px] font-normal text-slate-400">〜{line.most}</span>}
+                                            </button>
+                                        ))}
+                                    </span>
+                                    {!!part.phrases?.length && (
+                                        <span className="flex flex-wrap items-center gap-x-1 text-[11px] text-slate-400">
+                                            フレーズ
+                                            {part.phrases.map(phrase => (
+                                                <button key={phrase.start} type="button" onClick={() => listen(phrase.start)} aria-label={`${clock(phrase.start)} からのフレーズ、${phrase.notes} 音`}
+                                                    className="px-1 rounded font-mono text-slate-300 hover:bg-slate-700">{phrase.notes}</button>
+                                            ))}
+                                        </span>
+                                    )}
                                 </span>
                             </li>
                         ))}

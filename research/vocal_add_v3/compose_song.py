@@ -132,15 +132,16 @@ def plan(task: str) -> None:
         groups, per, lines = [], p.bars_per_line, lines * p.times
         for k, line in enumerate(lines):
             m = len(line["morae"])
+            at, long = p.line(k, len(lines))            # 行の長さがそろっていない区間では、主旋律のフレーズの頭 (小節の途中もある)
             cut = None
-            if per == 4:                                # 1 行 4 小節は、文節の切れ目で 2 小節ずつの 2 フレーズに分ける
+            if per == 4 and not p.starts:               # 1 行 4 小節は、文節の切れ目で 2 小節ずつの 2 フレーズに分ける
                 ends = [i + 1 for i, e in enumerate(line["ends"][:-1]) if e]
                 cut = min(ends, key=lambda c: abs(c - m / 2), default=None)
                 cut = cut if cut and 2 <= cut <= m - 2 else m // 2
             spans = [(0, cut), (cut, m)] if cut else [(0, m)]
             texts_of = halves(line, cut) if cut else [line["text"]]
             for q, (a, b) in enumerate(spans):
-                groups.append({"line": k, "from": a, "to": b, "bar": k * per + q * 2, "bars": per // len(spans),
+                groups.append({"line": k, "from": a, "to": b, "bar": at + q * 2, "bars": long if p.starts else long // len(spans),
                                "text": texts_of[q]})
         sections.append({"label": block.label, "kind": block.kind, "bar": p.bar, "bars": p.bars,
                          "per": per, "transpose": steps, "chords": chords, "groups": groups, "lines": lines,

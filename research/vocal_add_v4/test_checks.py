@@ -19,10 +19,13 @@ import comp
 import judge
 import noise_check
 import phrase_check
+import time_check
+import top_band
 import voice_sample
 
 sys.path.append(str(Path(__file__).resolve().parents[1] / "vocal_add_v3"))
 import flash_fit  # noqa: E402
+import frame_times  # noqa: E402
 import voice_swap  # noqa: E402
 
 SR = 48000
@@ -158,6 +161,61 @@ class Conversion(unittest.TestCase):
             self.assertEqual((len(kept), len(short)), (1, len(y)))
 
 
+    def test_the_converted_voice_does_not_run_ahead(self):
+        """特徴の列は、実際の長さより 1 コマ多い。全体へ引きのばさず、時刻で選ぶ。引きのばすと、曲の終わりで 20 ms 早くなる。"""
+        hop = 512 / 44100
+        for seconds in (12, 95, 260):
+            count = int(seconds / hop)
+            at = (np.arange(count) + 0.5) * hop
+            words = frame_times.nearest(count, hop, frame_times.WORDS, seconds * 50 + 1)
+            late = at - (words + 0.5) / 50                                            # 言葉の 1 コマは、20 ms の区間を表す
+            pitch = at - frame_times.nearest(count, hop, frame_times.PITCH, seconds * 100 + 1) / 100
+            for gap in (late, pitch):
+                self.assertLess(abs(gap[:200].mean()), 0.001)
+                self.assertLess(abs(gap[-200:].mean()), 0.001)
+                self.assertLess(np.abs(gap).max(), 0.0101)
+        self.assertEqual(frame_times.nearest(10, 0.02, frame_times.WORDS, 4).tolist(), [0, 1, 2, 3, 3, 3, 3, 3, 3, 3])      # 列が短ければ、最後のコマを使う
+
+
+class Timing(unittest.TestCase):
+    def test_a_voice_that_runs_ahead_is_found_though_its_mean_is_zero(self):
+        """はじめは 10 ミリ秒遅く、終わりは 10 ミリ秒早い歌。平均は 0 でも、はじめと終わりのずれが分かる。"""
+        rate, rng = time_check.SR, np.random.default_rng(1)
+        t = np.arange(100 * rate) / rate
+        def sing(at):
+            y, r = np.zeros(len(t)), np.random.default_rng(2)
+            for begin in np.arange(0.5, 99, 0.3):                                     # 0.3 秒ごとに、高さと響きの違う音
+                hz, size, on = r.uniform(200, 500), r.uniform(0.3, 1.0), at(begin)
+                k = slice(int(on * rate), int((on + r.uniform(0.12, 0.28)) * rate))
+                y[k] += size * sum(np.sin(2 * np.pi * hz * h * t[k]) / h for h in range(1, 8))
+            return (y + 0.002 * rng.standard_normal(len(t))).astype(np.float32)
+        true, ahead = sing(lambda x: x), sing(lambda x: x + 0.010 - 0.020 * x / 100)
+        found = time_check.lags(true, ahead)
+        begin, end = time_check.ends(found)
+        self.assertEqual(len(found), 5)
+        self.assertAlmostEqual(begin, 8, delta=2)
+        self.assertAlmostEqual(end, -8, delta=2)
+        self.assertEqual(time_check.lags(true, true), [0] * 5)
+        self.assertEqual(time_check.lags(np.zeros_like(true), true), [None] * 5)       # 歌の無い所は測らない
+
+
+class TopBand(unittest.TestCase):
+    def test_only_the_high_band_is_replaced_at_the_old_level(self):
+        """6 kHz から下は元の歌のまま、上は替えた歌の中身で、大きさは元の歌に合わせる。元の歌が黙っている所には、何も足さない。"""
+        t = np.arange(3 * SR) / SR
+        on = (t < 2.0).astype(float)
+        now = (0.3 * np.sin(2 * np.pi * 500 * t) + 0.02 * np.sin(2 * np.pi * 8000 * t)) * on
+        other = 0.3 * np.sin(2 * np.pi * 510 * t) + 0.05 * np.sin(2 * np.pi * 9000 * t)
+        got = top_band.swap(np.stack([now, now], 1), other[:, None], SR)
+        self.assertEqual(got.shape, (3 * SR, 2))
+        part = lambda x, hz, a, b: 2 * abs(np.mean(x[int(a * SR):int(b * SR)] * np.exp(-2j * np.pi * hz * t[int(a * SR):int(b * SR)])))  # noqa: E731
+        self.assertAlmostEqual(part(got[:, 0], 500, 0.5, 1.5), 0.3, delta=0.001)
+        self.assertLess(part(got[:, 0], 510, 0.5, 1.5), 0.001)                        # 下の帯に、替えた歌は混ざらない
+        self.assertLess(part(got[:, 0], 8000, 0.5, 1.5), 0.002)                       # 上の帯の、元の歌は 10 分の 1 も残らない
+        self.assertAlmostEqual(part(got[:, 0], 9000, 0.5, 1.5), 0.02, delta=0.002)
+        self.assertLess(np.abs(got[int(2.2 * SR):int(2.9 * SR)]).max(), 0.001)
+
+
 class ChoirVoice(unittest.TestCase):
     def test_the_voice_is_taken_out_again_after_singing_again(self):
         """歌詞や楽譜を直してコーラスを歌い直したのに、前に取り出した声を使うと、古いコーラスが混ざる。"""
@@ -221,6 +279,13 @@ class Buzz(unittest.TestCase):
         lines = {100: [{"start": 0.0, "end": 0.95}], 101: [{"start": 0.95, "end": 1.95}], 102: [{"start": 1.95, "end": 2.95}]}
         with mock.patch.object(buzz_check, "frames", lambda path, limit: (when, None, {(6000, 9000): gap})):
             self.assertEqual(buzz_check.by_line(Path("x.wav"), lines), {100: 0.0, 101: 1.0, 102: 0.0})
+
+    def test_the_line_belongs_to_the_voice(self):
+        """利用者が選んだ声 (プロ・深み) と、キャラクターの声だけ、線をゆるめる。名前の途中に同じつづりがあるだけの声は、ゆるめない。"""
+        line = lambda *a: check_song.buzz_line(*a)[0]  # noqa: E731
+        self.assertEqual([line("voice_pro_e"), line("pro"), line("voice_e"), line("voice_prologue"), line("voice_diva_e")],
+                         [21.0, 21.0, check_song.BUZZ, check_song.BUZZ, check_song.BUZZ])
+        self.assertEqual(line("voice_zundamon", True), check_song.BUZZ_CHARACTER)
 
 
 class Sample(unittest.TestCase):

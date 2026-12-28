@@ -16,7 +16,9 @@ import sys
 import time
 import warnings
 from collections import defaultdict
+from functools import lru_cache
 from pathlib import Path
+from typing import List, Sequence, Tuple
 
 warnings.filterwarnings("ignore")
 HERE = Path(__file__).resolve().parent
@@ -98,29 +100,55 @@ def score_of(task: str, name: str) -> Path:
     return path
 
 
-# 正しく聞き取った文を漢字で書き、それをかなに直すときに付く、別の読み (体 = からだ・しんたい、後 = あと・のち、行く = いく・ゆく、剣 = つるぎ・けん、音 = ね・おと)。歌の誤りではない
-READINGS = (("しんたい", "からだ"), ("のち", "あと"), ("ゆく", "いく"), ("ゆこう", "いこう"), ("けん", "つるぎ"), ("のおと", "のね"), ("すいめん", "みなも"), ("とけ", "ほどけ"), ("いだき", "だき"),
-            ("えいえん", "とわ"), ("いとが", "いみやこが"), ("こうえ", "ひかりえ"))
-SAME_SOUND = str.maketrans({"ー": "", "づ": "ず", "ぢ": "じ", "を": "お"})
+# 書き方が違っても、同じ音
+SAME_SOUND = str.maketrans("ぁぃぅぇぉづぢを", "あいうえおずじお")
+VOWEL = {kana: vowel for vowel, row in (("あ", "あかがさざただなはばぱまやゃらわ"), ("い", "いきぎしじちぢにひびぴみり"), ("う", "うくぐすずつづぬふぶぷむゆゅるゔ"),
+                                        ("え", "えけげせぜてでねへべぺめれ"), ("お", "おこごそぞとどのほぼぽもよょろを")) for kana in row}
+
+
+def spelled(kana: str, before: str = "") -> List[str]:
+    """のばす音「ー」の書き方の違い。無いもの (カテン) と、前の文字の母音 (さー = さあ) の、どちらとしても比べる。before = 前の語。"""
+    out = [""]
+    for c in kana.translate(SAME_SOUND):
+        out = [o + x for o in out for x in ({"", VOWEL.get((before + o)[-1:], "")} if c == "ー" else (c,))][:16]
+    return out
+
+
+def nearest(want: str, words: Sequence[Sequence[str]]) -> Tuple[int, str]:
+    """語ごとの読みの候補 (words) から、歌詞のかな want にいちばん近くなる読みを選ぶ → (違う文字の数, 選んだかな)。
+    1 行の誤りは、その行の長さまで (歌になっていない行で、同じ言葉をくり返し「聞き取る」ことがある)。"""
+    want, before = want.replace("ー", "").translate(SAME_SOUND), ""
+    first = lambda *ways: min(ways, key=lambda way: way[0])  # noqa: E731                       同じ数なら、先に書いたもの (いつもの読み)
+    row = [(k, "") for k in range(len(want) + 1)]                                                # row[k] = 歌詞の k 文字目までを、ここまでに聞こえた文字と合わせたときの (違い, かな)
+    for word in words:
+        ends = []
+        for kana in dict.fromkeys(way for reading in word for way in spelled(reading, before)):
+            now = row
+            for c in kana:
+                new = [(now[0][0] + 1, now[0][1] + c)]
+                for k, w in enumerate(want, 1):
+                    new.append(first((now[k - 1][0] + (w != c), now[k - 1][1] + c), (now[k][0] + 1, now[k][1] + c), (new[k - 1][0] + 1, new[k - 1][1])))
+                now = new
+            ends.append(now)
+        row, before = [first(*ways) for ways in zip(*ends)], word[0] or before
+    return min(len(want), row[-1][0]), row[-1][1]
 
 
 def kana_errors(want: str, heard: str) -> int:
-    """歌詞のかなと、聞き取ったかなの違い (文字数)。漢字の読みだけが違う所、のばす音 (カーテン・カテン)、同じ音の書き分け (つまずく・つまづく) は数えない。
-    1 行の誤りは、その行の長さまで (歌になっていない行で、同じ言葉をくり返し「聞き取る」ことがある)。"""
-    from v2lib import edit_distance
-    want, heard = (kana.translate(SAME_SOUND) for kana in (want, heard))
-    tries = [heard]
-    for other, usual in READINGS:
-        tries += [t.replace(other, usual) for t in tries if other in t and usual in want]
-    return min(len(want), min(edit_distance(want, t) for t in tries))
+    """歌詞のかなと、聞き取ったかなの違い (文字数)。のばす音 (カーテン・カテン) と、同じ音の書き分け (つまずく・つまづく) は数えない。"""
+    return nearest(want, [(heard,)])[0]
+
+
+@lru_cache(maxsize=None)
+def counted(want: str, text: str) -> Tuple[int, str]:
+    from lyrics_ja import readings
+    return nearest(want, readings(text))
 
 
 def compare(want: str, text: str) -> dict:
-    """聞き取った文 (漢字まじり) を、歌詞のかなと比べる。"""
-    from lyrics_ja import process_line
-    from v2lib import kana_of
-    heard = kana_of(process_line(text).kana) if text.strip() else ""
-    return {"want": want, "heard": heard, "err": kana_errors(want, heard), "text": text.strip()}
+    """聞き取った文 (漢字まじり) を、歌詞のかなと比べる。漢字の読みは、辞書にあるもののうち、歌詞にいちばん近いもの (身体 = からだ・しんたい、灯 = とう・あかり)。"""
+    err, heard = counted(want, text.strip())
+    return {"want": want, "heard": heard, "err": err, "text": text.strip()}
 
 
 def recount(found: dict) -> dict:
@@ -170,11 +198,10 @@ def read_words(files: list, score: dict, models: list, say=print, batch: int = 1
     import torch
     import whisper
     from concurrent.futures import ThreadPoolExecutor
-    from v2lib import kana_of
     lines, found = lines_of(score), {name: {} for name, _ in files}
     with ThreadPoolExecutor(4) as pool:                                 # 1 本ずつ読むと、8 本で 4 秒 GPU を待たせる
         audio = dict(zip((name for name, _ in files), pool.map(lambda f: whisper.load_audio(str(f[1])), files)))
-    wants = {lid: kana_of("".join(n["kana"] for n in ns if n["kana"] != "ー")) for lid, ns in lines.items()}
+    wants = {lid: "".join(n["kana"] for n in ns if n["kana"] != "ー") for lid, ns in lines.items()}       # 歌ったかなのまま。もう一度読ませると、「瞳で橋を」が「ひとみでわしお」になった
     spans = windows(lines)
     jobs = [(name, lid) for name, _ in files for lid in lines]
     options = whisper.DecodingOptions(language="ja", temperature=0.0, fp16=True)         # 32 ビットと同じ文になり、3 倍速い

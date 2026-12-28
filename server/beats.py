@@ -9,7 +9,8 @@ librosa.beat.beat_track をやめた理由 (2026-12-23、手元の 35 曲で確�
 
 ここでは曲全体の立ち上がりの周期からテンポを決め、一定のテンポの格子からのずれだけを追う。拍を数え落とすことは無い。
 裏拍を強く弾く所 (8 分の食い) で、追っている位置が半拍ずれることがある。テンポが一定の曲なら、1 つの位置にそろえ直す (one_phase、2026-12-27)。
-曲の途中でテンポが大きく変わる曲は苦手で、clear (拍のはっきりしている度合い) が下がる。
+曲の途中でテンポが大きく変わる曲は苦手で、clear (拍のはっきりしている度合い) が下がる。歌付与では、そういう曲を見分けて、採譜の拍を使う
+(lead_placement.map_of、2026-12-28)。smoothed は、そのときに 20 ms 刻みの拍をならすもの。
 """
 from __future__ import annotations
 
@@ -216,6 +217,27 @@ def track(y: np.ndarray, sr: int = RATE) -> Optional[Pulse]:
     if len(beats) < 8 or clear < MIN_CLEAR:
         return None
     return Pulse(60.0 * (len(beats) - 1) / float(beats[-1] - beats[0]), beats, clear)
+
+
+def smoothed(at: np.ndarray, reach: int = 4, rough: float = 0.015) -> np.ndarray:
+    """20 ms 刻みで書かれた拍の時刻を、前後の拍に当てはめた直線でならしたもの。
+
+    テンポの変わり目をまたぐと、直線から離れる。そういう拍は、前だけか後ろだけの、直線に合うほうでならす。rough = 刻みのせいで離れる分 (秒)。
+    """
+    at = np.asarray(at, float)
+    out, count = at.copy(), len(at)
+    for k in range(count):
+        found = []
+        for a, b in ((k - reach, k + reach), (k - 2 * reach, k), (k, k + 2 * reach)):
+            if a >= 0 and b < count:
+                x = np.arange(a, b + 1) - k
+                slope, here = np.polyfit(x, at[a:b + 1], 1)
+                found.append((float(np.abs(at[a:b + 1] - here - slope * x).max()), float(here)))
+                if len(found) == 1 and a < k < b and found[0][0] <= rough:              # まん中の拍なら、両側でならすのがいちばん正確
+                    break
+        if found:
+            out[k] = min(found)[1]
+    return out
 
 
 def tempo_of(y: np.ndarray, sr: int = RATE) -> Optional[float]:

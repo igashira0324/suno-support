@@ -5,7 +5,7 @@ from typing import Optional
 
 import numpy as np
 
-from follow_lead import EASY, RULES, SAFE, V3, Grid, agree, as_played, blocks_of, breaths, bridged, clock, corrected, folded, gentle, landing, level_out, matched, place, registers, ring, rounds, same_keys, same_songs, settle, spread, stays, syllables
+from follow_lead import EASY, RULES, SAFE, V3, Grid, agree, answers, as_played, blocks_of, breaths, bridged, clock, corrected, folded, gentle, inhaled, landing, level_out, matched, place, registers, ring, rounds, same_keys, same_songs, settle, spread, stays, syllables, winded
 from harmony import second_voice
 from piano_level import HIGH, LOW, Sound
 
@@ -27,7 +27,7 @@ def line(text: str, ends: str) -> dict:
 def plan(sections: list) -> dict:
     """sections = [(始まりの小節, 小節数, 移調, [行])]。1 行は 2 小節。"""
     return {"tempo": 120, "sections": [
-        {"label": "x", "times": [(bar * 16 + u) * UNIT for u in range(bars * 16 + 1)], "transpose": up, "lines": lines,
+        {"label": "x", "bar": bar, "times": [(bar * 16 + u) * UNIT for u in range(bars * 16 + 1)], "transpose": up, "lines": lines,
          "groups": [{"line": i, "bar": 2 * i} for i in range(len(lines))]} for bar, bars, up, lines in sections]}
 
 
@@ -191,6 +191,26 @@ class FollowLead(unittest.TestCase):
         one, strike = agree(members, notes, sound)
         self.assertEqual(as_played(members[1], one, strike, notes, sound)[12], 84)
         self.assertEqual(as_played(members[0], one, strike, notes, sound)[12], 83)
+
+    def test_a_note_ringing_in_the_band_is_not_taken_for_the_tune(self):
+        """2 回目だけ違う音を弾き、その高さが 1 回目の伴奏にも響いている。弾き始めていなければ、1 回目は 1 回目の音で歌う。"""
+        lines = [line("さかなをやいた", "さかなを|やいた|")]
+        p = plan([(0, 4, 0, lines * 2)])
+        p["sections"][0]["groups"] = [{"line": i, "bar": 2 * i} for i in range(2)]
+        other = TUNE[:]
+        other[3] = 90
+        lead, grid = melody(TUNE + other), Grid(p)
+        notes, members = spread(lead, grid), blocks_of(p, grid)
+
+        def tunes(ringing: tuple) -> list:
+            sound = Played(lead, grid)
+            plain = sound.look
+            sound.look = lambda u, q: ringing if (u, q) == (12, 90) else plain(u, q)
+            one, strike = agree(members, notes, sound)
+            self.assertEqual(one[12], 90)
+            return [as_played(m, one, strike, notes, sound)[12] for m in members]
+        self.assertEqual(tunes((0.0, -6.0)), [83, 90])
+        self.assertEqual(tunes((12.0, -6.0)), [90, 90])                       # 1 回目にも弾き始めているなら、そろえた高さのまま
 
     def test_a_misreading_shared_by_most_repeats_is_fixed(self):
         """4 回のうち 3 回の採譜が同じようにまちがえていても、実際の音に合う読みを選ぶ。"""
@@ -422,11 +442,79 @@ class Flow(unittest.TestCase):
         self.assertEqual(breaths([0, 64, 128], 192, 0.104, True), (3, {1, 2}))                      # 1 行が 6 秒を超えるなら、0.3 秒
         self.assertEqual(breaths([0, 32, 64, 96], 128, 0.125, True), (2, {1, 2, 3}))             # ゆっくりした曲でも、続けて歌うのは 6 秒まで
 
+    SLOWLY = 60 / 83 / 4                                                      # 83 BPM の 16 分 (秒)
+
+    def slowly(self, words: str, ends: str, notes: tuple, begin: int, size: int) -> tuple:
+        """ゆっくりした旋律 (曲 11 の形) に、1 行を置く。notes = [(長さ, 高さ), …] を begin から並べる。返すのは (音の頭, 文字の始まり)"""
+        one, starts, at = {}, [], begin
+        for n, q in notes:
+            starts.append(at)
+            one.update({u: q for u in range(at, at + n)})
+            at += n
+        got = settle(syllables([line(words, ends)]), one, set(starts), [0], -16, size, size, False, False, RULES["flow"], breaths([0], size, self.SLOWLY, True),
+                     {u for u in one if u < 0}, self.SLOWLY)[1]
+        return starts, [u for u, _ in got]
+
+    def test_long_notes_of_a_slow_tune_take_one_syllable_each(self):
+        """ふつうの音が 0.72 秒の中間部に、音と同じ数の文字。決まった秒数で長さを数えると、最初の長い音を飛ばし、別の長い音を 2 つに割っていた。"""
+        starts, sung = self.slowly("あおいうみべのいえ", "あおい|うみべの|いえ|", ((8, 81), (4, 79), (4, 77), (8, 76), (4, 77), (4, 79), (12, 76), (4, 72), (12, 69)), 0, 64)
+        self.assertEqual(sung, starts)
+
+    def test_a_half_bar_pickup_after_a_long_note_is_sung(self):
+        """7 音の主題が、半小節の弱起から始まる。前のフレーズが長い音で落ち着いていれば、そこから 7 文字。前がまだ動いているなら、割り込まない。"""
+        theme = ((4, 74), (4, 76), (2, 77), (2, 76), (2, 72), (2, 69), (4, 74))
+        starts, sung = self.slowly("くだもののはこ", "くだものの|はこ|", ((8, 72), *theme), -16, 16)
+        self.assertEqual(sung, starts[1:])
+        starts, sung = self.slowly("くだもののはこ", "くだものの|はこ|", ((2, 72), (2, 74), (2, 76), (2, 77), *theme), -16, 16)
+        self.assertGreaterEqual(sung[0], -4)
+
+    def test_two_lines_of_a_slow_tune_part_at_the_planned_bar(self):
+        """17 音に 17 文字の 2 行。次の行が予定の小節の頭から入るなら、その手前の (落ち着かない) 音で行を終え、息を継いで、1 音 1 文字のまま進む (曲 11 の中間部)。"""
+        notes = ((8, 76), (4, 77), (4, 79), (8, 81), (4, 79), (4, 77), (4, 76), (4, 74), (4, 76), (4, 77), (8, 81), (4, 79), (4, 77), (4, 76), (4, 74), (4, 73), (4, 74), (16, 76))
+        one, starts, at = {}, [], 0
+        for n, q in notes:
+            starts.append(at)
+            one.update({u: q for u in range(at, at + n)})
+            at += n
+        units = syllables([line("さかなをやくのあさ", "さかなを|やくの|あさ|"), line("うみのひかりだ", "うみの|ひかりだ|")], True)
+        self.assertEqual(len(units), 16)
+        got = settle(units, one, set(starts), [0, 48], 0, at, at, False, False, RULES["flow"], breaths([0, 48], at, self.SLOWLY, True), unit=self.SLOWLY)[1]
+        begins = [u for u, _ in got]
+        self.assertEqual(begins[9], 48)                                                              # 2 行目は、予定の小節の頭から
+        self.assertGreaterEqual((begins[9] - got[8][1]) * self.SLOWLY, 0.2)                            # その前で息を継ぐ
+        self.assertTrue(set(begins) <= set(starts), begins)                                          # どの音も割らない
+
+    def test_a_long_line_breathes_at_the_space(self):
+        """1 行で 11 秒 (曲 11 の中間部)。空白があれば、そこで 0.3 秒より長く息を継ぐ。空白が無くても、息の続かない長さなら、長い音のあとの言葉の切れ目で継ぐ。"""
+        notes = ((8, 81), (4, 79), (4, 77), (8, 76), (4, 77), (4, 79), (12, 81), (4, 79), (4, 77), (4, 76), (4, 77), (4, 79))
+        for words, plain, added in (("さかなをやくの あさのうみで", [6], [6]), ("さかなをやくのあさのうみで", [], [3])):      # 足す前と、足したあと。6 = 「の」のあと、3 = 「を」のあと
+            unit = line(words.replace(" ", ""), "さかなを|やくの|あさの|うみで|")
+            unit["pauses"] = [words.index(" ")] if " " in words else []
+            one, starts, at = {}, [], 0
+            for n, q in notes:
+                starts.append(at)
+                one.update({u: q for u in range(at, at + n)})
+                at += n
+            put = lambda us: settle(us, one, set(starts), [0], 0, 64, 64, False, False, RULES["flow"], breaths([0], 64, self.SLOWLY, True), unit=self.SLOWLY)  # noqa: E731, B023
+            rests = lambda got: [k for k, (a, b) in enumerate(zip(got, got[1:])) if (b[0] - a[1]) * self.SLOWLY > 0.3]  # noqa: E731
+            units = syllables([unit], True)
+            self.assertEqual(rests(put(units)[1]), plain, words)
+            _, (_, got, _) = inhaled(units, put, self.SLOWLY)
+            self.assertEqual(rests(got), added, words)
+            self.assertIsNone(winded(units, got, self.SLOWLY))
+            self.assertIsNone(winded(units, put(units)[1], self.FAST))                              # 速い曲なら、同じ形の行に息継ぎは要らない
+
     def test_the_last_syllable_waits_through_a_pickup(self):
         """行の終わりぎわに一瞬だけ動く音へは、ついていかない。長く動くなら、ついていく。"""
         tune = {**dict.fromkeys(range(0, 6), 72), **dict.fromkeys(range(6, 12), 74)}
         self.assertEqual([stays(0, v, tune, self.FAST) for v in (6, 8, 9)], [6, 6, 9])
         self.assertEqual(stays(0, 7, tune, 0.25), 7)
+
+    def test_the_last_syllable_does_not_follow_a_fill(self):
+        """行の終わりの長い文字の途中で、主旋律の楽器が遠くへ跳んで合いの手を始めたら、歌は前の高さのままのばす。5 度までの動きには、ついていく。"""
+        tune = lambda *steps: {4 * i + k: p for i, p in enumerate(steps) for k in range(4)}  # noqa: E731
+        self.assertEqual([answers(0, 12, tune(*steps)) for steps in ((74, 57, 60), (74, 72, 57), (74, 67, 69), (74, 74, 74))], [4, 8, 12, 12])
+        self.assertEqual(answers(5, 12, tune(74, 57, 60)), 12)
 
     def test_the_end_of_a_verse_rings(self):
         """しばらく歌が無い所の前では、主旋律が同じ高さを打ち直すあいだ、のばし続ける。違う音へ進むなら、短すぎない所まで。次の歌の前には息を残す。"""

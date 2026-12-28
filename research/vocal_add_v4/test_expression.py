@@ -280,20 +280,25 @@ class TuneTest(unittest.TestCase):
 
 class KeepClearTest(unittest.TestCase):
     def test_other_readings_of_the_same_word_are_not_errors(self):
-        self.assertEqual(judge.kana_errors("からだのなか", "しんたいのなか"), 0)
-        self.assertEqual(judge.kana_errors("つるぎのまい", "けんのまい"), 0)
-        self.assertEqual(judge.kana_errors("みなものつき", "すいめんのつき"), 0)
-        self.assertEqual(judge.kana_errors("ほどけないいと", "とけないいと"), 0)
-        self.assertEqual(judge.kana_errors("とわのひかりえ", "えいえんのこうえ"), 0)
-        self.assertEqual(judge.kana_errors("あおいみやこが", "あおいとが"), 0)
-        self.assertEqual(judge.kana_errors("ゆめをだきしめ", "ゆめおいだきしめ"), 0)             # 「を」は、漢字のあとなら「お」と出る
-        self.assertEqual(judge.kana_errors("ほどけないいと", "とけるいと"), 2)            # 読みを直しても、違う言葉は数える
-        self.assertEqual(judge.kana_errors("ふえのね", "ふえのおと"), 0)
-        self.assertGreater(judge.kana_errors("ふえのこえ", "ふえのおと"), 0)
-        self.assertEqual(judge.kana_errors("あめのあとも", "あめののちも"), 0)
-        self.assertEqual(judge.kana_errors("はしっていく", "はしってゆく"), 0)
-        self.assertEqual(judge.kana_errors("ありがとう", "ありまとま"), 2)
-        self.assertEqual(judge.kana_errors("あい", "あいうえおかき"), 2)             # 1 行の誤りは、その行の長さまで
+        wrong = lambda want, text: judge.compare(want, text)["err"]  # noqa: E731
+        for want, text in (("からだのなか", "身体の中"), ("つるぎのまい", "剣の舞"), ("みなものつき", "水面の月"), ("ほどけないいと", "解けない糸"), ("とわのひかりえ", "永遠の光へ"), ("とわにうごかない", "永久に動かない"),
+                           ("あおいみやこが", "青い都が"), ("ゆめをだきしめ", "夢を抱きしめ"), ("ふえのね", "笛の音"), ("あめのあとも", "雨の後も"), ("くらいとうお", "暗い灯を"), ("ひもおふりほどき", "紐を降りほどき"),
+                           ("はしっていく", "走ってゆく"), ("およいでゆく", "泳いで行く"), ("もっとゆける", "もっと行ける"), ("さあおきろ", "さぁ起きろ"), ("さあ", "さー"), ("かてん", "カーテン"), ("みみずがいる", "みみづがいる"),
+                           ("ふねではしおくぐる", "船で橋をくぐる"), ("えきへとつづくみち", "駅へと続く道"), ("まちのほうえ", "街の方へ")):       # 書いてある「へ」「は」は、え・わ のことも、書いたとおりのこともある
+            self.assertEqual(wrong(want, text), 0, (want, text))
+        self.assertEqual(wrong("ほどけないいと", "解ける糸"), 2)            # 読みを直しても、違う言葉は数える
+        self.assertEqual(wrong("ゆきがまう", "このまま"), 4)
+        self.assertGreater(wrong("ふえのこえ", "笛の音"), 0)
+        self.assertEqual(wrong("ありがとう", "ありまとま"), 2)
+        self.assertEqual(wrong("あい", "あいうえおかき"), 2)             # 1 行の誤りは、その行の長さまで
+        self.assertEqual((wrong("あい", ""), judge.compare("つるぎのまい", "剣の舞")["heard"]), (2, "つるぎのまい"))
+
+    def test_the_nearest_reading_is_found_over_the_whole_line(self):
+        """語ごとに近い読みを選ぶのでなく、行の全体でいちばん近くなる組み合わせ。同じなら、いつもの読み。"""
+        self.assertEqual(judge.nearest("あかさ", [("あ", "あか"), ("さ", "かさ")]), (0, "あかさ"))
+        self.assertEqual(judge.nearest("あかさた", [("か", "あ"), ("さた", "かさ")]), (1, "かさた"))
+        self.assertEqual(judge.nearest("あ", [("い", "う")]), (1, "い"))
+        self.assertEqual(judge.nearest("", [("い",)])[0], 0)
 
     def test_only_lines_that_got_worse_go_back(self):
         words = lambda *err: {"file": "vocal.wav", "m": {"cer": 0, "lines": [{"line": 100 + k, "want": "かきくけこ", "heard": "かきくけこ"[: 5 - e]} for k, e in enumerate(err)]}}  # noqa: E731
