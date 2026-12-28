@@ -34,18 +34,31 @@ def only(score: dict, lines: Sequence[int]) -> dict:
     return {**score, "sections": [sec for sec in kept if sec["notes"]]}
 
 
-def sing(task: str, name: str, score: dict, lines: Sequence[int], voice) -> None:
-    """前後の行につながる息づかいで歌えるように、その行を含むフレーズを丸ごと歌う。使うのは、その行だけ。"""
-    import soundfile as sf
+def singer():
+    """歌声合成 (コシラズ)。読み込みに数秒かかるので、歌う行があるときだけ呼ぶ。"""
+    from core.config import settings
+    from diffsinger_engine import DiffSingerVoice
+    voice = DiffSingerVoice(settings.diffsinger_voicebank_dir, settings.diffsinger_vocoder_path, stage_steps={"pitch": 20, "variance": 20})
+    voice._load_dictionary()
+    return voice
+
+
+def render(score: dict, lines: Sequence[int], voice):
+    """lines を歌った声 (曲の長さ、RATE)。前後の行につながる息づかいで歌えるように、その行を含むフレーズを丸ごと歌う。使うのは、その行だけ。"""
+    import resing
     from scipy.signal import resample_poly
+    spans = [(min(n["start"] for n in ns), max(n["end"] for n in ns)) for ns in ([n for sec in score["sections"] for n in sec["notes"] if n["line"] == k] for k in lines)]
+    phrases = [p for p in resing.phrases_of(score) if any(p[0].start < b and p[-1].end > a for a, b in spans)]
+    return resample_poly(voice.render_song(phrases, score["duration"], steps=20, expressiveness=0.8), RATE // 300, voice.sample_rate // 300).astype("float32")
+
+
+def sing(task: str, name: str, score: dict, lines: Sequence[int], voice) -> None:
+    """lines を歌い、ほかのテイクと同じ形で置く。"""
+    import soundfile as sf
     import resing
     from f0_track import track
     from tune import off_by
-    into, mine = V3 / f"fs_{task}" / name, only(score, lines)
-    spans = [(min(n["start"] for n in ns), max(n["end"] for n in ns)) for ns in ([n for sec in mine["sections"] for n in sec["notes"] if n["line"] == k] for k in lines)]
-    phrases = [p for p in resing.phrases_of(score) if any(p[0].start < b and p[-1].end > a for a, b in spans)]
-    y = voice.render_song(phrases, score["duration"], steps=20, expressiveness=0.8)
-    y = resample_poly(y, RATE // 300, voice.sample_rate // 300).astype("float32")
+    into, mine, y = V3 / f"fs_{task}" / name, only(score, lines), render(score, lines, voice)
     sf.write(str(into / "voice.wav"), y, RATE, subtype="PCM_24")
     mixed = resing.mix_over(y, RATE, json.loads((V3 / f"cs_{task}" / "plan.json").read_text(encoding="utf-8"))["instrumental"], 3.0)
     sf.write(str(into / "vocal.wav"), mixed["vocal"].T, resing.MIX_SR, subtype="PCM_24")
@@ -71,11 +84,8 @@ def main() -> None:
                 (into / old).unlink(missing_ok=True)
             if lines:
                 if voice is None:
-                    from core.config import settings
-                    from diffsinger_engine import DiffSingerVoice
                     from sing_guide import reword
-                    voice = DiffSingerVoice(settings.diffsinger_voicebank_dir, settings.diffsinger_vocoder_path, stage_steps={"pitch": 20, "variance": 20})
-                    voice._load_dictionary()
+                    voice = singer()
                 reword(score, voice)
                 sing(a.task, into.name, score, lines, voice)
             (into / "score.json").write_text(json.dumps(only(score, lines), ensure_ascii=False, indent=1), encoding="utf-8")

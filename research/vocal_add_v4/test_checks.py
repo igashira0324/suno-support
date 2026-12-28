@@ -1,5 +1,6 @@
 """できを確かめる道具 (check_song.py・noise_check.py・phrase_check.py・judge.py・voice_sample.py) と、声の変換・取り出し (v3 の voice_swap.py・flash_fit.py) の確かめ。作り物の音を使う。数秒。  server/venv test_checks.py"""
 import contextlib
+import io
 import json
 import os
 import shutil
@@ -16,6 +17,7 @@ import soundfile as sf
 import buzz_check
 import check_song
 import choir_fill
+import choir_mend
 import comp
 import judge
 import noise_check
@@ -278,6 +280,58 @@ class ChoirWords(unittest.TestCase):
                 (folder / "score.json").write_text(json.dumps({"sections": [{"notes": [note(100, 1, 2), note(101, 3, 4), note(101, 4, 5)]}]}), encoding="utf-8")
                 (folder / "words.json").write_text(json.dumps({"file": "vocal.wav", "small": {"lines": [{"line": 100 + k, "want": "あいうえお", "err": e} for k, e in enumerate(errs)]}}), encoding="utf-8")
             self.assertEqual(check_song.other_words("x", ["flow_altoAv", "flow_altoBv", "voice_t0.65"]), ([(3, "flow_altoBv")], 4))
+
+
+class ChoirMend(unittest.TestCase):
+    """雑音を取る変換でぼやけた行だけを、変換し直した声に替える (曲 12 のソプラノ)。"""
+    SR = 8000
+
+    def voice(self, spans, size=0.5, seconds=8.0):
+        t = np.arange(int(seconds * self.SR)) / self.SR
+        return np.sin(2 * np.pi * 300 * t).astype(np.float32) * size * np.array([any(a <= x < b for a, b in spans) for x in t], np.float32)
+
+    def rows(self, *lines):
+        """{行: tune.off_by の形の 1 音}"""
+        return {k: [({"line": k}, a, b, 0.0)] for k, a, b in lines}
+
+    def test_lines_are_joined_only_where_the_voice_rests(self):
+        """101 と 102 のあいだは声が続くので、まとめて 1 つ。離れた 103 は、行の前後に少し足した所まで。"""
+        y = self.voice([(1.0, 1.9), (2.0, 4.0), (6.0, 7.0)])
+        found = choir_mend.blocks_of(self.rows((100, 1.0, 1.9), (101, 2.0, 3.0), (102, 3.0, 4.0), (103, 6.0, 7.0)), y, self.SR)
+        self.assertEqual([b.lines for b in found], [(100,), (101, 102), (103,)])
+        self.assertTrue(1.9 <= found[0].end == found[1].start <= 2.0)
+        self.assertAlmostEqual(found[2].start, 6.0 - choir_mend.EDGE)
+
+    def test_a_seam_has_to_be_quiet_in_both_voices(self):
+        """歌い直した声が、もとの声の切れ目をまたいで歌っているときは、そこでは切らない。"""
+        old, new = self.voice([(1.0, 1.9), (2.0, 3.0)]), self.voice([(1.0, 3.0)])
+        rows = self.rows((100, 1.0, 1.9), (101, 2.0, 3.0))
+        self.assertEqual([b.lines for b in choir_mend.blocks_of(rows, old, self.SR)], [(100,), (101,)])
+        self.assertEqual([b.lines for b in choir_mend.blocks_of(rows, np.maximum(np.abs(old), np.abs(new)), self.SR)], [(100, 101)])
+
+    def test_only_the_blurred_lines_change(self):
+        """渡す音の中での位置が合い、その行だけが替わり、大きさは前の声のまま。つなぎ目で段がつかない。"""
+        now, b = self.voice([(1, 2), (4, 5)]), choir_mend.Block(3.88, 5.12, (101,))
+        clip, begins = choir_mend.clip_of(now, self.SR, [choir_mend.Block(0.88, 2.12, (100,)), b])
+        self.assertAlmostEqual(begins[1], (1.24 + 2 * choir_mend.AROUND + choir_mend.GAP) + choir_mend.AROUND, places=3)
+        out = choir_mend.swapped(now, -0.6 * clip, self.SR, b, begins[1])
+        i, j = int(4.1 * self.SR), int(4.9 * self.SR)
+        np.testing.assert_allclose(out[i:j], -now[i:j], atol=0.01)
+        np.testing.assert_array_equal(out[:int(3.8 * self.SR)], now[:int(3.8 * self.SR)])
+        self.assertLess(np.abs(np.diff(out)).max(), 1.2 * np.abs(np.diff(now)).max())
+
+    def test_the_words_of_the_whole_block_count(self):
+        heard = {m: {"lines": [{"line": 101, "err": 1}, {"line": 102, "err": 2}, {"line": 103, "err": 9}]} for m in choir_mend.MODELS}
+        self.assertEqual(choir_mend.errors(heard, (101, 102)), 6)
+
+    def test_nothing_to_mend_ends_at_once(self):
+        """ぼやけた行が無ければ、GPU にも声にも触らず、記録だけを残す。"""
+        with tempfile.TemporaryDirectory() as t, mock.patch.object(choir_mend, "V3", Path(t)), mock.patch.object(sys, "argv", ["choir_mend.py", "x", "--rule", "flow"]), contextlib.redirect_stdout(io.StringIO()):
+            for v in choir_mend.VOICES:
+                (Path(t) / "fs_x" / f"flow_{v}v").mkdir(parents=True)
+                (Path(t) / "fs_x" / f"flow_{v}v" / "words.json").write_text(json.dumps({m: {"lines": [{"line": 100, "want": "あいうえお", "err": 1}]} for m in choir_mend.MODELS}), encoding="utf-8")
+            choir_mend.main()
+            self.assertEqual((Path(t) / "fs_x" / "flow_mend.json").read_text(encoding="utf-8"), "[]")
 
 
 class Pitch(unittest.TestCase):

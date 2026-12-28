@@ -317,6 +317,7 @@ def steps_of(task: str, version: int = DEFAULT_VERSION, chorus: bool = True, who
                  one(*(old("voice_swap.py", task, "--of", f"{rule}_{part}{x}t", "--like", VOICES / f"{part}.wav", "--out", f"{rule}_{part}{x}v", "--steps", 50) for part in ("alto", "soprano") for x in "AB"),
                      old("flash_words.py", task, *cleaned)),
                  (f"pick_{rule}",), tuple(sung_in / n / f for n in cleaned for f in ("vocal.wav", "words.json")), 6000),
+            Step(f"mend_{rule}", "はっきりしないコーラスの行を作り直す", "gpu", 0.5, one(py("choir_mend.py", task, "--rule", rule)), (f"clean_{rule}",), (sung_in / f"{rule}_mend.json",), 6000),
         ]
     own = f"{who}_{tail}" if who in DESIGNS else tail                                                # 作った声は、声の見本だけを替えて、標準の歌声と同じ工程を通す
     takes = [f"voice_base_vc_{own}_t{t}_g5_s{s}" for t in ("0.65", "0.72") for s in (1, 2, 3, 4)]
@@ -348,7 +349,7 @@ def steps_of(task: str, version: int = DEFAULT_VERSION, chorus: bool = True, who
     steps += [
         Step(f"mix_{name}", "音量を整えて混ぜる", "gpu", 1.0,                                               # 混ぜるのは CPU だが、声の高さを読むのは GPU のほうがずっと早い
              one(py("balance.py", task, "mix", "--score", lead, "--voice", voice, *(("--choir", rule) if chorus else ()), "--out", name, "--phrase", v.phrase)),
-             (ready,) + ((f"clean_{rule}",) if chorus else ()), (work / name / "render.wav", work / name / "balance.json"), 5000),
+             (ready,) + ((f"mend_{rule}",) if chorus else ()), (work / name / "render.wav", work / name / "balance.json"), 5000),
     ]
     if not band:
         return [*steps, Step(f"check_{name}", "できを確かめる", "cpu", 0.4, one(py("check_song.py", task, name, "--score", lead)), (f"mix_{name}",), (work / name / "check.json",))]

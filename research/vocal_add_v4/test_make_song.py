@@ -57,6 +57,13 @@ class Steps(Folder):
                 self.assertEqual([x for x in command if x.startswith("flow_") and x[-1].isdigit()], [f"flow_{part}_{x}" for x in ("1", "2", "3", "fill1", "fill2")])
         self.assertIn("flash_words.py", " ".join(by["clean_flow"].chains[0][-1]))                       # できたコーラスの言葉も、聞き取っておく
 
+    def test_blurred_choir_lines_are_mended_before_the_mix(self):
+        """雑音を取ったあとの声を直してから混ぜる。コーラスの無い曲には、この工程も無い。"""
+        by = {s.key: s for s in ms.steps_of("t", 6, who="pro")}
+        self.assertEqual(by["mend_flow"].needs, ("clean_flow",))
+        self.assertIn("mend_flow", by["mix_song_v6_pro"].needs)
+        self.assertFalse(any(s.key.startswith("mend") for s in ms.steps_of("t", 6, False)))
+
     def test_versions_share_the_common_steps(self):
         keys = lambda v: {s.key for s in ms.steps_of("t", v)}  # noqa: E731
         self.assertTrue({"split", "read", "plan", "choose", "choir_loose", "clean_loose"} <= keys(3) & keys(4))
