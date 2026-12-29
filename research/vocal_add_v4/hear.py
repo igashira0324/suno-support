@@ -158,6 +158,27 @@ def lead_of_audio(audio: Path, turn=None) -> Path:
     return made
 
 
+def torn(audio: Path, runs: list):
+    """同じ高さの短い音の続きで、音と音のあいだがどれだけ途切れているか (dB、まん中の値)。runs = lead_melody.tick_runs。測れる所が 30 に足りなければ None。
+
+    打ち直した音は、次の音の手前で一度弱くなる。のばした 1 つの音を採譜が細切れに読んだだけなら、そこに切れ目は無い。
+    キックのたびに全体が引っ込む曲でも、拍の頭で下がって戻るだけなので、両側より低い谷にはならない。分けた楽器の音でなく、伴奏そのもので測る (歌を作る前は、まだ分けていない)。"""
+    import librosa
+    import numpy as np
+    sr, hop, size = 22050, 128, 1024
+    power = np.abs(librosa.stft(librosa.load(str(audio), sr=sr, mono=True)[0], n_fft=size, hop_length=hop)) ** 2
+    level, found = {}, []
+    for pitch, notes in runs:
+        if pitch not in level:
+            tones = [round(float(librosa.midi_to_hz(pitch)) * h * size / sr) for h in (1, 2, 3, 4)]
+            level[pitch] = 10 * np.log10(sum(power[k - 1:k + 2].sum(0) for k in tones if 0 < k < 420) + 1e-9)
+        for (_, end), (start, _) in zip(notes, notes[1:]):
+            near = lambda a, b: level[pitch][round((start + a) * sr / hop):round((start + b) * sr / hop)]  # noqa: E731, B023
+            if start > 0.1 and start - end < 0.05 and len(near(0.07, 0.11)) > 4:       # 採譜で、あいだを空けずに続く音だけ (長い音にまとめる所と同じ)
+                found.append(min(near(-0.09, -0.05).mean(), near(0.07, 0.11).mean()) - near(-0.04, 0.06).min())
+    return float(np.median(found)) if len(found) >= 30 else None
+
+
 def carriers(task: str, lead: list) -> dict:
     """主旋律を弾いている楽器を探す。返すのは {名前: (波形, 主旋律の音のうち、その楽器が本当に弾き始めた割合)}。3 つの楽器を足した音も候補に入れる。
 

@@ -29,8 +29,8 @@ V3 = HERE.parent / "vocal_add_v3" / "work"
 KNOWN = HERE / "work" / "_references.json"
 AT_ONCE = 3                                       # 同時に動かす数。これより増やすと、ほかの作業の邪魔になる
 MOVED = 1.5                       # 区間の始まりが、これ (拍) までずれても、曲の同じ所とみる (拍の読み方を直した曲 8・9 で 1 拍)
-TESTS = ("test_follow_lead", "test_lead_fix", "test_lead_look", "test_expression", "test_make_song", "test_song_key", "test_band", "test_checks", "test_hear", "test_sing_voicevox", "test_sing_koshirazu", "test_publish_check", "test_ledger",
-         "server/test_lyrics_ja", "server/test_beats", "server/test_song_map", "server/test_lead_placement", "server/test_overlay", "server/test_song_vocal")
+TESTS = ("test_follow_lead", "test_lead_fix", "test_lead_look", "test_expression", "test_make_song", "test_song_key", "test_band", "test_checks", "test_hear", "test_sing_voicevox", "test_sing_koshirazu", "test_publish_check", "test_ledger", "test_mix_engineer", "test_mix_desk", "test_utau_link", "test_line_up", "test_time_ear",
+         "server/test_lyrics_ja", "server/test_beats", "server/test_song_map", "server/test_lead_placement", "server/test_overlay", "server/test_song_vocal", "server/test_song_mix", "server/test_song_desk", "server/test_song_score")
 ENV = {**os.environ, "PYTHONUTF8": "1", "PYTHONWARNINGS": "ignore", "CUDA_VISIBLE_DEVICES": "-1", "OMP_NUM_THREADS": "2"}
 
 

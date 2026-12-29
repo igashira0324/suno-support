@@ -194,6 +194,26 @@ DiffSinger の版は、small をテイク選びに使ったので、公平な数
 - **足すトラック**（弦など、lego で何もない所から）は、種によって歌をそのまま写すことがある。使う前に、歌に似ていないか、和音に乗っているかを確かめる。
 - turbo モデルは速いが、低音が 2〜5 dB 増え、高音が 1〜4 dB 減って、伴奏の音色が変わる。
 
+### DAW・歌声合成ソフトと AI（2026-12-29 の調べ）
+
+利用者の問い: DAW や VOCALOID のような専用ソフトと AI を組み合わせると、インスト + 歌は、もっと自然になるか。
+答え: **なる。効くのは、おもに混ぜ方。** 歌声合成ソフトにあたるもの（コシラズ = DiffSinger）は、もう使っている。足りなかったのは、伴奏と歌をなじませる仕上げと、人が 1 音ずつ直せる入り口だった。
+
+| 調べたもの | どんなものか | 決めたこと |
+|---|---|---|
+| REAPER + [twelvetake-reaper-mcp](https://github.com/TwelveTake-Studios/reaper-mcp)・[bonfire-systems/reaper-mcp](https://github.com/bonfire-systems/reaper-mcp) | AI エージェントが DAW を動かす。つなぐ部品は MIT。REAPER 本体は OSS でなく、60 日を過ぎたら有料（個人 60 ドル） | 入れていない。動かすたびに AI エージェントが要るので、「アプリだけで作れる」に合わない。**考え方のうち足りなかったものは、自分たちの「ミキサー」として作った**（下） |
+| Ardour + [ardour-mcp](https://github.com/raibid-entertainment/ardour-mcp) | OSS の DAW につなぐ、見つかった中でただ 1 つの部品 | 入れない。Ardour の Windows 版は配布が有料で、つなぐ部品も 1 年以上止まっている |
+| [MixAgent](https://arxiv.org/abs/2610.29093)（Sony、2026-10） | AI に計画・調整・測定・直しをくり返させるミックスの研究。コードは公開されていない | 進め方だけを取り入れた: 先に計画を立てる、1 トラックずつ → まとまり → 全体の順、数字で測って外れた所だけを直す、3 回ほどで止める。音を聴く AI に感想を言わせて直すと、かえって悪くなるという結果も出ていたので、数字で直す |
+| [MixJudge](https://github.com/jasonho610/mixjudge-esntl)（2026-10） | 伴奏・歌・混ぜたものを聴いて、11 種類の失敗を見つける小さなモデル。コードは MIT、重みは非商用 | 入れていない（ダウンロードは約 2.6 GB）。自分たちの物差し（`mix_ear.py`）と別の「耳」として、あとから足せる |
+| StemFX・MEGAMI・LLM2Fx-Tools | 手本の曲の効果を写す、または効果の設定を AI が書く | 入れない。伴奏と歌の釣り合いを見るものではない |
+| [OpenUtau](https://github.com/openutau/OpenUtau) | VOCALOID にあたる OSS（MIT）。手元に入っていたが、しくみとつながっていなかった | **つないだ**（`utau_link.py`） |
+| [utauMCP](https://github.com/SCPgamerscp/utauMCP)、ACE Studio・Synthesizer V の MCP | AI エージェントが歌声合成ソフトを動かす | 入れない。utauMCP はライセンスの記載が無く、歌を書き出せない。あとの 2 つは有料のソフトが要る |
+| [DAWproject](https://github.com/bitwig/dawproject) | DAW どうしで曲を渡す形 | まだ書き出さない。トラックごとの WAV なら、どの DAW でも開ける |
+
+そこで、混ぜ方は自分たちで作り（`mix_engineer.py`。利用者が聴き比べて選び、標準の仕上げになった）、楽譜の直しは OpenUtau をつないだ。
+続けて「REAPER の概念を取り込んで、自力で実装できるか」と聞かれ、AI ミックスに足りなかった 4 つ（聴きながら動かす・1 行ずつ手で動かす・いつでも元に戻せる・歌い直しの候補から耳で選ぶ）を、アプリの「ミキサー」として作った（`mix_desk.py`・`mix_takes.py`、画面は `src/features/song-vocal/mixer/`）。
+使い方と目標の決め方は [HARNESS.md](HARNESS.md) の 2 にある。
+
 ## 使っている声の決まり
 
 - ACE Music v1 Flash: 年商 50 万ドル以下なら商用可（Community License 第 4 条）。製品に載せるときは表記とリンクが要る。曲を作るサービスとして他人に使わせるなら、別の契約が要る

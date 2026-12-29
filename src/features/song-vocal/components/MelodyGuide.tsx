@@ -4,11 +4,13 @@ import { toApiUrl } from '../../../api/client';
 import { clock } from '../../../clock';
 import { CopyButton } from '../../results/components/sub/CopyButton';
 import { MelodyCounts } from '../types';
+import { HoldChoice } from './HoldChoice';
 
 interface MelodyGuideProps {
     source: File | string | null;                             // 伴奏。替わったら、出してある数は古い
     disabled?: boolean;
     onAsk: () => Promise<MelodyCounts>;
+    onHold: (on: boolean) => Promise<void>;                   // 同じ高さの続きを、長い音として読むかを替える
 }
 
 const LEAD_SECONDS = 2;             // 押した所の少し前から聴かせる
@@ -21,7 +23,7 @@ const asText = (counts: MelodyCounts) => [
 ].join('\n');
 
 /** 歌詞を書く前の目安。主旋律の音の数を 1 行ぶんずつ並べる。 */
-export const MelodyGuide: React.FC<MelodyGuideProps> = ({ source, disabled = false, onAsk }) => {
+export const MelodyGuide: React.FC<MelodyGuideProps> = ({ source, disabled = false, onAsk, onHold }) => {
     const [shown, setShown] = useState<{ counts?: MelodyCounts; error?: string; source: File | string | null } | null>(null);
     const [isBusy, setIsBusy] = useState(false);
     const audio = useRef<HTMLAudioElement>(null);
@@ -61,6 +63,7 @@ export const MelodyGuide: React.FC<MelodyGuideProps> = ({ source, disabled = fal
                         下の「フレーズ」は、旋律の切れ目で分けた音の数です。小節の前から入る曲や、行の途中で切れる曲では、こちらの数に合わせると、言葉の切れ目が旋律とそろいます（1 行に 2 つ入れるなら、あいだに空白）。
                     </p>
                     {counts.notice && <p className="text-amber-300 leading-relaxed">{counts.notice}</p>}
+                    {counts.hold && <HoldChoice hold={counts.hold} disabled={disabled} onListen={listen} onChange={async on => { await onHold(on); await ask(); }} />}
                     <audio ref={audio} controls preload="metadata" src={toApiUrl(counts.audio_url)} aria-label="伴奏の試聴" className="w-full h-8" />
                     <ul className="space-y-1">
                         {counts.parts.map(part => (

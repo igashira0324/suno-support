@@ -383,6 +383,41 @@ class Buzz(unittest.TestCase):
         self.assertEqual(line("voice_zundamon", True), check_song.BUZZ_CHARACTER)
 
 
+class OnTheBeat(unittest.TestCase):
+    """声の歌い始めが拍に乗っているか (check_song.in_time)。"""
+    LEAD = {"off": 0.02, "notes": 300, "clear": 1.0, "worst": []}
+
+    def rows(self, voices: dict, late: tuple = (), **more) -> list:
+        import time_ear
+        with mock.patch.object(time_ear, "study", return_value={"voices": voices, "late": list(late), "words": 85, **more}):
+            return check_song.in_time("曲", "best", Path("無い.json"))
+
+    def test_a_loose_choir_is_found_and_said_where(self):
+        loose = {"off": 0.57, "notes": 200, "clear": 1.0, "worst": [[50.1, "こ", 62]]}
+        tight = {"off": 0.05, "notes": 200, "clear": 1.0, "worst": [[70.0, "の", 31]]}
+        bad, = self.rows({"lead": self.LEAD, "alto A": loose, "soprano A": loose})
+        self.assertEqual((bad["key"], bad["ok"]), ("timing", False))
+        self.assertIn("コーラス 57%", bad["said"])
+        self.assertEqual(len(bad["where"]), 2)
+        self.assertIn("「こ」 +62 ミリ秒", bad["where"][0])
+        good, = self.rows({"lead": self.LEAD, "alto A": tight, "soprano A": tight})
+        self.assertEqual((good["ok"], good["where"]), (True, []))
+
+    def test_a_misread_beat_is_found_and_said_where(self):
+        bad, _ = self.rows({"lead": self.LEAD}, beats=244, misread=[60.0 + 0.47 * k for k in range(80)] + [120.0 + 0.47 * k for k in range(34)])
+        self.assertEqual((bad["key"], bad["ok"], bad["where"]), ("grid", False, ["1:00〜1:37", "2:00〜2:15"]))
+        good, _ = self.rows({"lead": self.LEAD}, beats=391, misread=[159.5, 159.8, 160.1])
+        self.assertTrue(good["ok"])
+
+    def test_old_songs_and_late_words_do_not_fail(self):
+        """前の作り方の曲には、コーラスの物差しが無い。遅れて入る言葉は、書くだけ。"""
+        only, = self.rows({"lead": self.LEAD}, late=((50.1, "この", 1),))
+        self.assertTrue(only["ok"])
+        self.assertNotIn("コーラス", only["said"])
+        self.assertIn("1 / 85", only["said"])
+        self.assertEqual(self.rows({}), [])
+
+
 class Sample(unittest.TestCase):
     def test_clean_and_correct_lines_from_the_low_side(self):
         rows = [(70, 0, 5, -18, 0), (62, 5, 10, -3, 0), (63, 10, 15, -17, 2), (64, 15, 20, -16, 0), (66, 20, 25, -15, 0)]

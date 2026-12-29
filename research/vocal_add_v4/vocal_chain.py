@@ -71,7 +71,8 @@ def chain(voice: np.ndarray, tempo: float, density: float = 0.7, air: float = 0.
     level = loud(voice)
     x = Pedalboard([HighpassFilter(100), PeakFilter(280, -1.5, 0.9), PeakFilter(3200, 1.0, 0.7), HighShelfFilter(11000, air)])(voice.astype(np.float32), SR)
     said = {}
-    x, said["shine"] = shine(x, most=bright)
+    if bright > 0:                                                                        # 0 なら、明るさは呼ぶ側 (mix_engineer.py) が決める
+        x, said["shine"] = shine(x, most=bright)
     middle = float(np.percentile((lambda e: e[e > e.max() - 30])(envelope(x, 0.01, 0.08)), 50))              # 歌っているときの、ふだんの大きさ
     if density > 0:
         x, cut = squeeze(x, x, middle - 1.0, 1 + 3 * density, 0.004, 0.07)                                  # 速い段

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import numpy as np
 
-from lead_look import FPS, HIGH, LOW, STEMS, beside, draw_beats, leaps, share, strongest
+from lead_look import FPS, HIGH, LOW, STEMS, beside, draw, draw_beats, leaps, share, strongest
 
 
 def sounding(*rows, seconds: float = 4.0) -> np.ndarray:
@@ -51,6 +51,7 @@ class LeadLookTest(unittest.TestCase):
             for k in STEMS:
                 sf.write(f"{folder}/{k}.wav", (0.1 * np.sin(2 * np.pi * 440 * t)).astype(np.float32), 22050)
             draw_beats(Path(folder), [(0.5, 1.0, 69), (2.5, 3.0, 69)], [{"start": 0.5, "end": 1.0, "pitch": 57, "kana": "ら"}], 120, 0.5, [0, 1], Path(folder) / "out" / "x.png", long=1)
+            draw(Path(folder), [(0.5, 1.0, 69.0), (2.5, 3.0, 71.0)], [(0.0, 4.0)], Path(folder) / "out" / "y.png")          # 採譜の高さは、小数で読まれる
             self.assertGreater((Path(folder) / "out" / "x.png").stat().st_size, 5000)
 
 

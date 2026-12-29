@@ -2,10 +2,12 @@
 import sys
 import unittest
 from typing import Optional
+from unittest import mock
 
 import numpy as np
 
-from follow_lead import EASY, RULES, SAFE, V3, Grid, agree, answers, as_played, blocks_of, breaths, bridged, clock, corrected, folded, gentle, inhaled, landing, level_out, matched, place, registers, ring, rounds, same_keys, same_songs, settle, spread, stays, syllables, winded
+import follow_lead
+from follow_lead import EASY, RULES, SAFE, V3, Grid, agree, answers, as_played, blocks_of, breaths, bridged, clock, corrected, folded, gentle, graced, inhaled, landing, level_out, matched, place, registers, ring, rounds, same_keys, same_songs, settle, spread, stays, syllables, winded
 from harmony import second_voice
 from piano_level import HIGH, LOW, Sound
 
@@ -503,6 +505,43 @@ class Flow(unittest.TestCase):
             self.assertEqual(rests(got), added, words)
             self.assertIsNone(winded(units, got, self.SLOWLY))
             self.assertIsNone(winded(units, put(units)[1], self.FAST))                              # 速い曲なら、同じ形の行に息継ぎは要らない
+
+    DANCE = 60 / 128 / 4                                                      # 128 BPM の 16 分 (秒)
+
+    def dance(self, notes: tuple, new: bool = True, words: str = "さかなは|あさ|みる|", pause: int = 4) -> list:
+        """ダンス曲の旋律に、空白で分けた 2 つの言葉の行を置く。返すのは文字の始まり。new = 前打音と、遅れた入り、早い入りの決まりを使うか"""
+        one, starts, at = {}, [], 0
+        for n, q in notes:
+            starts.append(at)
+            one.update({u: q for u in range(at, at + n)})
+            at += n
+        row = {**line(words.replace("|", ""), words), "pauses": [pause]}
+        with mock.patch.object(follow_lead, "LATE", follow_lead.LATE if new else 0.0), mock.patch.object(follow_lead, "AHEAD", follow_lead.AHEAD if new else 0.12):
+            got = settle(syllables([row], True), one, graced(one, set(starts), self.DANCE) if new else set(starts), [0], 0, at, at, False, False, RULES["flow"], breaths([0], at, self.DANCE, True), unit=self.DANCE)[1]
+        return [a for a, _ in got]
+
+    def test_the_second_word_does_not_come_in_late(self):
+        """サビの節回しが、拍の上の短い音から、弱い 16 分の長い音へすべる (曲 15)。短い音に 1 文字は乗らないので、そこで息を継いで、2 つ目の言葉を 16 分 1 つ遅れて始めていた。
+        どの行もそうなので、音程は合っているのに、「なんかずれている」「音痴に聞こえる」と言われた。"""
+        tune = ((2, 72), (2, 74), (2, 76), (2, 74), (4, 72), (1, 74), (3, 76), (4, 74), (4, 72), (8, 71))
+        self.assertEqual(self.dance(tune, new=False), [0, 2, 4, 6, 13, 16, 20, 24])
+        self.assertEqual(self.dance(tune), [0, 2, 4, 6, 12, 16, 20, 24])
+
+    def test_no_word_moves_on_before_the_tune_does(self):
+        """同じ高さの付点 8 分が 2 つ続く節回し (曲 17)。2 つ目の文字を、8 分の位置に均して、楽器より 16 分 1 つ早く歌っていた。ほとんどの行にあったので、リズムが合っていないように聞こえる。"""
+        tune = ((2, 68), (2, 67), (2, 67), (2, 63), (2, 63), (3, 60), (3, 60), (2, 58), (2, 68), (2, 68), (2, 68), (2, 68), (3, 63), (3, 65))
+        heads = [sum(n for n, _ in tune[:k]) for k in range(len(tune))]
+        words = {"words": "みあげたそらの|あおさだけが|", "pause": 6}
+        self.assertEqual(set(self.dance(tune, new=False, **words)) - set(heads), {28})                # 次の音 (29) の 16 分前
+        self.assertEqual(self.dance(tune, **words), heads[:13])
+
+    def test_a_grace_note_is_one_note_with_the_next(self):
+        one = {**dict.fromkeys(range(0, 10), 72), 10: 74, **dict.fromkeys(range(11, 16), 76)}
+        self.assertEqual(graced(one, {0, 10, 11}, self.DANCE), {0, 10})
+        self.assertEqual(graced(one, {0, 10, 11}, 0.18), {0, 10, 11})                                # ゆっくりした曲の 16 分には、1 文字が乗る
+        self.assertEqual(graced(one, {0, 10, 11, 12}, self.DANCE), {0, 10, 11, 12})                  # 16 分が続く、速い節回し
+        self.assertEqual(graced({**one, **dict.fromkeys(range(11, 16), 81)}, {0, 10, 11}, self.DANCE), {0, 10, 11})      # 遠くへ跳ぶのは、すべりではない
+        self.assertEqual(graced(one, {0, 9, 10}, self.DANCE), {0, 9, 10})                            # 弱い 16 分から拍へ入る、ふつうの弱起
 
     def test_the_last_syllable_waits_through_a_pickup(self):
         """行の終わりぎわに一瞬だけ動く音へは、ついていかない。長く動くなら、ついていく。"""

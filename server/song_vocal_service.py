@@ -3,11 +3,12 @@
 作り方の本体は research/vocal_add_v4/make_song.py で、コマンドから使うのと同じもの。ここは、アプリの仕事の一覧 (進み具合・中止)・
 GPU の順番待ち・できた曲の一覧につなぐだけ。どの版を標準にするかも make_song.DEFAULT_VERSION で決まる。
 
-4 分の曲で 30 分ほどかかる。GPU の順番は工程ごとに取るので、あいだにほかの GPU の仕事が入れる。止まっても、済んだ工程の続きから始められる。
+4 分の曲で 30〜40 分かかる。GPU の順番は工程ごとに取るので、あいだにほかの GPU の仕事が入れる。止まっても、済んだ工程の続きから始められる。
 """
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import logging
 import re
@@ -23,7 +24,7 @@ from typing import Any, Callable, Dict, List, Optional
 from core.config import settings
 from core.jobs import WAITING, GpuBusy, finish, gpu_slot, is_cancelled, raise_if_cancelled
 from core.state import TERMINAL_STATUSES, tasks
-from lead_melody import notices
+from lead_melody import MANY, notices, tick_runs, ticks
 from lead_placement import CannotPlace, lead_in, map_of, melody, preview
 from song_map import finely
 
@@ -33,6 +34,7 @@ for folder in (PIPELINE, PIPELINE.parent / "vocal_add_v3"):
         sys.path.append(str(folder))
 import gpu_turn  # noqa: E402
 import hear  # noqa: E402
+import lead_fix  # noqa: E402
 import make_song  # noqa: E402
 import song_key  # noqa: E402
 
@@ -65,16 +67,20 @@ def bands() -> List[Dict[str, Any]]:
 NO_ROOM = f"{WAITING}。空いたら自動で続けます。ほかのプログラムが、GPU のメモリーを使っています"
 
 
-def song_name(instrumental: Path, lyrics: str, caption: str, key: int = 0) -> str:
-    """同じ伴奏と歌詞とキーなら、同じ名前。別の版を頼んだとき、共通の工程をやり直さずに済む。"""
+def song_name(instrumental: Path, lyrics: str, caption: str, key: int = 0, method: int = 0, held: bool = False) -> str:
+    """同じ伴奏と歌詞とキーなら、同じ名前。別の版を頼んだとき、共通の工程をやり直さずに済む。method = 前に作った曲を、新しい作り方で作り直すときの、作り方の版。"""
     digest = hashlib.sha1(instrumental.read_bytes())
-    digest.update("\0".join((lyrics.strip(), caption.strip(), *([f"{key:+d}"] if key else []))).encode("utf-8"))
+    digest.update("\0".join((lyrics.strip(), caption.strip(), *([f"{key:+d}"] if key else []), *([f"method {method}"] if method else []), *(["held"] if held else []))).encode("utf-8"))
     return "sv_" + digest.hexdigest()[:12]
 
 
 def prepare(instrumental: Path, lyrics: str, caption: str = "", title: str = "", key: int = 0) -> str:
-    """曲の元を作業フォルダに置く。伴奏も写しておくので、アップロードしたファイルが消えても続きから作れる。"""
-    name = song_name(instrumental, lyrics, caption, key)
+    """曲の元を作業フォルダに置く。伴奏も写しておくので、アップロードしたファイルが消えても続きから作れる。
+    前に同じ曲を、古い作り方で作ってあれば、新しい曲として作る (前の曲は残る)。"""
+    held = is_held(instrumental)                          # 主旋律の読み方を替えたら、別の曲
+    name, of = song_name(instrumental, lyrics, caption, key, held=held), ""
+    if make_song.source_file(name).exists() and make_song.method_of(name) < make_song.METHOD:
+        name, of = song_name(instrumental, lyrics, caption, key, make_song.METHOD, held), name
     folder = make_song.source_file(name).parent
     kept = folder / f"instrumental{instrumental.suffix.lower()}"
     if not kept.exists():
@@ -84,6 +90,8 @@ def prepare(instrumental: Path, lyrics: str, caption: str = "", title: str = "",
         part.replace(kept)
     known = make_song.read(make_song.source_file(name)).get("title", "") if make_song.source_file(name).exists() else ""
     make_song.set_source(name, kept, lyrics, caption, title.strip() or known or instrumental.stem, key)
+    if of:
+        make_song.write(make_song.source_file(name), {**make_song.read(make_song.source_file(name)), "of": of})
     return name
 
 
@@ -118,6 +126,43 @@ def lead_of(instrumental: Path) -> Optional[list]:
             return None
 
 
+def is_held(instrumental: Path) -> bool:
+    """同じ高さの短い音の続きを、1 つの長い音にまとめて読むことにしてあるか。"""
+    return hear.lead_heard(instrumental).with_name(lead_fix.APART).exists()
+
+
+def hold(instrumental: Path, on: bool) -> bool:
+    """主旋律の読み方を替える。同じ伴奏から、このあと作る歌に効く (前に作った歌は変わらない)。まだ採譜していなければ False。"""
+    lab = hear.lead_heard(instrumental)
+    if lab.exists():
+        lead_fix.hold(lab, on)
+    return lab.exists()
+
+
+WHOLE, TORN = 1.0, 4.0                               # 音と音のあいだの途切れ (dB)。これより小さければのばした音、大きければ打ち直した音の見込み
+
+
+@functools.lru_cache(maxsize=32)
+def _torn(audio: Path, lab: Path, stamp: int) -> Optional[float]:
+    return hear.torn(audio, tick_runs(lab))
+
+
+def held_notes(instrumental: Path) -> Optional[Dict[str, Any]]:
+    """画面で選んでもらうこと: 長い音にまとめて読んでいるか (on)、聴いて確かめる所 (at、秒)、測った見込み (seems)。まとめてもいず、疑わしい所も無ければ None。"""
+    lab = hear.lead_heard(instrumental)
+    share, at = ticks(lab) if lab.exists() else (0.0, [])
+    if is_held(instrumental):
+        return {"on": True, "at": [], "seems": ""}
+    if share < MANY:
+        return None
+    try:
+        gap = _torn(instrumental, lab, lab.stat().st_mtime_ns)
+    except Exception as error:                            # 見込みは参考。測れなくても、聴いて決められる
+        logger.warning("音の途切れを測れませんでした: %s", error)
+        gap = None
+    return {"on": False, "at": at, "seems": "" if gap is None or WHOLE <= gap <= TORN else "one" if gap < WHOLE else "many"}
+
+
 def look(instrumental: Path, ask: Callable[..., Dict[str, Any]]) -> Dict[str, Any]:
     """伴奏と主旋律を読んで、ask(曲の地図, 主旋律) の答えに、曲の長さ・速さ・知らせを添える。"""
     lead = lead_of(instrumental) if map_of(instrumental) else None
@@ -126,7 +171,7 @@ def look(instrumental: Path, ask: Callable[..., Dict[str, Any]]) -> Dict[str, An
         found = ask(song, lead)
     except CannotPlace as problem:                    # 歌の入った音源で断るときは、そのことも知らせる
         raise CannotPlace(" ".join(filter(None, (f"{problem}。", notice)))) from None
-    return {**found, "duration": round(song.duration, 2), "bpm": round(song.tempo * finely(song, lead)), "notice": notice}
+    return {**found, "duration": round(song.duration, 2), "bpm": round(song.tempo * finely(song, lead)), "notice": notice, "hold": held_notes(instrumental)}
 
 
 def where(instrumental: Path, lyrics: str) -> Dict[str, Any]:
@@ -154,12 +199,12 @@ def running(name: Optional[str] = None) -> Optional[str]:
     return next((i for i, t in list(tasks.items()) if t.get("type") == TASK_TYPE and t.get("status") not in TERMINAL_STATUSES and name in (None, t.get("song"))), None)
 
 
-def new_task(task_id: str, name: str, version: int, chorus: bool, singer: str = "", band: str = "") -> None:
-    """仕事の一覧に載せる。同じ仕組みを 2 つ同時に動かすと互いに遅くなるので、1 つずつ。"""
+def new_task(task_id: str, name: str, version: int, chorus: bool, singer: str = "", band: str = "", mixing: bool = False) -> None:
+    """仕事の一覧に載せる。同じ仕組みを 2 つ同時に動かすと互いに遅くなるので、1 つずつ。mixing = できた歌の混ぜ直し (song_mix_service.py)"""
     with _starting:
         if running():
             raise RuntimeError("いま、別の歌付与を作っています。終わってから始めてください")
-        tasks[task_id] = {"status": "processing", "type": TASK_TYPE, "progress": 0, "stage": "準備中", "song": name, "title": title_of(name), "version": version, "chorus": chorus, "singer": singer, "band": band}
+        tasks[task_id] = {"status": "processing", "type": TASK_TYPE, "progress": 0, "stage": "準備中", "song": name, "title": title_of(name), "version": version, "chorus": chorus, "singer": singer, "band": band, "mixing": mixing}
 
 
 @contextmanager
@@ -222,6 +267,8 @@ def run(task_id: str, name: str, version: int, chorus: bool, singer: str = "", b
         finally:
             over.set()
         entry["stage"] = "音源を書き出しています"
+        if runner.missed:                                 # AI ミックスだけができなかった
+            entry["missed"] = f"{runner.missed}\nもとの仕上げの曲はできています。曲のカードの「AI ミックスで仕上げる」で、もう一度試せます"
         make_song.export(name, version, chorus, singer, band)
         finish(task_id, "completed", progress=100, stage="完了", minutes_left=0, result=result_of(name, version, chorus, singer, band))
     except (make_song.Stopped, InterruptedError):
@@ -258,9 +305,20 @@ def result_of(name: str, version: int, chorus: bool, singer: str = "", band: str
             "audio_url": web(files["mix"]), "vocals_url": web(files["vocals"]), "wav_url": web(files["wav"]) if files["wav"].exists() else None}
 
 
+def why_anew(name: str) -> str:
+    """作り直すと良くなると分かっている、前の作り方の曲なら、そのわけ。検査が残した記録 (time_ear.beat_check) を読むだけで、ここでは測らない。"""
+    try:
+        found = make_song.read(make_song.source_file(name).with_name("beat.json"))
+    except (OSError, ValueError):
+        return ""
+    if make_song.method_of(name) >= make_song.METHOD or not found.get("wrong"):
+        return ""
+    return f"歌を置いた拍の {len(found['misread']) / found['beats']:.0%} が、伴奏の拍とずれています。拍の読み取りは、そのあとで直しました"
+
+
 def songs(limit: int = 30) -> List[Dict[str, Any]]:
-    """これまでに作った曲 (新しい順) と、途中で止まっている曲。"""
-    out = []
+    """これまでに作った曲 (新しい順) と、途中で止まっている曲。anew = 作り直しをすすめるわけ (要らない曲と、もう作り直した曲は空)。"""
+    out, remade = [], set()
     for folder in (make_song.HERE / "work").glob("sv_*"):
         if not NAME.fullmatch(folder.name) or not make_song.source_file(folder.name).exists():
             continue
@@ -276,8 +334,9 @@ def songs(limit: int = 30) -> List[Dict[str, Any]]:
         if not made and not open_:
             continue
         given = make_song.read(make_song.source_file(folder.name))
-        out.append({"song": folder.name, "title": given.get("title") or folder.name, "lyrics": given["lyrics"], "caption": given.get("caption", ""), "instrumental": given.get("original") or given["instrumental"], "key": given.get("key", 0),
+        remade.add(given.get("of", ""))
+        out.append({"song": folder.name, "anew": why_anew(folder.name), "title": given.get("title") or folder.name, "lyrics": given["lyrics"], "caption": given.get("caption", ""), "instrumental": given.get("original") or given["instrumental"], "key": given.get("key", 0),
                     "versions": sorted(made, key=lambda r: r["made_at"], reverse=True), "unfinished": open_, "task_id": running(folder.name),
                     "touched": max([r["made_at"] for r in made] + ([(folder / "_steps" / make_song.WANTED).stat().st_mtime] if wanted else []))})
-    return sorted(out, key=lambda s: s["touched"], reverse=True)[:limit]
+    return [{**s, "anew": "" if s["song"] in remade else s["anew"]} for s in sorted(out, key=lambda s: s["touched"], reverse=True)[:limit]]
 

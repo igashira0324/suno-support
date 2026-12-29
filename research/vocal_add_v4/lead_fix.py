@@ -1,12 +1,15 @@
 """採譜が、伴奏の刻みを主旋律に混ぜて読んだ所を直す。
 
   server/venv lead_fix.py input/曲.mp3 --in 36.7 60.1 --in 70.0 93.4        直して残す
+  server/venv lead_fix.py input/曲.mp3 --hold 32.0 77.0                     同じ高さの短い音の続きを、1 つの長い音にまとめる
   server/venv lead_fix.py input/曲.mp3 --in … --lift 34.0 34.9              あわせて、その範囲の音を 1 オクターブ上げる
   server/venv lead_fix.py input/曲.mp3 --with 読み直し.txt                   その範囲を、書いた旋律に置きかえる
   server/venv lead_fix.py input/曲.mp3 --undo                               はじめの採譜に戻す
 
 長い音をゆっくり弾く旋律の下で、別の楽器が短い音を刻んでいると、採譜は「旋律の音 (短く切れる) + 刻みの音がいくつか」と読む。そのまま歌うと、原曲に無い動きになる。
 示した範囲だけ、短い音 (SHORT 秒より短い) の続きを、はじめの 1 音にまとめて、次の長い音まで伸ばす。長い音と、範囲の外は変えない。
+--hold は、長い音が、拍ごとに引っ込む曲 (キックのたびに、ほかの音を下げる EDM) に使う。引っ込むたびに弾き直したと読まれ、1 つの音が 8 分音符 5 つになる。まとめるのは、
+  同じ高さの短い音が 3 つ以上、すき間なく続く所だけ。高さの違う短い音は、旋律なので残す (--in は、高さが違っても短ければ、前の音にまとめる)。
 --lift は、低い音が 1 つだけあるせいで、その行がまるごと 1 オクターブ高い所へ移されるときに使う (その 1 音だけを近い高さで歌う。検査はオクターブ違いを同じ高さと数える)。
 --drop は逆に 1 オクターブ下げる。旋律を重ねて弾く高い弦を、1 音だけ拾った所に使う (その音のせいで、行がまるごと低く沈む)。
 --cut は音を外す。旋律が始まる前の分散和音に、歌い出しが乗ってしまうときに使う (旋律の音は外さないこと)。
@@ -20,6 +23,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import re
 import shutil
 from pathlib import Path
@@ -27,7 +31,9 @@ from typing import List, Sequence, Tuple
 
 Row = Tuple[float, float, str]          # 始まり秒、終わり秒、残りの欄 (高さ・だれの音か)
 SHORT = 0.3                             # これより短い音を、刻みの候補とみなす (秒)
+TICK, GAP, LEAST = 0.35, 0.05, 3        # --hold でまとめる続き: これより短い音 (秒。server/lead_melody.SHORT と同じ) が、これより狭いすき間 (秒) で、この数以上
 KEPT = "melody_full.heard.lab"          # はじめの採譜の控え
+APART = "melody_full.apart.lab"         # 続きを長い音にまとめる前の採譜 (hold)。これがあるあいだは、まとめたほうを使っている
 SCALE = "C D EF G A B"                    # 文字の位置が、ドからの半音の数
 NAME = re.compile(r"([A-G])(#|b|)(\d)")
 
@@ -45,6 +51,22 @@ def merged(rows: Sequence[Row], places: Sequence[Tuple[float, float]], short: fl
         else:
             out[-1] = (out[-1][0], end, out[-1][2])
         held = brief
+    return out
+
+
+def joined(rows: Sequence[Row], places: Sequence[Tuple[float, float]]) -> List[Row]:
+    """places の中で、同じ高さの短い音が続く所を、1 つの長い音にする。"""
+    out: List[Row] = []
+    run: List[Row] = []
+    for row in [*rows, None]:
+        tick = row is not None and row[1] - row[0] < TICK and any(a <= row[0] < b for a, b in places)
+        if run and not (tick and row[2] == run[-1][2] and row[0] - run[-1][1] < GAP):
+            out += [(run[0][0], run[-1][1], run[0][2])] if len(run) >= LEAST else run
+            run = []
+        if tick:
+            run.append(row)
+        elif row is not None:
+            out.append(row)
     return out
 
 
@@ -117,11 +139,29 @@ def read(lab: Path) -> List[Row]:
     return [(float(a), float(b), rest) for a, b, rest in rows]
 
 
+def write(lab: Path, rows: Sequence[Row]) -> None:
+    part = lab.with_name(lab.name + ".part")
+    part.write_text("".join(f"{s}\t{e}\t{rest}\n" for s, e, rest in rows), encoding="utf-8", newline="\n")
+    part.replace(lab)
+
+
+def hold(lab: Path, on: bool) -> None:
+    """曲のぜんぶで、同じ高さの短い音の続きを長い音にまとめる (on)、まとめる前に戻す (off)。アプリの画面から使う。ほかの所を手で直してあれば、それは残る。"""
+    apart = lab.with_name(APART)
+    if on and not apart.exists():
+        rows = read(lab)
+        shutil.copyfile(lab, apart)
+        write(lab, joined(rows, [(0.0, math.inf)]))
+    elif not on and apart.exists():
+        apart.replace(lab)
+
+
 def main() -> None:
     import hear
     ap = argparse.ArgumentParser()
     ap.add_argument("song", type=Path)
     ap.add_argument("--in", dest="places", nargs=2, type=float, action="append", default=[], metavar=("始まり秒", "終わり秒"))
+    ap.add_argument("--hold", nargs=2, type=float, action="append", default=[], metavar=("始まり秒", "終わり秒"))
     ap.add_argument("--lift", nargs=2, type=float, action="append", default=[], metavar=("始まり秒", "終わり秒"))
     ap.add_argument("--drop", nargs=2, type=float, action="append", default=[], metavar=("始まり秒", "終わり秒"))
     ap.add_argument("--cut", nargs=2, type=float, action="append", default=[], metavar=("始まり秒", "終わり秒"))
@@ -133,17 +173,16 @@ def main() -> None:
     kept = lab.with_name(KEPT)
     if not lab.exists():
         raise SystemExit("まだ採譜していません。先に hear.py <曲> split read")
-    if a.undo == bool(a.places or a.lift or a.drop or a.cut or a.new):
-        raise SystemExit("--in・--lift・--drop・--cut・--with で範囲を渡すか、--undo で戻す")
+    if a.undo == bool(a.places or a.hold or a.lift or a.drop or a.cut or a.new):
+        raise SystemExit("--in・--hold・--lift・--drop・--cut・--with で範囲を渡すか、--undo で戻す")
     if not kept.exists():
         shutil.copyfile(lab, kept)
     before = read(kept)                  # いつも、はじめの採譜から直す (2 度かけても同じ)
-    after = before if a.undo else lifted(lifted(merged(without(before, a.cut), a.places, a.short), a.lift), a.drop, -12)
+    after = before if a.undo else lifted(lifted(merged(joined(without(before, a.cut), a.hold), a.places, a.short), a.lift), a.drop, -12)
     if a.new:
         after = replaced(after, written(a.new.read_text(encoding="utf-8")))
-    part = lab.with_name(lab.name + ".part")
-    part.write_text("".join(f"{s}\t{e}\t{rest}\n" for s, e, rest in after), encoding="utf-8", newline="\n")
-    part.replace(lab)
+    write(lab, after)
+    lab.with_name(APART).unlink(missing_ok=True)                      # はじめの採譜から直したので、画面でまとめた分は、もう入っていない
     print(f"主旋律 {len(before)} 音 → {len(after)} 音: {lab}")
 
 

@@ -215,12 +215,31 @@ def other_words(task: str, voices: Sequence[str]) -> Tuple[List[Tuple[float, str
     return sorted(found), total
 
 
+def in_time(task: str, voice: str, keep: Path) -> List[dict]:
+    """歌を置いた拍が正しいか、声の歌い始めが、その拍に乗っているか (time_ear.py)。拍は、途中で速さの変わる曲では見ない。コーラスは、物差しの歌が残っている曲 (作り方 2 から) だけ。
+    旋律の強い音を過ぎてから入る言葉の数は、参考に書く。合否には使わない (認められた版 0〜23 %、断られた版 7〜16 % で、分かれない)。"""
+    import time_ear as t
+    from follow_lead import clock
+    found = t.study(task, voice, keep)
+    late, lead, choir, out = found.get("late", []), found["voices"].get("lead", {}), t.together(found), []
+    if found.get("beats"):
+        bad, share = found["misread"], len(found["misread"]) / found["beats"]
+        out.append(row("grid", "歌を置いた拍が、伴奏の拍と合う", share <= t.MISREAD, share, t.MISREAD, f"伴奏から拍を読み直すと、40 ミリ秒より離れている拍 {len(bad)} / {found['beats']}",
+                       "拍の読み違い。「新しい作り方で作り直す」か、plan からやり直す", t.runs(bad, clock)))
+    if "off" not in lead:
+        return out
+    worst = max(lead["off"], choir or 0.0)
+    said = f"拍から 25 ミリ秒より大きくずれて始まる文字 主役 {lead['off']:.0%}" + ("" if choir is None else f"、コーラス {choir:.0%} (合わせる前は、どの曲も 5〜7 割)") + (f"。参考: 旋律の強い音を過ぎてから入る言葉 {len(late)} / {found['words']}" if late else "")
+    return [*out, row("timing", "声が拍とそろう", worst <= t.LOOSE, worst, t.LOOSE, said, "前の作り方の曲なら「新しい作り方で作り直す」。新しい曲なら、コーラスを拍に合わせる工程 (pick) からやり直す",
+                [f"{clock(at)} {t.NAMES[k.split()[0]]} 「{kana}」 {lag:+d} ミリ秒" for k, v in found["voices"].items() if v.get("off", 0) > t.LOOSE for at, kana, lag in v["worst"][:4]])]
+
+
 def check(task: str, name: str, score_name: str = "") -> dict:
     """できあがり全体。歌だけの検査に、コーラスとの重なりと、仕上げの音量を足す。"""
     import soundfile as sf
     base = HERE / "work" / task
     voice = read(base / name / "mix.json")["voice"]
-    out = check_voice(task, voice, score_name)
+    out = [*check_voice(task, voice, score_name), *in_time(task, voice, base / voice / "timing.json")]
     side = base / name / "balance.json"
     rows = read(side)["lead_heard"] if side.exists() else []
     if rows:

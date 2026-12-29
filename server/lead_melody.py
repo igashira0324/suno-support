@@ -44,22 +44,35 @@ def already_sung(lab: Path) -> str:
             "歌を抜いた伴奏があれば、そちらを選んでください。コーラスだけの曲や、声に似た楽器の曲なら、このままで大丈夫です。")
 
 
+def tick_runs(lab: Path) -> List[Tuple[int, List[Tuple[float, float]]]]:
+    """同じ高さの短い音が 3 つ以上続く所。(高さ、それぞれの音の始まりと終わりの秒) を、曲の順に。"""
+    rows, runs = _rows(lab), []
+    for k, (start, end, pitch, _) in enumerate(rows):
+        if k and pitch == rows[k - 1][2] and end - start < SHORT and start - rows[k - 1][0] < NEXT:
+            runs[-1][1].append((start, end))
+        else:
+            runs.append((pitch, [(start, end)]))
+    return [run for run in runs if len(run[1]) >= 3]
+
+
+def ticks(lab: Path) -> Tuple[float, List[float]]:
+    """(同じ高さの短い音の続きが、音の数に占める割合、長く続く 5 か所までの始まりの秒)。"""
+    runs = [notes for _, notes in tick_runs(lab)]
+    return sum(map(len, runs)) / max(1, len(_rows(lab))), sorted(notes[0][0] for notes in sorted(runs, key=len)[-5:])
+
+
 def ticking(lab: Path) -> str:
     """同じ高さの短い音が続く所が多ければ、その知らせ。長い音をのばす旋律の下で、伴奏が刻む音を、旋律として読んでいることがある (曲 8)。
 
-    旋律そのものが連打の曲もあり、音だけでは決められない (刻みの下で、旋律の音がまだ鳴っているかを測っても、差は無かった)。見て確かめる所を示すまで。
+    のばした 1 つの音が、キックのたびに引っ込む曲 (EDM) でも、引っ込むたびに弾き直したと読まれる (曲 16)。
+    旋律そのものが連打の曲もあり、音だけでは決められない (刻みの下で、旋律の音がまだ鳴っているかを測っても、差は無かった)。聴いて確かめる所を示すまで。
     """
-    rows, runs = _rows(lab), []
-    for k, (start, end, pitch, _) in enumerate(rows):
-        same = k and pitch == rows[k - 1][2] and end - start < SHORT and start - rows[k - 1][0] < NEXT
-        runs = [*runs[:-1], [*runs[-1], start]] if same else [*runs, [start]]
-    runs = [run for run in runs if len(run) >= 3]
-    share = sum(map(len, runs)) / max(1, len(rows))
+    share, at = ticks(lab)
     if share < MANY:
         return ""
-    where = "、".join(f"{int(run[0]) // 60}:{int(run[0]) % 60:02d}" for run in sorted(sorted(runs, key=len)[-5:]))
-    return (f"同じ高さの短い音が続く所が、主旋律の {share:.0%} あります（{where} など）。伴奏の刻みを、旋律と読みちがえているかもしれません。"
-            "旋律が、そこで長い音をのばしているだけなら、採譜を直してから作ってください（HARNESS.md の 4「原曲に無い動きを歌う」）。")
+    where = "、".join(f"{int(start) // 60}:{int(start) % 60:02d}" for start in at)
+    return (f"同じ高さの短い音が続く所が、主旋律の {share:.0%} あります（{where} など）。のばした音や、伴奏の刻みを、細切れの旋律と読みちがえているかもしれません。"
+            "旋律が、そこで長い音をのばしているだけなら、まとめてから作ってください（画面の「長い音にまとめる」。くわしくは HARNESS.md の 4「原曲に無い動きを歌う」）。")
 
 
 def meter(sheet: Path) -> str:

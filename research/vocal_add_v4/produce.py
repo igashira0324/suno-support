@@ -50,12 +50,17 @@ def room(seconds: float, bright: float, seed: int) -> np.ndarray:
     return (out / np.sqrt((out ** 2).sum(1).mean())).astype(np.float32)
 
 
-def reverb(x: np.ndarray, seconds: float, bright: float, late: float, amount: float, seed: int = 3) -> np.ndarray:
-    """amount = 元の声に対する響きの大きさ (倍率)。"""
+def wet_of(x: np.ndarray, seconds: float, bright: float, late: float, seed: int) -> np.ndarray:
+    """x の響きだけ (大きさは決めていない)。足し算が成り立つので、パートごとに作って足しても、まとめて作っても同じ。"""
     from scipy.signal import fftconvolve
     ir, n = room(seconds, bright, seed), x.shape[1]
     wet = np.stack([fftconvolve(x.mean(0), ir[ch])[:n] for ch in (0, 1)])
-    wet = np.pad(wet, ((0, 0), (int(late * SR), 0)))[:, :n]
+    return np.pad(wet, ((0, 0), (int(late * SR), 0)))[:, :n]
+
+
+def reverb(x: np.ndarray, seconds: float, bright: float, late: float, amount: float, seed: int = 3) -> np.ndarray:
+    """amount = 元の声に対する響きの大きさ (倍率)。"""
+    wet = wet_of(x, seconds, bright, late, seed)
     return (wet * amount * loud(x) / max(1e-9, loud(wet))).astype(np.float32)
 
 
@@ -67,7 +72,10 @@ def detuned(x: np.ndarray, cents: float, late: float, span: float = 0.012, blend
     for start in range(0, n, period):
         k = at[start:min(n, start + period + fade)]
         moved = late + (span - (k - start) / SR * slide if slide > 0 else -(k - start) / SR * slide)
-        y = np.interp(k - moved * SR, at, x, left=0.0).astype(np.float32)
+        spot = k - moved * SR                                                              # x を、なめらかな線とみて読む (np.interp と同じ値で、何倍も速い)
+        i = np.floor(spot).astype(np.int64)
+        r = spot - i
+        y = np.where(spot < 0, 0.0, x[np.clip(i, 0, n - 1)] * (1 - r) + x[np.clip(i + 1, 0, n - 1)] * r).astype(np.float32)
         w = np.ones(len(k), np.float32)
         if start:
             w[:fade] = np.linspace(0, 1, fade)[:len(w)]

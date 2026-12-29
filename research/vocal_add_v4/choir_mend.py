@@ -90,6 +90,12 @@ def swapped(now: np.ndarray, new: np.ndarray, sr: int, block: Block, begin: floa
     return out
 
 
+def before(base: Path, name: str) -> Path:
+    """雑音を取る前の声。拍に合わせた曲 (line_up.py) では、合わせたあとのもの。"""
+    lined, tuned = base / f"{name}l" / "voice.wav", base / f"{name}t" / "voice.wav"
+    return lined if lined.exists() and lined.stat().st_mtime >= tuned.stat().st_mtime else tuned
+
+
 def errors(heard: dict, lines: Sequence[int]) -> int:
     """2 つの聞き取りモデルの、かなの誤りの合計。"""
     return sum(r["err"] for m in MODELS for r in heard[m]["lines"] if r["line"] in lines)
@@ -131,7 +137,7 @@ def main() -> None:
     shutil.rmtree(work, ignore_errors=True)
     voice, places = choir_fill.singer(), {}
     for v in (v for v in VOICES if blurred[v]):
-        source, into = base / f"{a.rule}_{v}t" / "voice.wav", work / v
+        source, into = before(base, f"{a.rule}_{v}"), work / v
         into.mkdir(parents=True)
         rows, score = {}, read(base / f"{GUIDE[v[:-1]]}_{a.rule}" / "score.json")
         for row in off_by(read(source.with_name("score.json")), *track(source)):

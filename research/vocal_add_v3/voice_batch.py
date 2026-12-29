@@ -4,10 +4,11 @@
 
     server/venv voice_batch.py --steps 50 --job short.wav like.wav <出力フォルダ> [--job …]      (作業フォルダは seed-vc)
 
-seed-vc/inference.py をそのまま使い、中身は変えない。変えるのは次の 3 つだけ。
+seed-vc/inference.py をそのまま使い、中身は変えない。変えるのは次の 3 つと、終わりの 1 つだけ。
 - 続けて何本も変換するときは、2 本目から読み込み (約 17 秒) をしない
 - 変換の網を、同じ計算のまま速くする (seed_speed.py)
 - 言葉と高さの特徴を、声と同じ時刻に並べる (on_time)。もとのままだと、曲の終わりへ行くほど早く歌う (15〜20 ms)
+--job の出力フォルダに pitch.npy (Hz、1 秒に 100 個、0 = 無声) があれば、歌の高さは、声から読む代わりに、それを使う (Heights。line_up.py が、拍に合わせて直した線)
 """
 from __future__ import annotations
 
@@ -15,6 +16,8 @@ import argparse
 import os
 import sys
 import time
+
+import numpy as np
 
 import frame_times
 from seed_speed import speed_up
@@ -35,6 +38,26 @@ def on_time(regulator, hop: float) -> None:
     regulator.forward = aligned
 
 
+class Heights:
+    """高さの読み取り。1 本の変換で、お手本、歌の順に 2 回呼ばれる。歌のほうは、渡された線があればそれを使う。"""
+
+    def __init__(self, read):
+        self.read, self.line, self.turn = read, None, 0
+
+    def start(self, folder: str) -> None:
+        path = os.path.join(folder, "pitch.npy")
+        self.line, self.turn = np.load(path) if os.path.exists(path) else None, 0
+
+    def __call__(self, wave, thred: float = 0.03):
+        self.turn += 1
+        got = self.read(wave, thred=thred)
+        if self.turn != 2 or self.line is None:
+            return got
+        if abs(len(got) - len(self.line)) > 3:
+            raise SystemExit(f"高さの線の長さが、歌と合いません ({len(self.line)} / {len(got)})")
+        return np.pad(self.line, (0, max(0, len(got) - len(self.line))))[:len(got)].astype(got.dtype)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--steps", type=int, default=50)
@@ -47,11 +70,13 @@ def main() -> None:
 
     def once(args):
         if not kept:
-            kept.append(load(args))
+            model, words, heights, *rest = load(args)
+            kept.append((model, words, Heights(heights), *rest))
             if os.environ.get("VOICE_ON_TIME") != "0":
                 model, *_, shape = kept[0]
                 on_time(model.length_regulator, shape["hop_size"] / shape["sampling_rate"])
         inference.fp16 = args.fp16
+        kept[0][2].start(args.output)
         return kept[0]
 
     inference.load_models = once

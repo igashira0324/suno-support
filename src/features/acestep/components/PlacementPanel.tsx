@@ -13,13 +13,14 @@ interface PlacementPanelProps {
     waitNote?: string;                                        // 調べているあいだの説明
     onPlan: (lyrics: string) => Promise<OverlayPlan>;
     onLyrics: (lyrics: string) => void;
+    extra?: (plan: OverlayPlan, listen: (start: number) => void, again: () => Promise<void>) => React.ReactNode;      // 知らせの下に出すもの。again = 確かめ直す
 }
 
 const LEAD_SECONDS = 2;             // 歌い出しの少し前から聴かせる
 
 /** 歌付与を始める前に、歌詞のセクションを歌う位置を確かめて直す。直した位置は歌詞のタグに書くので、そのまま生成に使われる。 */
 export const PlacementPanel: React.FC<PlacementPanelProps> = ({
-    source, lyrics, repeatChorus = true, disabled = false, waitNote = '伴奏を読んでいます（初めての曲は 20 秒ほど）', onPlan, onLyrics,
+    source, lyrics, repeatChorus = true, disabled = false, waitNote = '伴奏を読んでいます（初めての曲は 20 秒ほど）', onPlan, onLyrics, extra,
 }) => {
     const [shown, setShown] = useState<{ plan: OverlayPlan; lyrics: string; source: File | string | null; repeatChorus: boolean } | null>(null);
     const [isBusy, setIsBusy] = useState(false);
@@ -99,6 +100,7 @@ export const PlacementPanel: React.FC<PlacementPanelProps> = ({
                                 : '曲の構成に合わせて置けなかったので（小節を読み取れない曲か、指定した時刻の間に歌詞が収まりません）、歌詞の量から割り振った仮の位置です。生成のときに下歌を作って置き直します。「ここから歌う」で決めた行は、その時刻から歌います。'}
                     </p>
                     {shown.plan.notice && <p className="text-[10px] text-amber-300 leading-relaxed">{shown.plan.notice}</p>}
+                    {!isStale && extra?.(shown.plan, listen, check)}
                     {shown.plan.tuned === false && (
                         <p className="text-[10px] text-amber-300 leading-relaxed">主旋律はまだ見ていません（GPU をほかの作業が使っているか、主旋律を読み取れない曲です）。作るときに主旋律も見て、指定のない行の位置を決め直すことがあります。</p>
                     )}

@@ -17,6 +17,27 @@ sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve
 import hear  # noqa: E402
 
 
+class TornTest(unittest.TestCase):
+    def test_a_held_note_has_no_break_and_a_struck_one_has(self) -> None:
+        """同じ採譜 (8 分の連打) でも、のばした音がキックのたびに引っ込んでいるだけなら途切れは無く、打ち直していれば途切れる。"""
+        import numpy as np
+        import soundfile
+        step, sr = 15 / 64, 22050
+        t = np.arange(int(20 * sr)) / sr
+        tone = sum(np.sin(2 * np.pi * 440 * k * t) / k for k in (1, 2, 3)) * 0.2
+        ducked = 1 - 0.75 * np.exp(-(t % (2 * step)) / 0.09)                    # 拍の頭で 12 dB 下がって戻る
+        struck = np.minimum(1, (t % step) / 0.005) * np.exp(-(t % step) / 0.09)
+        runs = [(69, [(k * step, (k + 1) * step) for k in range(80)])]
+        with tempfile.TemporaryDirectory() as folder:
+            gaps = []
+            for shape in (ducked, struck):
+                soundfile.write(Path(folder) / "a.wav", tone * shape, sr)
+                gaps.append(hear.torn(Path(folder) / "a.wav", runs))
+            self.assertLess(gaps[0], 1.0)
+            self.assertGreater(gaps[1], 3.0)
+            self.assertIsNone(hear.torn(Path(folder) / "a.wav", [(69, runs[0][1][:20])]))         # 少なければ、何も言わない
+
+
 class Kept(unittest.TestCase):
     def setUp(self) -> None:
         temp = tempfile.TemporaryDirectory()

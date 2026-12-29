@@ -59,6 +59,26 @@ def origins(takes: list, jobs: dict, chosen: dict) -> tuple:
     return names, {line: names.index(jobs[takes[k]]["takes"][made[takes[k]][line]] if made[takes[k]] else takes[k]) for line, k in chosen.items()}
 
 
+def join(audio: list, chosen: list, lines: dict, voice: bool = True) -> tuple:
+    """行ごとに選んだ音を 1 本につなぐ → (音, [(つないだ所のサンプル, そこから先は何本目か), …])。chosen = 行ごとに、audio の何本目か。
+    替わる所だけ、行と行のあいだの、両方がいちばん静かな所でつなぐ。伴奏ごとつなぐとき (voice=False) は、長めに重ねて音色の違いを隠す。"""
+    n, ids = min(x.shape[1] for x in audio), list(lines)
+    out, now, cuts = audio[chosen[0]][:, :n].copy(), chosen[0], []
+    for i, nxt in enumerate(chosen[1:]):
+        if nxt == now:
+            continue
+        a0, b0 = max(x["end"] for x in lines[ids[i]]), min(x["start"] for x in lines[ids[i + 1]])
+        fade = int((0.05 if voice else float(np.clip(0.6 * (b0 - a0), 0.05, 0.4))) * SR)
+        lo, hi = int((a0 - 0.05) * SR), max(int((b0 + 0.02) * SR), int((a0 - 0.05) * SR) + 3 * fade)
+        power = sum((audio[k][:, lo:hi] ** 2).sum(0) for k in (now, nxt))
+        smooth = np.convolve(power, np.ones(fade), "same")
+        cut = lo + int(np.argmin(smooth[fade // 2: -(fade // 2)])) + fade // 2
+        rise = np.sin(np.clip((np.arange(n) - (cut - fade / 2)) / fade, 0, 1) * np.pi / 2).astype(np.float32) ** 2
+        out, now = out * (1 - rise) + audio[nxt][:, :n] * rise, nxt
+        cuts.append((cut, nxt))
+    return out, cuts
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("task")
@@ -146,22 +166,8 @@ def main() -> None:
     audio = [sf.read(base / t / "render.wav", dtype="float32", always_2d=True)[0].T for t in a.takes]
     if mode != "voice":                                         # 書き出すときに山を収めて下げたぶんを戻す。戻さないと、つなぎ目で音量が変わる
         audio = [x * max(1.0, jobs[t].get("peak", 0) / 0.98) for x, t in zip(audio, a.takes)]
-    n = min(x.shape[1] for x in audio)
-    # テイクが替わる所だけ、行と行のあいだの、両方のテイクがいちばん静かな所でつなぐ。伴奏ごとつなぐときは、長めに重ねて音色の違いを隠す
-    out, now = audio[chosen[0]][:, :n].copy(), chosen[0]
-    for i, lid in enumerate(ids[:-1]):
-        nxt = chosen[i + 1]
-        if nxt == now:
-            continue
-        a0, b0 = max(x["end"] for x in lines[lid]), min(x["start"] for x in lines[ids[i + 1]])
-        fade = int((0.05 if mode == "voice" else float(np.clip(0.6 * (b0 - a0), 0.05, 0.4))) * SR)
-        lo, hi = int((a0 - 0.05) * SR), max(int((b0 + 0.02) * SR), int((a0 - 0.05) * SR) + 3 * fade)
-        power = sum((audio[k][:, lo:hi] ** 2).sum(0) for k in (now, nxt))
-        smooth = np.convolve(power, np.ones(fade), "same")
-        cut = lo + int(np.argmin(smooth[fade // 2: -(fade // 2)])) + fade // 2
-        rise = np.sin(np.clip((np.arange(n) - (cut - fade / 2)) / fade, 0, 1) * np.pi / 2).astype(np.float32) ** 2
-        out = out * (1 - rise) + audio[nxt][:, :n] * rise
-        now = nxt
+    out, _ = join(audio, chosen, lines, mode == "voice")
+    n = out.shape[1]
     if a.between:                                               # 歌っていない所 (1.6 秒以上) は、作り直す前の音に戻す
         plain = sf.read(a.between, dtype="float32", always_2d=True)[0].T[:, :n]
         at, weight = np.arange(n) / SR, np.zeros(n, np.float32)

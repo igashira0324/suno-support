@@ -1,8 +1,12 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Check, Download } from 'lucide-react';
 import { toApiUrl } from '../../../api/client';
 import DownloadButton from '../../../components/DownloadButton';
+import { Moves } from '../mixer/moves';
+import { Opened } from '../mixer/player';
 import { Band, Kind, readBand, Singer, SongResult, Version } from '../types';
+import { AiMix } from './AiMix';
+import { ScoreEdit } from './ScoreEdit';
 
 interface SongResultCardProps {
     result: SongResult;
@@ -11,13 +15,51 @@ interface SongResultCardProps {
     singers: Singer[];
     bands: Band[];
     disabled: boolean;
+    mixing: { progress: number; stage: string } | null;         // この版を、いま混ぜ直している
+    mixError: string | null;
     onMake: (kind: Kind) => void;
+    onMix: (kind: Kind, moves: Moves, tracks: boolean) => void;
+    onDesk: (kind: Kind) => Promise<Opened>;                    // ミキサーを開く
+    onCancel: () => void;
+    score?: { open: () => Promise<void>; reset: () => Promise<void> };      // 楽譜を OpenUtau で開く・はじめの楽譜に戻す。OpenUtau が入っていないときは、無い
+    onSing: (kind: Kind, first: boolean) => void;               // OpenUtau で直した楽譜 (first なら、はじめの楽譜) で歌い直す
 }
 
 /** できた曲。聴く・保存する・検査の結果を見る・同じ曲を別の版で作る。 */
-export const SongResultCard: React.FC<SongResultCardProps> = ({ result, made, versions, singers, bands, disabled, onMake }) => {
+export const SongResultCard: React.FC<SongResultCardProps> = ({ result, made, versions, singers, bands, disabled, mixing, mixError, onMake, onMix, onDesk, onCancel, score, onSing }) => {
     const [part, setPart] = useState<'audio_url' | 'vocals_url'>('audio_url');
-    const failed = result.checks.filter(check => !check.ok);
+    const [mixed, setMixed] = useState(!result.mix?.old);       // AI ミックス (標準の仕上げ) のほうを聴く。まだ無い曲では、もとの仕上げ
+    const shown = mixed && result.mix ? result.mix : result;
+    const failed = shown.checks.filter(check => !check.ok);
+
+    // 聴く音を替えても、同じ所から続ける (聴き比べのため)
+    const player = useRef<HTMLAudioElement>(null);
+    const resume = useRef<{ at: number; playing: boolean } | null>(null);
+    const [touched, setTouched] = useState(false);              // 一度でも鳴らした。それまでは、音を読み込まない
+    const source = `${toApiUrl(shown[part])}?t=${Math.round(shown.made_at)}`;
+    const swap = (change: () => void) => {
+        const now = player.current;
+        if (now && touched) resume.current = { at: now.currentTime, playing: !now.paused };
+        change();
+    };
+    const goOn = () => {
+        const now = player.current, from = resume.current;
+        if (!now || !from) return;
+        resume.current = null;
+        now.currentTime = from.at;
+        if (from.playing) void now.play();
+    };
+    const listenFrom = (seconds: number) => {                   // AI ミックスを、その時刻から
+        setTouched(true);
+        resume.current = { at: Math.max(0, seconds - 0.5), playing: true };
+        if (mixed) goOn(); else setMixed(true);
+    };
+    const heard = useRef(result.mix?.made_at);
+    useEffect(() => {                                           // 混ぜ直しが終わったら、そちらに切り替える。歌だけが新しくなったら、新しい歌のほうに
+        if (result.mix && result.mix.made_at !== heard.current) setMixed(true);
+        else if (result.mix?.old) setMixed(false);
+        heard.current = result.mix?.made_at;
+    }, [result.mix?.made_at, result.mix?.old]);                 // eslint-disable-line react-hooks/exhaustive-deps
     const kindWith = (change: Partial<Kind>): Kind => ({ version: result.version, chorus: result.chorus, singer: result.singer, band: result.band, ...change });
     const missing = (change: Partial<Kind>) => {
         const want = kindWith(change);
@@ -37,7 +79,7 @@ export const SongResultCard: React.FC<SongResultCardProps> = ({ result, made, ve
     const nextBand = backings.find(b => b.key === backing) ?? backings[0];
     const withOwn = own ? result.band.replace('_own', '') : `${result.band}_own`;      // 同じ演奏で、元の演奏を重ねるかどうかだけを替えたもの
     const singer = singers.find(s => s.key === result.singer);
-    const name = `${result.title}_v${result.version}${result.singer ? `_${result.singer}` : ''}${result.chorus ? '' : '_solo'}${result.band ? `_${result.band}` : ''}`;
+    const name = `${result.title}_v${result.version}${result.singer ? `_${result.singer}` : ''}${result.chorus ? '' : '_solo'}${result.band ? `_${result.band}` : ''}${shown === result ? '' : '_ai'}`;
 
     return (
         <article className="p-4 rounded-xl bg-slate-900/60 border border-white/10 space-y-3">
@@ -48,28 +90,39 @@ export const SongResultCard: React.FC<SongResultCardProps> = ({ result, made, ve
                         {versions.find(v => v.number === result.version)?.title}{result.chorus ? '' : '（コーラスなし）'}
                     </span>
                 </h4>
-                <span className={`flex items-center gap-1 text-xs font-bold ${result.ok ? 'text-emerald-400' : 'text-amber-300'}`}>
-                    {result.ok ? <Check className="w-3.5 h-3.5" /> : <AlertTriangle className="w-3.5 h-3.5" />}
-                    {result.ok ? '検査はすべて合格' : `確かめてほしい所 ${failed.length} 件`}
+                <span className={`flex items-center gap-1 text-xs font-bold ${shown.ok ? 'text-emerald-400' : 'text-amber-300'}`}>
+                    {shown.ok ? <Check className="w-3.5 h-3.5" /> : <AlertTriangle className="w-3.5 h-3.5" />}
+                    {shown.ok ? '検査はすべて合格' : `確かめてほしい所 ${failed.length} 件`}
                 </span>
             </div>
 
             <div className="flex flex-wrap items-center gap-3">
+                {result.mix && (
+                    <div role="group" aria-label="仕上げ" className="flex rounded-lg overflow-hidden border border-white/10">
+                        {([[true, 'AI ミックス'], [false, 'もとの仕上げ']] as const).map(([value, label]) => (
+                            <button key={label} type="button" aria-pressed={mixed === value} title="鳴らしたまま切り替えると、同じ所から聴き比べられます" onClick={() => mixed !== value && swap(() => setMixed(value))}
+                                className={`px-3 py-1.5 text-xs font-bold ${mixed === value ? 'bg-cyan-600 text-white' : 'bg-slate-900 text-slate-400 hover:text-slate-200'}`}>
+                                {label}
+                            </button>
+                        ))}
+                    </div>
+                )}
                 <div role="group" aria-label="聴く音" className="flex rounded-lg overflow-hidden border border-white/10">
                     {([['audio_url', '歌入り'], ['vocals_url', '歌だけ']] as const).map(([key, label]) => (
-                        <button key={key} type="button" aria-pressed={part === key} onClick={() => setPart(key)}
+                        <button key={key} type="button" aria-pressed={part === key} onClick={() => part !== key && swap(() => setPart(key))}
                             className={`px-3 py-1.5 text-xs font-bold ${part === key ? 'bg-cyan-600 text-white' : 'bg-slate-900 text-slate-400 hover:text-slate-200'}`}>
                             {label}
                         </button>
                     ))}
                 </div>
-                <audio controls preload="none" src={`${toApiUrl(result[part])}?t=${Math.round(result.made_at)}`} aria-label={`${result.title} を聴く`} className="h-9 flex-1 min-w-[16rem]" />
+                <audio ref={player} controls preload={touched ? 'metadata' : 'none'} src={source} onPlay={() => setTouched(true)} onLoadedMetadata={goOn}
+                    aria-label={`${result.title} を聴く`} className="h-9 flex-1 min-w-[16rem]" />
             </div>
 
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
-                <DownloadButton url={result.audio_url} filename={`${name}.mp3`} className="flex items-center gap-1 text-cyan-400"><Download className="w-3 h-3" /> MP3</DownloadButton>
-                {result.wav_url && <DownloadButton url={result.wav_url} filename={`${name}.wav`} className="flex items-center gap-1 text-cyan-400"><Download className="w-3 h-3" /> WAV</DownloadButton>}
-                <DownloadButton url={result.vocals_url} filename={`${name}_vocals.mp3`} className="flex items-center gap-1 text-cyan-400"><Download className="w-3 h-3" /> 歌だけ (MP3)</DownloadButton>
+                <DownloadButton url={shown.audio_url} filename={`${name}.mp3`} className="flex items-center gap-1 text-cyan-400"><Download className="w-3 h-3" /> MP3</DownloadButton>
+                {shown.wav_url && <DownloadButton url={shown.wav_url} filename={`${name}.wav`} className="flex items-center gap-1 text-cyan-400"><Download className="w-3 h-3" /> WAV</DownloadButton>}
+                <DownloadButton url={shown.vocals_url} filename={`${name}_vocals.mp3`} className="flex items-center gap-1 text-cyan-400"><Download className="w-3 h-3" /> 歌だけ (MP3)</DownloadButton>
                 {(others.length > 0 || other || (result.band && missing({ band: withOwn }))) && (
                     <span className="ml-auto flex flex-wrap items-center gap-2 text-slate-400">
                         同じ曲を
@@ -94,6 +147,13 @@ export const SongResultCard: React.FC<SongResultCardProps> = ({ result, made, ve
                     </span>
                 )}
             </div>
+
+            {!result.band && (
+                <AiMix mix={result.mix ?? null} title={`${result.title}・${result.version} 番${result.singer && `・${singer?.name ?? result.singer}`}`} draftKey={`mixer/${result.song}/${result.version}-${result.chorus}-${result.singer}`}
+                    running={mixing} error={mixError} disabled={disabled} onCancel={onCancel} onSeek={listenFrom} onMix={(moves, tracks) => onMix(kindWith({}), moves, tracks)}
+                    onDesk={() => { player.current?.pause(); return onDesk(kindWith({})); }} />
+            )}
+            {!result.band && score && <ScoreEdit score={result.score ?? null} disabled={disabled} onOpen={score.open} onReset={score.reset} onSing={first => onSing(kindWith({}), first)} />}
 
             {(next || nextBand) && (
                 <div className="flex flex-wrap items-center justify-end gap-x-5 gap-y-2 text-xs text-slate-400">
@@ -130,10 +190,10 @@ export const SongResultCard: React.FC<SongResultCardProps> = ({ result, made, ve
 
             {result.credit && <p className="text-[11px] text-slate-400">公開するときの表記: {result.credit}</p>}
 
-            <details className="text-xs" open={!result.ok}>
-                <summary className="cursor-pointer text-slate-400 hover:text-slate-200">検査の結果（{result.checks.length} 項目）</summary>
+            <details className="text-xs" open={!shown.ok}>
+                <summary className="cursor-pointer text-slate-400 hover:text-slate-200">検査の結果（{shown.checks.length} 項目）</summary>
                 <ul className="mt-2 space-y-1.5">
-                    {result.checks.map(check => (
+                    {shown.checks.map(check => (
                         <li key={check.key} className="flex gap-2">
                             {check.ok ? <Check className="w-3.5 h-3.5 mt-0.5 flex-shrink-0 text-emerald-400" aria-label="合格" />
                                 : <AlertTriangle className="w-3.5 h-3.5 mt-0.5 flex-shrink-0 text-amber-300" aria-label="要確認" />}

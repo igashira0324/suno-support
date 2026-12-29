@@ -1,5 +1,6 @@
 """Tests of the tempo and beat tracking on synthetic drums (CPU, a few seconds)."""
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -58,6 +59,27 @@ def pushed(tempo: float, seconds: float, early: tuple, soft: float = 0.15) -> tu
     return y, times
 
 
+def club(tempo: float, seconds: float, alone: tuple, late: float = 0.25, human: float = 0.0) -> tuple:
+    """A dance track made by a machine. From alone[0] to alone[1] seconds the drums stop, and only a synth is left, which plays between the beats.
+
+    late: where in the beat the synth plays. human: how far (s) a player strays from the grid.
+    """
+    y, times = drums(tempo, seconds)
+    rng, step, t = np.random.default_rng(5), 60.0 / tempo, np.arange(int(0.2 * RATE)) / RATE
+    y[int(alone[0] * RATE):int(alone[1] * RATE)] *= 0.001
+    for k, at in enumerate(times):
+        if alone[0] <= at < alone[1] - step:
+            tone = sum(np.sin(2 * np.pi * 330 * 2 ** (rng.integers(0, 12) / 12) * h * t) / h for h in (1, 2, 3)) * np.exp(-9 * t) * 0.5
+            i = int((at + late * step) * RATE)
+            y[i:i + len(t)] += tone
+    if human:                                                                     # the same music, played by hand: every moment is moved a little
+        n = np.arange(len(y))
+        sway = np.interp(n / RATE, np.arange(0, seconds + 1, 0.8), rng.normal(size=len(np.arange(0, seconds + 1, 0.8))) * human)
+        y = np.interp(n - sway * RATE, n, y)
+        times = times + np.interp(times, n / RATE, sway)
+    return y, times
+
+
 class Beats(unittest.TestCase):
     def test_eighth_notes_are_not_counted_as_beats(self):
         self.assertAlmostEqual(track(drums(83.0, 60)[0]).tempo, 83.0, delta=0.3)
@@ -106,6 +128,24 @@ class Beats(unittest.TestCase):
         self.assertEqual(set(beats.one_phase(slip, comb, low) % beats.STEPS), {0})                                    # the longer part decides
         low[:, half] = 40.0                                                                                           # unless the bass says otherwise
         self.assertEqual(set(beats.one_phase(slip, comb, low) % beats.STEPS), {half})
+
+    def test_a_machine_keeps_time_where_only_the_offbeats_are_heard(self):
+        """The tracker followed the synth of a dance track and came back late. Every chorus was then read a sixteenth late, and the words began on the weak sixteenths."""
+        for late in (0.25, 0.5, 0.75):
+            y, real = club(128.0, 100, (30, 62), late)
+            with self.subTest(late=late):
+                pulse = self.check(y, real)
+                self.assertAlmostEqual(pulse.tempo, 128.0, delta=0.02)
+                self.assertLess(np.ptp(np.diff(pulse.beats)), 0.001)                                                  # one straight line from the first beat to the last
+        with mock.patch.object(beats, "strict", return_value=None):
+            wandering = track(club(128.0, 100, (30, 62), 0.25)[0]).beats
+        self.assertGreater(max(np.abs(real - wandering[np.abs(wandering - real).argmin()]) for real in club(128.0, 100, (30, 62))[1]), 0.08)      # without it, the beat is lost
+
+    def test_a_player_is_not_pressed_into_a_straight_line(self):
+        y, real = club(128.0, 100, (30, 62), 0.5, human=0.025)
+        with mock.patch.object(beats, "strict", return_value=None):
+            before = track(y).beats
+        np.testing.assert_array_equal(track(y).beats, before)
 
     def test_only_a_shuffle_swings(self):
         for offbeat, swung in ((0.5, False), (2 / 3, True), (0.75, False)):

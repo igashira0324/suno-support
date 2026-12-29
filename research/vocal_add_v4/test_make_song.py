@@ -57,6 +57,29 @@ class Steps(Folder):
                 self.assertEqual([x for x in command if x.startswith("flow_") and x[-1].isdigit()], [f"flow_{part}_{x}" for x in ("1", "2", "3", "fill1", "fill2")])
         self.assertIn("flash_words.py", " ".join(by["clean_flow"].chains[0][-1]))                       # できたコーラスの言葉も、聞き取っておく
 
+    def test_songs_made_before_keep_their_choir(self):
+        """コーラスを 1 文字ずつ拍に合わせるのは、この直しから後に作り始めた曲だけ。前からある曲は、続きを作っても、前の声のまま。"""
+        known = ms.source_file("t")
+        self.assertEqual(ms.method_of("t"), ms.METHOD)
+        steps = {s.key: s for s in ms.steps_of("t", 6)}
+        for part, score, chain in zip(("alto", "soprano"), ("low_flow", "high_flow"), steps["pick_flow"].chains):
+            self.assertTrue(chain[-1][-8].endswith("line_up.py"))
+            self.assertEqual(chain[-1][-7:], ("t", "--score", score, f"flow_{part}At", f"flow_{part}Bt", "--tail", "l"))
+        self.assertEqual([c[c.index("--of") + 1] for c in steps["clean_flow"].chains[0][:4]], [f"flow_{p}{x}l" for p in ("alto", "soprano") for x in "AB"])
+        self.assertEqual({p.parent.name for p in steps["pick_flow"].makes}, {f"flow_{p}{x}l" for p in ("alto", "soprano") for x in "AB"})
+
+        given = ms.read(known)
+        del given["method"]                                                                  # 版を書いていなかったころの曲
+        ms.write(known, given)
+        before = {s.key: s for s in ms.steps_of("t", 6)}
+        self.assertFalse(any("line_up.py" in " ".join(c) for chain in before["pick_flow"].chains for c in chain))
+        self.assertEqual([c[c.index("--of") + 1] for c in before["clean_flow"].chains[0][:4]], [f"flow_{p}{x}t" for p in ("alto", "soprano") for x in "AB"])
+        ms.set_source("t", self.song, "[Verse 1]\nい")                                        # 歌詞を直しても、作り方の版は変わらない
+        self.assertEqual((ms.method_of("t"), ms.steps_of("t", 6)[0].chains), (1, before["split"].chains))
+        ms.set_source("new", self.song, None)                                                # 歌詞を書く前に旋律だけを見た曲は、作るときの版になる
+        ms.set_source("new", self.song, "[Verse 1]\nあ")
+        self.assertEqual(ms.method_of("new"), ms.METHOD)
+
     def test_blurred_choir_lines_are_mended_before_the_mix(self):
         """雑音を取ったあとの声を直してから混ぜる。コーラスの無い曲には、この工程も無い。"""
         by = {s.key: s for s in ms.steps_of("t", 6, who="pro")}
@@ -72,13 +95,13 @@ class Steps(Folder):
         self.assertFalse(any("choir" in k or "clean" in k for k in {s.key for s in ms.steps_of("t", 5, False)}))
 
     def test_a_character_only_adds_to_the_end(self):
-        """歌声を替えても、標準の歌声の版と同じ工程を使う (標準の版があれば、足した 4 つだけを動かす)。標準の版の工程は、1 つも変わらない。"""
+        """歌声を替えても、標準の歌声の版と同じ工程を使う (標準の版があれば、足した 5 つだけを動かす)。標準の版の工程は、1 つも変わらない。"""
         for chorus in (True, False):
             usual, own = ms.steps_of("t", 6, chorus), ms.steps_of("t", 6, chorus, "zundamon")
             keys = {s.key for s in usual}
-            self.assertEqual([s.key.split("_")[0] for s in own if s.key not in keys], ["char", "words", "mix", "check"])
-            self.assertEqual([(s.key, ms.commands_of(s), s.needs, s.makes) for s in own if s.key in keys], [(s.key, ms.commands_of(s), s.needs, s.makes) for s in usual[:-2]])
-            self.assertEqual("--doubles" in " ".join(own[-4].chains[0][0]), chorus)
+            self.assertEqual([s.key.split("_")[0] for s in own if s.key not in keys], ["char", "words", "mix", "check", "ai"])
+            self.assertEqual([(s.key, ms.commands_of(s), s.needs, s.makes) for s in own if s.key in keys], [(s.key, ms.commands_of(s), s.needs, s.makes) for s in usual[:-3]])
+            self.assertEqual("--doubles" in " ".join(own[-5].chains[0][0]), chorus)
             seen = set()
             for s in own:
                 self.assertTrue(set(s.needs) <= seen, s.key)
@@ -87,16 +110,26 @@ class Steps(Folder):
         self.assertEqual(len(names), 2 * (1 + len(ms.SINGERS)))
         self.assertIn("a_t_v6_zundamon.mp3", names)
 
+    def test_the_usual_finish_is_the_ai_mix(self):
+        """元の伴奏の版は、どれも最後に AI ミックスで仕上げる。それだけができなくても、できた曲は渡す。伴奏を作り直した版は、作るときから同じ手順で混ぜてあるので、要らない。"""
+        for version in ms.VERSIONS:
+            for chorus, who in ((True, ""), (False, "pro"), (True, "zundamon")):
+                last, name = ms.steps_of("t", version, chorus, who)[-1], ms.out_name(version, chorus, who)
+                self.assertEqual((last.key, last.needs, last.lane, last.extra), (f"ai_{name}", (f"mix_{name}",), "cpu", True))
+                self.assertEqual({(p.parent.name, p.name) for p in last.makes}, {(f"{name}_ai", x) for x in ("render.wav", "vocals.wav", "check.json")})
+                self.assertEqual(last.chains[0][0][-4:], ("t", "--of", name, "--keep"))
+        self.assertFalse([s.key for s in ms.steps_of("t", 6, True, "pro", "rock") if s.extra])
+
     def test_a_new_backing_only_adds_to_the_end(self):
         """伴奏を作り直しても、歌は元の伴奏の版と同じ工程を使う (元の版があれば、足した 4 つだけを動かす)。混ぜるのは、歌と新しい伴奏の両方ができてから。"""
         for chorus in (True, False):
             for who in ("", "husky", "zundamon"):
                 usual, own = ms.steps_of("t", 6, chorus, who), ms.steps_of("t", 6, chorus, who, "rock2")
                 plain = lambda steps: [(s.key, ms.commands_of(s), s.needs, s.makes) for s in steps]  # noqa: E731
-                self.assertEqual(plain(own[:-4]), plain(usual[:-1]))
+                self.assertEqual(plain(own[:-4]), plain(usual[:-2]))
                 self.assertEqual([s.key.split("_")[0] for s in own[-4:]], ["band", "bandpick", "join", "check"])
                 self.assertEqual(own[-4].needs, ("score_flow",))
-                self.assertEqual(own[-2].needs, (usual[-2].key, own[-3].key))
+                self.assertEqual(own[-2].needs, (usual[-3].key, own[-3].key))
                 self.assertIn(ms.out_name(6, chorus, who), own[-2].chains[0][0])
         again, other = ({s.key: s for s in ms.steps_of("t", v, True, "", b)} for v, b in ((6, "rock"), (5, "rock2")))
         self.assertTrue({"band_flow_rock", "bandpick_flow_rock"} <= set(again) and {"band_words_rock2"} <= set(other))      # 演奏は、歌詞の置き方と編成ごとに別
@@ -124,12 +157,12 @@ class Steps(Folder):
         """作った声は、声の見本を替えて、標準の歌声と同じ工程を通す。伴奏・楽譜・合成・コーラスは、標準の歌声と共通。キャラクターは、標準の歌ができてから VOICEVOX が歌う。"""
         self.assertFalse(set(ms.DESIGNS) & set(ms.CHARACTERS))
         plain, husky, metan = ({s.key: s for s in ms.steps_of("t", 6, True, who)} for who in ("", "husky", "metan"))
-        self.assertEqual(set(husky) - set(plain), {f"{k}_husky_flow_e" for k in ("voice", "takes", "comp", "more")} | {"mix_song_v6_husky", "check_song_v6_husky"})
-        self.assertEqual(set(plain) - set(husky), {f"{k}_flow_e" for k in ("voice", "takes", "comp", "more")} | {"mix_song_v6", "check_song_v6"})
+        self.assertEqual(set(husky) - set(plain), {f"{k}_husky_flow_e" for k in ("voice", "takes", "comp", "more")} | {f"{k}_song_v6_husky" for k in ("mix", "check", "ai")})
+        self.assertEqual(set(plain) - set(husky), {f"{k}_flow_e" for k in ("voice", "takes", "comp", "more")} | {f"{k}_song_v6" for k in ("mix", "check", "ai")})
         like = lambda steps, key: Path(steps[key].chains[0][0][steps[key].chains[0][0].index("--like") + 1]).name  # noqa: E731
         self.assertEqual((like(plain, "voice_flow_e"), like(husky, "voice_husky_flow_e")), ("lead.wav", "husky.wav"))
         self.assertEqual(husky["voice_husky_flow_e"].needs, plain["voice_flow_e"].needs)
-        self.assertLessEqual(set(plain) - {"mix_song_v6", "check_song_v6"}, set(metan))
+        self.assertLessEqual(set(plain) - {"mix_song_v6", "check_song_v6", "ai_song_v6"}, set(metan))
 
     def test_a_new_sample_redoes_the_voice(self):
         """声の見本を作り直したら、その声の工程だけをやり直す。標準の歌声の曲は、作り直しにならない。"""
@@ -291,6 +324,9 @@ class Steps(Folder):
         score["match"]["all"] = 0.85                                                      # 歌詞も合っていない
         ms.write(ms.OLD / "work" / "fs_t" / "lead_words" / "score.json", score)
         self.assertIn("文字の数", ms.outlook("t", 5))
+        ms.write(ms.OLD / "work" / "fs_t" / "lead_words" / "score.json", {**score, "edited": {"changed": 3}})            # OpenUtau で直した楽譜。歌詞のせいにしない
+        self.assertRegex(ms.outlook("t", 5), "^直した楽譜では、主旋律と.*わざと離したのなら")
+        self.assertNotIn("文字の数", ms.outlook("t", 5))
 
     def test_the_number_asked_before_is_kept(self):
         """番号を書かずに続きを頼まれたら、前と同じ番号で作る。標準の番号を変えたあとでも、途中の曲が別の番号に変わらない。"""
@@ -306,7 +342,8 @@ class Steps(Folder):
         steps = ms.steps_of("t", 5)
         self.assertEqual([s.key for s in ms.only(steps, "score")], ["split", "read", "plan", "choose", "score_words"])
         self.assertEqual([s.key for s in ms.only(steps, "plan")], ["read", "plan"])
-        self.assertEqual(len(ms.only(steps, "check")), len(steps))
+        self.assertEqual([s.key for s in steps if s not in ms.only(steps, "check")], ["ai_song_v5"])
+        self.assertEqual([s.key for s in steps if s not in ms.only(steps, "ai")], ["check_song_v5"])
         self.assertRaises(ms.Failed, ms.only, steps, "scores")
 
     def test_the_song_before_is_kept(self):
@@ -383,6 +420,20 @@ class Running(Folder):
             self.runner(*steps).run()
         self.assertIn("字数が多すぎます", str(seen.exception))
         self.assertEqual(ms.finished("t", steps), {"b"})                              # 動いていたほうは終わらせてある
+
+    def test_a_finish_that_fails_does_not_stop_the_song(self):
+        """仕上げ (AI ミックス) だけができなくても、できた曲は渡す。もう一度頼むと、その仕上げだけをやり直す。"""
+        write = "made.write_text('')"
+        steps = self.step("a", write), self.step("b", "sys.exit('混ぜられません')", "a")._replace(extra=True), self.step("c", write, "a")
+        run = self.runner(*steps)
+        self.assertEqual(run.missed, "")
+        run.run()
+        self.assertRegex(run.missed, "^「b」だけができませんでした。混ぜられません")
+        self.assertEqual(([e["step"] for e in self.said if e["what"] == "missed"], ms.finished("t", steps)), (["b"], {"a", "c"}))
+        again = steps[0], self.step("b", write, "a")._replace(extra=True), steps[2]
+        run = self.runner(*again)
+        run.run()
+        self.assertEqual((run.missed, [e["step"] for e in self.said if e["what"] == "done"]), ("", ["b"]))
 
     def test_a_step_that_makes_nothing_fails(self):
         self.assertRaises(ms.Failed, self.runner(self.step("a", "pass")).run)

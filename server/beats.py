@@ -9,6 +9,8 @@ librosa.beat.beat_track をやめた理由 (2026-12-23、手元の 35 曲で確�
 
 ここでは曲全体の立ち上がりの周期からテンポを決め、一定のテンポの格子からのずれだけを追う。拍を数え落とすことは無い。
 裏拍を強く弾く所 (8 分の食い) で、追っている位置が半拍ずれることがある。テンポが一定の曲なら、1 つの位置にそろえ直す (one_phase、2026-12-27)。
+機械で作った曲 (ダンス曲など) は、はじめから終わりまで 1 ミリ秒の単位で同じ速さ。ドラムの無い所でシンセの裏拍に引かれて少しずつ滑っていたら、1 本のまっすぐな線に置き直す
+(strict、2026-12-29。曲 15 は、サビの小節の頭を 16 分 1 つ遅く読んだために、言葉が弱い 16 分から始まり、「なんかずれている」と 2 度言われた)。
 曲の途中でテンポが大きく変わる曲は苦手で、clear (拍のはっきりしている度合い) が下がる。歌付与では、そういう曲を見分けて、採譜の拍を使う
 (lead_placement.map_of、2026-12-28)。smoothed は、そのときに 20 ms 刻みの拍をならすもの。
 """
@@ -33,6 +35,9 @@ REACH = 8                         # 前後何拍の立ち上がりを合わせ�
 MOVE_COST = 0.15                  # ずれを 1/48 拍動かすことの罰
 STRETCH = 16                      # 同じ速さがこれだけ (拍) 続いた所を、ひと続きとみる
 STEADY = 0.8                      # 曲のこれだけが同じ速さの続きなら、テンポは一定とみる
+WINDOW, SHARP = 8.0, 0.25          # 機械で作った曲かどうかを見る区間の長さ (秒) と、16 分の打点がはっきりしているとみる度合い
+MACHINE, EVEN = 0.6, 0.008         # はっきりした区間がこれだけあって、その位置のばらつきがこれ (秒) より小さければ、機械で作った曲 (手元の 19 曲で、機械 2〜7 ms、人の演奏 19〜33 ms)
+STRAY = 1 / 8                      # 追っている位置が、まっすぐな線からこれ (拍) より離れて STRETCH 拍続いたら、置き直す
 MIN_CLEAR = 1.7                   # 拍の位置の立ち上がりが平均の何倍か。これ未満は拍の無い音とみる (雑音で 1.3〜1.6、曲で 2.2〜6)
 
 
@@ -156,18 +161,64 @@ def one_phase(shift: np.ndarray, comb: np.ndarray, low: np.ndarray) -> Optional[
     return at[n, path[::-1]]
 
 
+def strict(onset: np.ndarray, fps: float, period: float, shift: np.ndarray, sharp: np.ndarray, low: np.ndarray) -> Optional[np.ndarray]:
+    """機械で作った、速さのまったく変わらない曲で、追っている位置がさまよっていたら、1 本のまっすぐな線のずれ (1/48 拍、小数)。そうでなければ None。
+
+    線は、曲全体の立ち上がり (sharp = 拍ごとに 48 に分けた表) がいちばん集まる所。そのあと WINDOW 秒ごとに 16 分の打点の位置を測り、速さと位置を 1 ミリ秒の単位まで合わせる。
+    人が弾いた曲は、その位置がそろわないので、ここでは何もしない。ふつうに追えている曲にも、さわらない。"""
+    count = len(shift)
+    n = np.arange(count)
+    if count < 4 * STRETCH:
+        return None
+    best = (-1.0, 0.0, 0)
+    for pace in np.arange(-0.25, 0.25001, 0.0025):
+        at = (np.round(pace * n).astype(int)[:, None] + np.arange(STEPS)[None]) % STEPS
+        score = sharp[n[:, None], at].mean(0)
+        if score.max() > best[0]:
+            best = (float(score.max()), float(pace), int(score.argmax()))
+    _, pace, first = best
+    grid, start = period * (1 + pace / STEPS), first / STEPS * period             # 線の 1 拍の長さと、拍 0 の時刻 (秒)
+    times, hits, size = np.arange(len(onset)) / fps, np.maximum(0.0, onset - np.percentile(onset, 60)), int(WINDOW * fps)
+    middles, away, weights = [], [], []
+    for a in range(0, len(onset) - size + 1, size):
+        z = np.sum(hits[a:a + size] * np.exp(2j * np.pi * 4 * (times[a:a + size] - start) / grid))
+        if abs(z) > SHARP * hits[a:a + size].sum() > 0:
+            middles.append(times[a] + WINDOW / 2)
+            away.append(np.angle(z))
+            weights.append(abs(z))
+    if len(away) < max(4, MACHINE * (len(onset) // size)):
+        return None
+    usual = np.angle(np.sum(np.array(weights) * np.exp(1j * np.array(away))))      # 16 分の打点は、拍の線から少し離れた所に集まることがある (高い音の立ち上がりは早い)。そのまわりのばらつきだけを見る
+    away = np.angle(np.exp(1j * (np.array(away) - usual))) * grid / (8 * np.pi)
+    slope, level = np.polyfit(middles, away, 1)
+    if np.std(away - (slope * np.array(middles) + level)) > EVEN:
+        return None
+    line = ((start + level + n * grid) * (1 + slope) - n * period) / period * STEPS
+    line -= STEPS * np.round(np.median(line - shift) / STEPS)
+    astray = np.abs((shift - line + STEPS / 2) % STEPS - STEPS / 2) > STRAY * STEPS
+    if np.convolve(astray, np.ones(STRETCH), "valid").max() < STRETCH:
+        return None
+    votes = []                                                                    # 表と裏のどちらが拍か (one_phase と同じ決め方)
+    for side in (0.0, STEPS / 2):
+        at = np.round(line + side).astype(int)
+        held = np.mean(np.abs((shift - line - side + STEPS / 2) % STEPS - STEPS / 2) <= STRAY * STEPS)
+        votes.append(held + float(np.mean([low[n, (at + d) % STEPS] for d in (-1, 0, 1)])))
+    return line + int(np.argmax(votes)) * STEPS / 2
+
+
 def lay_grid(onset: np.ndarray, fps: float, tempo: float, duration: float, low: Optional[np.ndarray] = None) -> tuple:
-    """曲の頭から終わりまでの拍の時刻と、はっきりしている度合い。low (低音の立ち上がり) があれば、半拍の滑りも直す。"""
+    """曲の頭から終わりまでの拍の時刻と、はっきりしている度合い。low (低音の立ち上がり) があれば、半拍の滑りと、機械で作った曲での迷いも直す。"""
     from scipy.ndimage import convolve1d, gaussian_filter1d
     period = 60.0 / tempo
     count = int(np.ceil(duration / period)) + 1
     times = (np.arange(count * STEPS) / STEPS) * period
     around = np.hanning(2 * REACH + 3)[1:-1]
 
-    def folded(env: np.ndarray) -> np.ndarray:
+    def folded(env: np.ndarray, near: bool = True) -> np.ndarray:
         smooth = gaussian_filter1d(env, 0.018 * fps)
         table = np.interp(times * fps, np.arange(len(smooth)), smooth, right=0.0).reshape(count, STEPS)
-        table = convolve1d(table, around / around.sum(), axis=0, mode="nearest")
+        if near:
+            table = convolve1d(table, around / around.sum(), axis=0, mode="nearest")
         return table / (table.mean() + 1e-9)
 
     comb = folded(onset)
@@ -184,9 +235,12 @@ def lay_grid(onset: np.ndarray, fps: float, tempo: float, duration: float, low: 
         path.append(path[-1] - int(moves[choice[path[-1] % STEPS]]))        # 一周しても戻さない: 拍の番号とずれが食い違わない
     shift = np.array(path[::-1])
     if low is not None:
-        kept = one_phase(shift, comb, folded(low))
+        deep = folded(low)
+        kept = one_phase(shift, comb, deep)
         shift = shift if kept is None else kept
-    clear = float(np.mean(comb[np.arange(count), shift % STEPS]))
+        line = strict(onset, fps, period, shift, folded(onset, near=False), deep)
+        shift = shift if line is None else line
+    clear = float(np.mean(comb[np.arange(count), np.round(shift).astype(int) % STEPS]))
     beats = (np.arange(count) + (shift - STEPS * (shift[0] // STEPS)) / STEPS) * period
     lead = int(np.floor(beats[0] / period + 0.25))
     beats = np.concatenate([beats[0] - period * np.arange(lead, 0, -1), beats])

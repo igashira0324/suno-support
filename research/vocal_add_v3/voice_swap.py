@@ -8,6 +8,7 @@
 BREAK 秒より長い休みは変換に渡さず、あとで無音として戻す (変換は 1.2 秒の声に 1 秒ほどかかるので、歌の少ないコーラスほど早く済む)。
 歌付与の仕事 (make_song.py) から呼ばれたときは、続けて頼まれている変換もここで一緒に済ませる (モデルの読み込みが 1 回で済み、コーラス 4 本で 45 秒ほど早い)。
 次に呼ばれたときは、その声を使って重ねる所だけを行う。1 本ずつ変換させるには、環境変数 VOICE_TOGETHER=0。
+変換する声の隣に pitch.npy (line_up.py が、拍に合わせて直した高さの線) があれば、高さは、声から読む代わりに、それを使う。
 出力: work/fs_<ov_…>/<out>/{like.wav, short.wav, kept.json, voice.wav, vocal.wav, mix.wav, score.json}。言葉は flash_words.py で測る。
 """
 from __future__ import annotations
@@ -133,6 +134,16 @@ def options() -> argparse.ArgumentParser:
     return ap
 
 
+def height_of(kept: List[Tuple[float, float, float]], line: np.ndarray, seconds: float, rate: int = 100) -> np.ndarray:
+    """高さの線 (曲の時刻、1 秒に rate 個) から、without_breaks で残した所だけを、抜いた声と同じ並びで取り出す。seconds = 抜いた声の長さ。"""
+    at = np.arange(int(np.ceil(seconds * rate))) / rate
+    out = np.zeros(len(at), np.float32)
+    for start, end, begin in kept:
+        here = (at >= begin) & (at < begin + end - start)
+        out[here] = line[np.minimum(np.round((at[here] - begin + start) * rate).astype(int), len(line) - 1)]
+    return out
+
+
 def sung_by(a: argparse.Namespace) -> Tuple[Path, bool]:
     """変換する声と、それが音作りの前のものか。音作りの前の声が無ければ、音作りの後の声を使う。"""
     source = HERE / "work" / f"fs_{a.task}" / a.of / "voice.wav"
@@ -142,7 +153,7 @@ def sung_by(a: argparse.Namespace) -> Tuple[Path, bool]:
 def mark_of(a: argparse.Namespace) -> str:
     """何を、何に似せて、何段で変換したか。声を先に変換しておいたとき、頼まれたものと同じかを確かめる。"""
     like = Path(a.like) if a.like.lower().endswith(".wav") else HERE / "work" / f"fs_{a.task}" / a.like / "vocal.wav"
-    seen = [(str(f), f.stat().st_size, f.stat().st_mtime_ns) if f.exists() else str(f) for f in (sung_by(a)[0], like)]
+    seen = [(str(f), f.stat().st_size, f.stat().st_mtime_ns) if f.exists() else str(f) for f in (sung_by(a)[0], like, sung_by(a)[0].with_name("pitch.npy"))]
     return json.dumps([seen, a.steps], ensure_ascii=False)
 
 
@@ -181,6 +192,9 @@ def convert(jobs: List[argparse.Namespace]) -> None:
         short, kept = without_breaks(whole.mean(1), rate)
         sf.write(str(out / "short.wav"), short, rate, subtype="PCM_24")
         (out / "kept.json").write_text(json.dumps(kept), encoding="utf-8")
+        line = sung_by(a)[0].with_name("pitch.npy")
+        if line.exists():
+            np.save(made / "pitch.npy", height_of(kept, np.load(line), len(short) / rate))
         lengths.append(f"{len(whole) / rate:.0f} 秒のうち、歌のある {len(short) / rate:.0f} 秒")
         command += ["--job", str(out / "short.wav"), str(out / "like.wav"), str(made)]
     with Lease():

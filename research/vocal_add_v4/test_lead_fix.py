@@ -1,6 +1,8 @@
+import tempfile
 import unittest
+from pathlib import Path
 
-from lead_fix import lifted, merged, replaced, without, written
+from lead_fix import APART, hold, joined, lifted, merged, read, replaced, without, write, written
 
 LONG_AND_TICKS = [(0.0, 1.6, "80\t1"), (1.6, 1.8, "78\t1"), (1.8, 2.0, "75\t1"), (2.5, 2.7, "75\t1"), (4.0, 5.6, "77\t1"), (5.6, 5.8, "75\t1"), (5.8, 6.0, "75\t1")]
 
@@ -18,6 +20,31 @@ class MergedTest(unittest.TestCase):
 
     def test_two_places_side_by_side(self) -> None:
         self.assertEqual(len(merged(LONG_AND_TICKS, [(0, 3), (5, 9)])), 4)
+
+    def test_one_long_note_that_ducks_on_every_beat_is_one_note(self) -> None:
+        """曲 16: 128 BPM の 8 分は 0.234 秒。のばしたドの 5 つぶんが 1 つになり、続くファ・ソ・ラは、短くても旋律なので残る。"""
+        step = 15 / 64
+        tune = [(round(k * step, 4), round((k + 1) * step, 4), f"{p}\t1") for k, p in enumerate((85, 85, 85, 85, 85, 90, 92, 93, 88, 88, 90, 90, 90))]
+        self.assertEqual([(r[2][:2], round((r[1] - r[0]) / step)) for r in joined(tune, [(0, 9)])],
+                         [("85", 5), ("90", 1), ("92", 1), ("93", 1), ("88", 1), ("88", 1), ("90", 3)])             # 2 つだけの続きは、弾き直しとみなす
+        self.assertEqual(joined(tune, [(5, 9)]), tune)                                                          # 範囲の外は、そのまま
+
+    def test_joining_from_the_screen_can_be_undone(self) -> None:
+        """手で直した所のある採譜を、画面でまとめて、戻す。2 度押しても同じ。"""
+        with tempfile.TemporaryDirectory() as folder:
+            lab = Path(folder) / "melody_full.lab"
+            fixed = [(0.0, 0.2, "60\t1"), (0.2, 0.4, "60\t1"), (0.4, 0.6, "60\t1"), (0.6, 1.6, "64\t1")]
+            write(lab, fixed)
+            for _ in range(2):
+                hold(lab, True)
+                self.assertEqual((read(lab), lab.with_name(APART).exists()), ([(0.0, 0.6, "60\t1"), (0.6, 1.6, "64\t1")], True))
+            for _ in range(2):
+                hold(lab, False)
+                self.assertEqual((read(lab), lab.with_name(APART).exists()), (fixed, False))
+
+    def test_notes_struck_again_after_a_rest_are_not_joined(self) -> None:
+        apart = [(0.0, 0.2, "60\t1"), (0.3, 0.5, "60\t1"), (0.6, 0.8, "60\t1"), (0.9, 2.0, "60\t1")]
+        self.assertEqual(joined(apart, [(0, 9)]), apart)
 
     def test_one_low_note_goes_up_an_octave(self) -> None:
         self.assertEqual([r[2] for r in lifted(LONG_AND_TICKS[:3], [(1.6, 1.8)])], ["80\t1", "90\t1", "75\t1"])

@@ -4,20 +4,27 @@
   GET  /api/song-vocal/songs    これまでに作った曲と、途中で止まっている曲
   POST /api/song-vocal/where    始める前に、歌詞の各セクションを歌う位置を見る (初めての伴奏は 1〜2 分)
   POST /api/song-vocal/melody   歌詞を書く前に、1 行に何文字入るか (主旋律の音の数) を見る
+  POST /api/song-vocal/hold     同じ高さの短い音の続きを、1 つの長い音にまとめて読む・もとの採譜に戻す
   GET  /api/song-vocal/instrumental/{song}   作った曲の伴奏 (位置を確かめるときの試聴用)
   POST /api/song-vocal/start    始める。新しい曲は instrumental_url と lyrics、作った曲の別の版や続きは song を渡す
                                 様子は GET /task/{id}、止めるのは POST /task/{id}/cancel
+  POST /api/song-vocal/mix      できた歌を、歌い直さずに混ぜ直す (AI ミックス。CPU だけで 1 分ほど)。ミキサーで動かした内容も、ここから仕上げる
+  GET  /api/song-vocal/desk     ミキサーを開く (トラック・行・波形・歌い直しの候補)。/desk/sound・/desk/take が音、/desk/power が大きさの計算用の表
+  POST /api/song-vocal/score    楽譜を OpenUtau で開く・直した楽譜を使うと決める・はじめの楽譜に戻す。歌い直しは、そのあとの /start
 """
 
 import os
 import uuid
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Literal, NamedTuple, Optional
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+import song_desk_service as desks
+import song_mix_service as mixing
+import song_score_service as scores
 import song_vocal_service as service
 from core.config import settings
 from core.utils import resolve_web_path
@@ -44,12 +51,17 @@ class StartRequest(BaseModel):
 @router.get("/health")
 def health():
     missing = missing_parts()
-    return {"ready": not missing, "missing": missing, "busy": service.gpu_turn.in_the_way(), "versions": service.versions(), "singers": service.singers(), "bands": service.bands(), "task_id": service.running()}
+    return {"ready": not missing, "missing": missing, "busy": service.gpu_turn.in_the_way(), "versions": service.versions(), "singers": service.singers(), "bands": service.bands(), "openutau": scores.ready(), "task_id": service.running()}
 
 
 @router.get("/songs")
 def songs():
-    return {"songs": service.songs()}
+    found = service.songs()
+    for song in found:
+        for made in song["versions"]:
+            kind = [made[k] for k in ("song", "version", "chorus", "singer", "band")]
+            made["mix"], made["score"] = mixing.result_of(*kind), scores.state_of(*kind)
+    return {"songs": found}
 
 
 def _instrumental(raw: str) -> Path:
@@ -118,6 +130,17 @@ def melody(request: MelodyRequest):
     return _looked(request.instrumental_url, service.counts)
 
 
+class HoldRequest(MelodyRequest):
+    on: bool
+
+
+@router.post("/hold")
+def hold(request: HoldRequest):
+    if not service.hold(_instrumental(request.instrumental_url), request.on):
+        raise HTTPException(status_code=409, detail="まだ主旋律を読んでいません。先に、歌う位置を確かめてください")
+    return {"on": request.on}
+
+
 @router.post("/start")
 def start(request: StartRequest, background: BackgroundTasks):
     if request.version not in VERSIONS:
@@ -154,3 +177,93 @@ def start(request: StartRequest, background: BackgroundTasks):
         raise HTTPException(status_code=409, detail=str(problem)) from problem
     background.add_task(service.run, task_id, name, request.version, request.chorus, request.singer, request.band)
     return {"task_id": task_id, "song": name}
+
+
+class Which(NamedTuple):
+    """作った曲の、どの版か"""
+    song: str
+    version: int
+    chorus: bool
+    singer: str
+
+
+def _which(song: str, version: int = DEFAULT_VERSION, chorus: bool = True, singer: str = "") -> Which:
+    _source_of(song)
+    if version not in VERSIONS or singer not in {s["key"] for s in service.singers()}:
+        raise HTTPException(status_code=400, detail="その版は選べません")
+    return Which(song, version, chorus, singer)
+
+
+class MixRequest(BaseModel):
+    song: str
+    version: int = DEFAULT_VERSION
+    chorus: bool = True
+    singer: str = Field("", max_length=40)
+    moves: Dict[str, Any] = Field(default_factory=dict, description="ミキサーで動かした内容 (形は research/vocal_add_v4/mix_desk.py)。空なら自動のまま")
+    tracks: bool = Field(False, description="DAW に並べるための、トラックごとの WAV も書き出す")
+
+
+@router.post("/mix")
+def mix(request: MixRequest, background: BackgroundTasks):
+    which = _which(request.song, request.version, request.chorus, request.singer)
+    try:
+        moves = desks.mix_desk.clean(request.moves)
+    except desks.mix_desk.Bad as problem:
+        raise HTTPException(status_code=400, detail=str(problem)) from problem
+    if reason := mixing.blocked(*which):
+        raise HTTPException(status_code=409, detail=reason)
+    task_id = str(uuid.uuid4())
+    try:
+        service.new_task(task_id, *which, mixing=True)
+    except RuntimeError as problem:
+        raise HTTPException(status_code=409, detail=str(problem)) from problem
+    background.add_task(mixing.run, task_id, *which, moves, request.tracks)
+    return {"task_id": task_id, "song": request.song}
+
+
+def _desk(ask, *what):
+    try:
+        got = ask(*what)
+    except desks.NotReady as problem:
+        raise HTTPException(status_code=409, detail=str(problem)) from problem
+    return Response(got, media_type="application/octet-stream", headers={"Cache-Control": "no-store"}) if isinstance(got, bytes) else got      # 音は大きいので、ブラウザに残さない
+
+
+@router.get("/desk")
+def desk(which: Which = Depends(_which)):
+    return _desk(desks.opened, *which)
+
+
+@router.get("/desk/sound")
+def desk_sound(stamp: str, at: int = Query(ge=0), which: Which = Depends(_which)):
+    return _desk(desks.sound, *which, stamp, at)
+
+
+@router.get("/desk/power")
+def desk_power(stamp: str, which: Which = Depends(_which)):
+    return _desk(desks.power, *which, stamp)
+
+
+@router.get("/desk/take")
+def desk_take(stamp: str, line: str, take: str, which: Which = Depends(_which)):
+    return _desk(desks.take, *which, stamp, line, take)
+
+
+class ScoreRequest(BaseModel):
+    song: str
+    version: int = DEFAULT_VERSION
+    do: Literal["open", "use", "first"] = Field(description="open = OpenUtau で開く、use = 直した楽譜で歌うことにする、first = はじめの楽譜に戻す")
+
+
+@router.post("/score")
+def score(request: ScoreRequest):
+    _source_of(request.song)
+    if request.version not in VERSIONS:
+        raise HTTPException(status_code=400, detail=f"番号は {'・'.join(map(str, VERSIONS))} から選んでください")
+    try:
+        if request.do == "open":
+            return {"path": scores.open_score(request.song, request.version)}
+        scores.choose(request.song, request.version, first=request.do == "first")
+    except scores.Broken as problem:
+        raise HTTPException(status_code=409, detail=str(problem)) from problem
+    return {"path": None}

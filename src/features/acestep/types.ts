@@ -158,6 +158,7 @@ export interface OverlayPlan {
     }[];
     tuned?: boolean;                 // 主旋律も見て置いたか (主旋律をなぞって歌うときだけ)
     notice?: string;                 // 伴奏について知らせたいこと (もう歌が入っている、など)
+    hold?: { on: boolean; at: number[]; seems?: 'one' | 'many' | '' } | null;       // 同じ高さの短い音の続きを、1 つの長い音にまとめて読んでいるか。at = 聴いて確かめる所 (秒)
     key?: { steps: number; now: number } | null;       // 旋律の音域が広すぎるときに勧めるキー (半音)。now = いまのキーで、声の音域から出る時間の割合
 }
 

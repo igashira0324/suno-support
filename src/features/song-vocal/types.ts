@@ -1,4 +1,5 @@
 /** 「インストに歌を付ける」(ACE Music タブ)。サーバー側は server/song_vocal_service.py。 */
+import { Moves } from './mixer/moves';
 
 export interface Version {
     number: number;
@@ -46,7 +47,15 @@ export interface Health {
     versions: Version[];
     singers: Singer[];
     bands: Band[];
+    openutau?: boolean;              // OpenUtau (楽譜を直すソフト) が入っている
     task_id: string | null;          // いま動いている仕事
+}
+
+/** 同じ高さの短い音の続きを、1 つの長い音にまとめて読んでいるか。at = 聴いて確かめる所 (秒)、seems = 測った見込み (one = のばした音、many = 打ち直した音) */
+export interface Hold {
+    on: boolean;
+    at: number[];
+    seems?: 'one' | 'many' | '';
 }
 
 /** 歌詞を書く前の目安 (server/lead_placement.py melody)。parts = 曲の区切り、lines = その中の 1 行ぶんずつ */
@@ -56,6 +65,7 @@ export interface MelodyCounts {
     bpm: number;
     duration: number;
     notice: string;                  // 伴奏について知らせたいこと (もう歌が入っている、など)
+    hold?: Hold | null;
     audio_url: string;
     // notes = 主旋律の音の数、most = 乗せられる文字の上限、phrases = 旋律の切れ目で分けた数 (行の分かれ目とは限らない)
     parts: { start: number; end: number; lines: { start: number; notes: number; most: number }[]; phrases?: { start: number; notes: number }[] }[];
@@ -70,6 +80,32 @@ export interface Check {
     fix: string;
 }
 
+/** できた歌を混ぜ直したもの (server/song_mix_service.py)。標準の仕上げで、もとの仕上げの隣に並べる */
+export interface MixResult {
+    audio_url: string;
+    vocals_url: string;
+    wav_url: string | null;
+    made_at: number;
+    old: boolean;                    // 混ぜ直したあとで、歌を作り直した
+    ok: boolean;
+    checks: Check[];
+    moves: Moves;                    // ミキサーで動かした内容。空なら、自動のまま
+    desk: boolean;                   // ミキサーを開ける (前に作った AI ミックスには、まだ音が置いてない)
+    says: { what: string; did: string; why: string }[];                                                     // 曲全体でしたこと
+    lines: { at: number; end: number; clock: string; label: string; text: string; did: string; why: string }[];      // 1 行ずつ直した所
+    tracks: string | null;           // DAW 用に、トラックごとに書き出したフォルダ
+}
+
+/** OpenUtau で開いた楽譜の様子 (server/song_score_service.py) */
+export interface ScoreState {
+    path: string;
+    changed: number;                 // はじめの楽譜から直した音の数
+    edits: { at: number; clock: string; kana: string; did: string }[];      // どの音を、どう直したか
+    used: boolean;                   // いまの楽譜を使うと決めてある
+    sung: boolean;                   // いまの歌が、その楽譜で歌ったもの
+    problem: string;                 // このままでは歌えないわけ。無ければ空
+}
+
 export interface SongResult extends Kind {
     song: string;
     title: string;
@@ -81,6 +117,8 @@ export interface SongResult extends Kind {
     audio_url: string;
     vocals_url: string;
     wav_url: string | null;
+    mix?: MixResult | null;                                        // AI ミックス。まだなら null
+    score?: ScoreState | null;                                     // OpenUtau で開いたことがなければ null
 }
 
 export interface Song {
@@ -93,6 +131,7 @@ export interface Song {
     versions: SongResult[];                                        // 新しい順
     unfinished: Kind | null;                                       // 途中で止まっている版
     task_id: string | null;
+    anew?: string;                                                 // 作り直しをすすめるわけ (拍の読み違いが見つかった、前の作り方の曲)。要らなければ空
 }
 
 export interface Step {
@@ -104,14 +143,16 @@ export interface Step {
 
 export interface SongTask extends Partial<Kind> {
     status: 'processing' | 'completed' | 'failed' | 'cancelled';
+    song?: string;
+    mixing?: boolean;                                              // できた歌の混ぜ直し (AI ミックス)
     progress?: number;
     stage?: string;
     notice?: string;                                               // 伴奏について知らせたいこと (もう歌が入っている、など)
     error?: string;
+    missed?: string;                                               // 曲はできたが、AI ミックスだけができなかった
     title?: string;
     minutes_left?: number;
     steps?: Step[];
-    result?: SongResult;
 }
 
 export type StartParams =

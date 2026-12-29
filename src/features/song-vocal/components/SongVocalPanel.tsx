@@ -6,7 +6,9 @@ import { useObjectUrl } from '../../../hooks/useObjectUrl';
 import { PlacementPanel } from '../../acestep/components/PlacementPanel';
 import { OverlayPlan } from '../../acestep/types';
 import { songVocalApi } from '../api';
+import { Moves } from '../mixer/moves';
 import { Health, Kind, readBand, Song, SongTask, StartParams } from '../types';
+import { HoldChoice } from './HoldChoice';
 import { MelodyGuide } from './MelodyGuide';
 import { SongProgress } from './SongProgress';
 import { SongResultCard } from './SongResultCard';
@@ -73,6 +75,14 @@ export const SongVocalPanel: React.FC = () => {
         return () => stopWatch.current?.();
     }, [check, follow, refresh]);
 
+    const scored = songs.some(song => song.versions.some(made => made.score));      // OpenUtau で開いた楽譜がある。直して戻ってきたら、直した音の数を出す
+    useEffect(() => {
+        if (!scored) return undefined;
+        const back = () => { void refresh(); };
+        window.addEventListener('focus', back);
+        return () => window.removeEventListener('focus', back);
+    }, [scored, refresh]);
+
     const choose = (picked?: File | null) => {
         if (!picked) return;
         if (!isAudioFile(picked)) {
@@ -117,27 +127,47 @@ export const SongVocalPanel: React.FC = () => {
         return plan;
     };
 
-    const start = async (params: () => Promise<StartParams>) => {
+    /** 同じ高さの短い音の続きを、1 つの長い音として読むかを替える */
+    const hold = async (on: boolean) => { await songVocalApi.hold(await path(), on); };
+
+    /** 仕事を始めて、終わるまで様子を見る。first = 様子が届くまでの表示 */
+    const begin = async (ask: () => Promise<{ task_id: string }>, first: SongTask | null = null) => {
         if (starting || taskId) return;
         setStarting(true);
         setError(null);
-        setTask(null);
+        setTask(first);
         try {
-            follow((await songVocalApi.start(await params())).task_id);
+            follow((await ask()).task_id);
             void refresh();                                       // 一覧の「途中で止まっています」を消す
         } catch (e) {
-            setError(message(e));
+            if (first) setTask({ ...first, status: 'failed', error: message(e) });      // 混ぜ直しの失敗は、押したカードの中に出す
+            else setError(message(e));
         } finally {
             setStarting(false);
             check().catch(() => undefined);                       // GPU の知らせを、いまのものにする
         }
     };
+    const start = (params: () => Promise<StartParams>) => begin(async () => songVocalApi.start(await params()));
+    const mix = (song: string) => (kind: Kind, moves: Moves, tracks: boolean) =>
+        begin(() => songVocalApi.mix(song, kind, moves, tracks), { status: 'processing', progress: 0, stage: '準備中', mixing: true, song, ...kind });
+    /** 楽譜を OpenUtau で開く・はじめの楽譜に戻す */
+    const scoreOf = (song: string, version: number) => {
+        const ask = (action: 'open' | 'first') => async () => { await songVocalApi.score(song, version, action); await refresh(); };
+        return { open: ask('open'), reset: ask('first') };
+    };
+    const sing = (song: string) => (kind: Kind, first: boolean) =>
+        begin(async () => { await songVocalApi.score(song, kind.version, first ? 'first' : 'use'); return songVocalApi.start({ song, ...kind }); });
+    /** この版の混ぜ直しの様子 */
+    const mixOf = (song: string, kind: Kind) => (task?.mixing && task.song === song && task.version === kind.version && task.chorus === kind.chorus && (task.singer ?? '') === kind.singer && !kind.band ? task : null);
 
     const busy = starting || taskId !== null;
     const chosen = version ?? health?.versions.find(v => v.default)?.number ?? 6;
     const hasSource = !!file || !!kept;
     const canStart = !busy && !!health?.ready && hasSource && !!lyrics.trim();
     const again = (song: string) => (kind: Kind) => start(async () => ({ song, ...kind }));
+    /** 前に作った曲を、新しい作り方で、別の曲として作り直す (前の曲は残る) */
+    const renew = ({ instrumental, lyrics, title, caption, key, versions: [{ version, chorus, singer, band }] }: Song) =>
+        start(async () => ({ instrumental_url: instrumental, lyrics, title, caption, key, version, chorus, singer, band }));
     const singers = health?.singers ?? [];
     const singer = wantedSinger ?? singers.find(s => s.default)?.key ?? '';
     const bands = health?.bands ?? [];
@@ -153,7 +183,7 @@ export const SongVocalPanel: React.FC = () => {
                     インストに歌を付ける
                 </h2>
                 <p className="text-xs text-slate-400 mt-1">
-                    インストの主旋律をなぞって歌い、後半へ向けてソプラノ・アルトのコーラスが厚くなります。4 分の曲で 30 分ほどかかります。
+                    インストの主旋律をなぞって歌い、後半へ向けてソプラノ・アルトのコーラスが厚くなります。4 分の曲で 30〜40 分かかります。
                     日本語の歌詞と、4 拍子で、はっきりした旋律のある曲に向いています。
                 </p>
             </div>
@@ -190,7 +220,7 @@ export const SongVocalPanel: React.FC = () => {
                 <input className={field} value={title} maxLength={120} onChange={e => setTitle(e.target.value)} />
             </label>
 
-            <MelodyGuide source={file ?? kept?.instrumental ?? null} disabled={busy} onAsk={async () => songVocalApi.melody(await path())} />
+            <MelodyGuide source={file ?? kept?.instrumental ?? null} disabled={busy} onAsk={async () => songVocalApi.melody(await path())} onHold={hold} />
 
             <label className="block space-y-1">
                 <span className="text-xs font-bold text-slate-400">歌詞（1 行を 1 フレーズに。見出しで区切る）</span>
@@ -200,7 +230,8 @@ export const SongVocalPanel: React.FC = () => {
 
             <PlacementPanel source={file ?? kept?.instrumental ?? null} lyrics={lyrics}
                 waitNote="伴奏と主旋律を読んでいます（初めての曲は 1〜2 分）"
-                disabled={busy} onLyrics={setLyrics} onPlan={where} />
+                disabled={busy} onLyrics={setLyrics} onPlan={where}
+                extra={(plan, listen, again) => plan.hold && <HoldChoice hold={plan.hold} disabled={busy} onListen={listen} onChange={async on => { await hold(on); await again(); }} />} />
 
             <div className="space-y-1">
                 <label className="flex flex-wrap items-center gap-2 text-xs font-bold text-slate-400">
@@ -307,9 +338,10 @@ export const SongVocalPanel: React.FC = () => {
             </div>
 
             {error && <p role="alert" className="whitespace-pre-wrap p-3 rounded-lg bg-red-950/40 border border-red-500/40 text-xs text-red-200">{error}</p>}
-            {busy && <SongProgress task={task} kind={task?.version ? nameOf({ version: task.version, chorus: task.chorus ?? true, singer: task.singer ?? '', band: task.band ?? '' }) : ''} onCancel={taskId ? () => { songVocalApi.cancel(taskId).catch(e => setError(message(e))); } : undefined} />}
-            {!busy && task?.status === 'failed' && <p role="alert" className="whitespace-pre-wrap p-3 rounded-lg bg-red-950/40 border border-red-500/40 text-xs text-red-200">{task.error}</p>}
-            {!busy && task?.status === 'cancelled' && <p className="text-sm text-slate-400">止めました。下の一覧から、続きを始められます。</p>}
+            {busy && !task?.mixing && <SongProgress task={task} kind={task?.version ? nameOf({ version: task.version, chorus: task.chorus ?? true, singer: task.singer ?? '', band: task.band ?? '' }) : ''} onCancel={taskId ? () => { songVocalApi.cancel(taskId).catch(e => setError(message(e))); } : undefined} />}
+            {!busy && !task?.mixing && task?.status === 'failed' && <p role="alert" className="whitespace-pre-wrap p-3 rounded-lg bg-red-950/40 border border-red-500/40 text-xs text-red-200">{task.error}</p>}
+            {!busy && !task?.mixing && task?.status === 'completed' && task.missed && <p role="alert" className="whitespace-pre-wrap break-words p-3 rounded-lg bg-amber-950/40 border border-amber-500/40 text-xs text-amber-200">{task.missed}</p>}
+            {!busy && !task?.mixing && task?.status === 'cancelled' && <p className="text-sm text-slate-400">止めました。下の一覧から、続きを始められます。</p>}
 
             {songs.length > 0 && (
                 <section className="space-y-3">
@@ -327,9 +359,22 @@ export const SongVocalPanel: React.FC = () => {
                                         className="px-2 py-1 rounded bg-amber-600 text-white font-bold disabled:opacity-40">続きから作る</button>
                                 </div>
                             )}
-                            {song.versions.map(result => (
-                                <SongResultCard key={`${result.version}-${result.chorus}-${result.singer}-${result.band}`} result={result} made={song.versions} versions={health?.versions ?? []} singers={singers} bands={bands} disabled={busy} onMake={again(song.song)} />
-                            ))}
+                            {song.anew && song.versions.length > 0 && !song.task_id && (
+                                <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl border border-cyan-500/30 bg-cyan-500/5 text-xs text-cyan-100">
+                                    <span className="min-w-0 flex-1 basis-64">{song.anew}。下の曲は残したまま、作り直せます</span>
+                                    <button type="button" disabled={busy || !health?.ready} onClick={() => renew(song)}
+                                        className="flex-shrink-0 px-2 py-1 rounded border border-cyan-500/40 font-bold hover:bg-cyan-900/40 disabled:opacity-40">新しい作り方で作り直す</button>
+                                </div>
+                            )}
+                            {song.versions.map(result => {
+                                const mixing = mixOf(song.song, result);
+                                return (
+                                    <SongResultCard key={`${result.version}-${result.chorus}-${result.singer}-${result.band}`} result={result} made={song.versions} versions={health?.versions ?? []} singers={singers} bands={bands} disabled={busy}
+                                        mixing={busy && mixing ? { progress: Math.round(mixing.progress ?? 0), stage: mixing.stage ?? '準備中' } : null} mixError={!busy && mixing?.status === 'failed' ? mixing.error ?? '混ぜ直しが止まりました' : null}
+                                        score={health?.openutau ? scoreOf(song.song, result.version) : undefined} onSing={sing(song.song)}
+                                        onMake={again(song.song)} onMix={mix(song.song)} onDesk={kind => songVocalApi.desk(song.song, kind)} onCancel={() => { if (taskId) songVocalApi.cancel(taskId).catch(e => setError(message(e))); }} />
+                                );
+                            })}
                         </div>
                     ))}
                 </section>

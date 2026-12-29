@@ -101,7 +101,7 @@ def draw(stems: Path, notes: Sequence[Sequence[float]], spans: Sequence[Tuple[fl
     _, axes = plt.subplots(len(spans), 1, figsize=(17, 4.6 * len(spans)))
     for ax, (a, b) in zip(np.atleast_1d(axes), spans):
         here = [n for n in notes if a <= n[0] < b]
-        low, high = (min(n[2] for n in here), max(n[2] for n in here)) if here else (64, 84)
+        low, high = (int(min(n[2] for n in here)), int(max(n[2] for n in here))) if here else (64, 84)
         loud = level(stems, a, b)
         ax.imshow(loud - loud.max(), origin="lower", aspect="auto", extent=(a, b, LOW - 0.5, HIGH + 0.5), cmap="Greys", vmin=-38, vmax=0)
         for start, end, pitch in here:

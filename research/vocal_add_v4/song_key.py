@@ -70,12 +70,17 @@ def load(audio: Path) -> Tuple[np.ndarray, int]:
 
 def tuning(y: np.ndarray, rate: int) -> float:
     """音の高さの基準が、ラ = 440 Hz の目盛りからどれだけずれているか (半音、±0.5)。測れなければ 0。"""
+    return heard(y, rate) or 0.0
+
+
+def heard(y: np.ndarray, rate: int) -> Optional[float]:
+    """tuning と同じ。はっきり決まらなければ None (ぴったり 0 と区別する)。"""
     import librosa
     y = librosa.resample(y.mean(0), orig_sr=rate, target_sr=22050)
     found = np.array([librosa.estimate_tuning(y=part, sr=22050, n_fft=8192, resolution=0.01) for part in np.array_split(y, 3)])
     found -= np.round(found - found[0])                                                 # +0.49 と -0.49 は、となりどうし
     middle = float(np.median(found))
-    return middle if float(np.abs(found - middle).max()) < AGREE else 0.0
+    return middle if float(np.abs(found - middle).max()) < AGREE else None
 
 
 def move(audio: Path, steps: int, out: Path) -> float:

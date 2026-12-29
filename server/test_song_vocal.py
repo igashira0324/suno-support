@@ -81,6 +81,27 @@ class Songs(Case):
         self.assertEqual(router.instrumental(low).path, Path(found["instrumental"]))
         self.assertIn("_key-6_v6", found["versions"][0]["audio_url"])
 
+    def test_a_song_made_the_old_way_is_made_anew_beside_it(self) -> None:
+        """作り方が変わる前の曲を、同じ伴奏と歌詞でもう一度頼むと、別の曲として、新しい作り方で作る。前の曲は残り、すすめる知らせは消える。"""
+        words = "[Verse 1]\nあ"
+        old = service.prepare(self.audio, words, title="題")
+        self.make(old, 6)
+        beat = {"beats": 244, "misread": [1.0] * 114, "wrong": True}
+        make_song.write(make_song.source_file(old).with_name("beat.json"), beat)
+        self.assertEqual((service.songs()[0]["anew"], service.prepare(self.audio, words)), ("", old))            # いまの作り方の曲なら、同じ曲の続き
+        make_song.write(make_song.source_file(old), {k: v for k, v in make_song.read(make_song.source_file(old)).items() if k != "method"})
+        found = service.songs()[0]
+        self.assertIn("47%", found["anew"])
+        make_song.write(make_song.source_file(old).with_name("beat.json"), {**beat, "misread": [], "wrong": False})
+        self.assertEqual(service.songs()[0]["anew"], "")                                                         # 前の作り方でも、拍が合っている曲には、すすめない
+        make_song.write(make_song.source_file(old).with_name("beat.json"), beat)
+        new = service.prepare(Path(found["instrumental"]), found["lyrics"], found["caption"], found["title"], found["key"])
+        self.assertNotEqual(new, old)
+        self.assertEqual((make_song.method_of(old), make_song.method_of(new), service.title_of(new)), (1, make_song.METHOD, "題"))
+        self.assertEqual(service.prepare(self.audio, words), new)                                                # 2 度目からは、新しいほうの続き
+        self.make(new, 6)
+        self.assertEqual({s["song"]: s["anew"] for s in service.songs()}, {old: "", new: ""})
+
     def test_lists_each_voice_of_a_song(self) -> None:
         name = service.prepare(self.audio, "[Verse 1]\nあ")
         self.make(name, 6)
@@ -138,7 +159,7 @@ class Running(Case):
         class Runner:
             def __init__(self, name, version, chorus, say=None, gpu=None, who="", band=""):
                 self.steps = [make_song.Step("read", "採譜する", "gpu", 1, ()), make_song.Step("b", "歌う", "cpu", 1, ())]
-                self.gpu, self.stopped = gpu, threading.Event()
+                self.gpu, self.stopped, self.missed = gpu, threading.Event(), ""
 
             def cancel(self):
                 self.stopped.set()
@@ -205,6 +226,16 @@ class Running(Case):
             raise make_song.Failed("「楽譜を書く」で止まりました。字数が多すぎます")
         end = self.go(behave)
         self.assertEqual((end["status"], end["error"]), ("failed", "「楽譜を書く」で止まりました。字数が多すぎます"))
+
+    def test_the_song_is_given_even_if_the_ai_mix_failed(self) -> None:
+        def behave(r):
+            r.say(self.event("missed", ok=["read"], title="混ぜ直す"))
+            r.missed = "「混ぜ直す」だけができませんでした。メモリーが足りません"
+        end = self.go(behave)
+        self.assertEqual((end["status"], end["result"]["version"]), ("completed", 5))
+        self.assertIn("メモリーが足りません\nもとの仕上げの曲はできています", end["missed"])
+        tasks.clear()
+        self.assertNotIn("missed", self.go(lambda r: None))
 
     def test_cancel_reaches_the_pipeline(self) -> None:
         def behave(r):
@@ -367,6 +398,31 @@ class Api(Case):
     def test_where_the_lyrics_will_be_sung(self) -> None:
         got = self.where()
         self.assertEqual((got["tuned"], got["bpm"], got["duration"], got["notice"], [(s["label"], s["start"]) for s in got["sections"]]), (True, 120, 80.0, "", [("Verse 1", 26.0)]))
+
+    def test_a_long_note_read_in_pieces_can_be_joined_from_the_screen(self) -> None:
+        """のばした音が、同じ高さの短い音の続きに読まれている曲。聴いて確かめる所を示し、押すと 1 つの長い音になり、別の曲として作る。戻せる。"""
+        words, asked = "[Verse 1]\nあ", {"instrumental_url": str(self.audio)}
+        with self.assertRaisesRegex(HTTPException, "まだ主旋律を"):
+            router.hold(router.HoldRequest(**asked, on=True))
+        self.assertIsNone(self.where()["hold"])                                                  # 疑わしい所の無い曲では、何も出さない
+        lab = service.hear.lead_heard(self.audio)
+        pieces = [(16.0 + 2 * k + 0.25 * i, 60 + k % 5 if i < 5 else 70 + i) for k in range(20) for i in range(8)]
+        lab.write_text("".join(f"{at}\t{at + 0.25}\t{p}\t1\n" for at, p in pieces), encoding="utf-8")
+        for gap, seems in ((None, ""), (service.WHOLE - 0.1, "one"), ((service.WHOLE + service.TORN) / 2, ""), (service.TORN + 0.1, "many"), (OSError("読めない"), "")):
+            service._torn.cache_clear()
+            with mock.patch.object(service.hear, "torn", side_effect=[gap]):                      # 測った見込みを添える。測れなくても、選べる
+                self.assertEqual(service.held_notes(self.audio)["seems"], seems)
+        with mock.patch.object(service.hear, "lead_of_audio", lambda audio, turn=None: lab), mock.patch.object(service.hear, "torn", return_value=None):
+            service._torn.cache_clear()
+            first = service.held_notes(self.audio)
+            plain = service.prepare(self.audio, words)
+            self.assertEqual((first["on"], len(first["at"]), first["at"][0] % 2), (False, 5, 0.0))
+            self.assertEqual(router.hold(router.HoldRequest(**asked, on=True)), {"on": True})
+            self.assertEqual((service.held_notes(self.audio), len(lab.read_text(encoding="utf-8").splitlines())), ({"on": True, "at": [], "seems": ""}, 80))         # 5 つが 1 つに、残りの 3 つはそのまま
+            joined = service.prepare(self.audio, words)
+            self.assertNotEqual(joined, plain)
+            router.hold(router.HoldRequest(**asked, on=False))
+            self.assertEqual((service.held_notes(self.audio), service.prepare(self.audio, words)), (first, plain))
 
     def test_a_wide_melody_is_told_with_a_key_that_fits(self) -> None:
         self.assertIsNone(self.where()["key"])
